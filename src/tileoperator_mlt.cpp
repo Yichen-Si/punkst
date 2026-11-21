@@ -1854,6 +1854,7 @@ std::vector<pm_core::EncodedTilePayload> run_epsg3857_parallel_pipeline(
     const std::string& dataFile, const std::vector<TileInfo>& blocks,
     const IndexHeader& formatInfo, bool hasZ,
     int32_t kValueCount, int32_t threadCount,
+    const std::filesystem::path& tempDir,
     const std::vector<uint32_t>& probBlockSizes,
     const std::function<void(std::ifstream&, float&, float&, float&, uint32_t&, std::vector<int32_t>&, std::vector<float>&)>& readRecord,
     const pm_vector::FeatureTableSchema& schema,
@@ -1871,7 +1872,7 @@ std::vector<pm_core::EncodedTilePayload> run_epsg3857_parallel_pipeline(
     const size_t workerCount = static_cast<size_t>(std::max(1, threadCount));
     std::vector<std::thread> workers;
     workers.reserve(workerCount);
-    ScopedTempDir tmpDirScope(std::filesystem::temp_directory_path());
+    ScopedTempDir tmpDirScope(tempDir.empty() ? std::filesystem::temp_directory_path() : tempDir);
     std::vector<WorkerScanResult> workerResults(workerCount);
     for (size_t i = 0; i < workerCount; ++i) {
         auto& spill = workerResults[i].spill;
@@ -2070,6 +2071,7 @@ GeneBinPipelineResult run_epsg3857_parallel_gene_bin_pipeline(
     const std::string& dataFile, const std::vector<TileInfo>& blocks,
     const IndexHeader& formatInfo, bool hasZ,
     int32_t kValueCount, int32_t threadCount,
+    const std::filesystem::path& tempDir,
     const std::vector<uint32_t>& probBlockSizes,
     const std::function<void(std::ifstream&, float&, float&, float&, uint32_t&, std::vector<int32_t>&, std::vector<float>&)>& readRecord,
     const pm_vector::FeatureTableSchema& schema,
@@ -2085,7 +2087,7 @@ GeneBinPipelineResult run_epsg3857_parallel_gene_bin_pipeline(
     const size_t workerCount = static_cast<size_t>(std::max(1, threadCount));
     std::vector<std::thread> workers;
     workers.reserve(workerCount);
-    ScopedTempDir tmpDirScope(std::filesystem::temp_directory_path());
+    ScopedTempDir tmpDirScope(tempDir.empty() ? std::filesystem::temp_directory_path() : tempDir);
     std::vector<GeneBinWorkerScanResult> workerResults(workerCount);
     for (size_t i = 0; i < workerCount; ++i) {
         auto& spill = workerResults[i].spill;
@@ -2323,6 +2325,7 @@ template<typename MakeWorkerStateFn, typename ProcessQueryTileFn>
 AnnotatePmtilesPipelineResult run_annotate_epsg3857_parallel_pipeline(
     const std::vector<TileKey>& queryTiles,
     int32_t sourceTileSize, int32_t threadCount,
+    const std::filesystem::path& tempDir,
     size_t kCount, bool hasZ,
     const pm_vector::FeatureTableSchema& schema,
     const pm_vector::GlobalStringDictionary& featureDictionary,
@@ -2338,7 +2341,7 @@ AnnotatePmtilesPipelineResult run_annotate_epsg3857_parallel_pipeline(
     const size_t workerCount = static_cast<size_t>(std::max(1, threadCount));
     std::vector<std::thread> workers;
     workers.reserve(workerCount);
-    ScopedTempDir tmpDirScope(std::filesystem::temp_directory_path());
+    ScopedTempDir tmpDirScope(tempDir.empty() ? std::filesystem::temp_directory_path() : tempDir);
     std::vector<AnnotatePmtilesWorkerResult> workerResults(workerCount);
     for (size_t i = 0; i < workerCount; ++i) {
         auto& spill = workerResults[i].spill;
@@ -2969,7 +2972,7 @@ void TileOperator::writeMltPmtiles(const std::string& outPrefix,
         if (threads_ > 1) {
             allResult.completedAllTiles = run_epsg3857_parallel_pipeline(
                 dataFile_, blocks_, formatInfo_, hasZ, k_,
-                threads_, k2keep, readRecord, schema, featureDictionary, featureNames,
+                threads_, tempDir_, k2keep, readRecord, schema, featureDictionary, featureNames,
                 mltOptions.coordScale, mltOptions.encode_prob_min, mltOptions.encode_prob_eps, outputZoom,
                 useMvt,
                 allResult.totalRecordCount, allResult.geoMinX, allResult.geoMinY, allResult.geoMaxX, allResult.geoMaxY);
@@ -3024,7 +3027,7 @@ void TileOperator::writeMltPmtiles(const std::string& outPrefix,
     pm_vector::FeatureTableSchema allSchema = schema;
     allSchema.layerName = basename(allOutFile, true);
     GeneBinPipelineResult pipeline = run_epsg3857_parallel_gene_bin_pipeline(
-        dataFile_, blocks_, formatInfo_, hasZ, k_, threads_, k2keep,
+        dataFile_, blocks_, formatInfo_, hasZ, k_, threads_, tempDir_, k2keep,
         readRecord, allSchema, featureDictionary, featureNames, geneBins,
         mltOptions.coordScale, mltOptions.encode_prob_min, mltOptions.encode_prob_eps, outputZoom,
         useMvt);
@@ -3196,7 +3199,7 @@ void TileOperator::annotatePlainToMltPmtiles(
     };
     const uint8_t outputZoom = static_cast<uint8_t>(mltOptions.zoom);
     AnnotatePmtilesPipelineResult pipeline = run_annotate_epsg3857_parallel_pipeline(
-        tiles, reader.getTileSize(), threads_, totalK, use3d,
+        tiles, reader.getTileSize(), threads_, tempDir_, totalK, use3d,
         queryPlan.schema, packaging.featureDictionary,
         queryPlan.extColumns,
         mltOptions.coordScale, outputZoom,
@@ -3403,7 +3406,7 @@ void TileOperator::annotateMergedPlainToMltPmtiles(
     };
     const uint8_t outputZoom = static_cast<uint8_t>(mltOptions.zoom);
     AnnotatePmtilesPipelineResult pipeline = run_annotate_epsg3857_parallel_pipeline(
-        tiles, reader.getTileSize(), threads_, ktotal, use3d,
+        tiles, reader.getTileSize(), threads_, tempDir_, ktotal, use3d,
         queryPlan.schema, packaging.featureDictionary,
         queryPlan.extColumns,
         mltOptions.coordScale, outputZoom,
@@ -3584,7 +3587,7 @@ void TileOperator::annotateSingleMoleculeToMltPmtiles(
     };
     const uint8_t outputZoom = static_cast<uint8_t>(mltOptions.zoom);
     AnnotatePmtilesPipelineResult pipeline = run_annotate_epsg3857_parallel_pipeline(
-        tiles, reader.getTileSize(), threads_, static_cast<size_t>(k_), use3d,
+        tiles, reader.getTileSize(), threads_, tempDir_, static_cast<size_t>(k_), use3d,
         queryPlan.schema, packaging.featureDictionary,
         queryPlan.extColumns,
         mltOptions.coordScale, outputZoom,
@@ -3796,7 +3799,7 @@ void TileOperator::annotateMergedSingleMoleculeToMltPmtiles(
     };
     const uint8_t outputZoom = static_cast<uint8_t>(mltOptions.zoom);
     AnnotatePmtilesPipelineResult pipeline = run_annotate_epsg3857_parallel_pipeline(
-        tiles, reader.getTileSize(), threads_, ktotal, use3d,
+        tiles, reader.getTileSize(), threads_, tempDir_, ktotal, use3d,
         queryPlan.schema, packaging.featureDictionary,
         queryPlan.extColumns,
         mltOptions.coordScale, outputZoom,

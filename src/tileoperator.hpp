@@ -138,6 +138,9 @@ public:
     void setThreads(int32_t threads) {
         threads_ = std::max(0, threads);
     }
+    void setTempDir(const std::filesystem::path& tempDir) {
+        tempDir_ = tempDir;
+    }
     void setNullPlaceholders(const std::string& nullK, const std::string& nullP) {
         if (nullK.empty() || nullP.empty()) {
             error("%s: null placeholders must be non-empty", __func__);
@@ -333,6 +336,7 @@ private:
     uint64_t pos_;
     std::unordered_map<TileKey, size_t, TileKeyHash> tile_lookup_;
     int32_t threads_ = 1;
+    std::filesystem::path tempDir_;
     bool regular_labeled_raster_ = false;
     bool hasRasterResolutionOverride_ = false;
     float rasterPixelResolution_ = -1.0f;

@@ -771,9 +771,12 @@ void TileOperator::reorgTiles(const std::string& outPrefix, int32_t tileSize) {
     }
     notice("Found %d main blocks and %d boundary blocks", mainBlocksCount, boundaryBlocksCount);
 
-    std::filesystem::path outPath(outPrefix);
-    std::filesystem::path tempParent = outPath.has_parent_path() ? outPath.parent_path() : std::filesystem::path(".");
-    ScopedTempDir tempDirScope(tempParent);
+    const std::filesystem::path outPath(outPrefix);
+    const std::filesystem::path outParent = outPath.has_parent_path() ? outPath.parent_path() : ".";
+    ScopedTempDir tempDirScope(tempDir_.empty() ? outParent : tempDir_);
+    if (!tempDir_.empty()) {
+        std::filesystem::create_directories(outParent);
+    }
 
     std::map<TileKey, ReorgTextShard> tileShards;
     auto getShard = [&](const TileKey& key) -> ReorgTextShard& {

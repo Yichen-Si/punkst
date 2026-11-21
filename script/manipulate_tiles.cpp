@@ -8,7 +8,8 @@ namespace {
 
 bool print_index_only_invocation(int32_t argc, char** argv) {
     auto takesValue = [](const std::string& opt) {
-        return opt == "--in" || opt == "--in-data" || opt == "--in-index" || opt == "--out";
+        return opt == "--in" || opt == "--in-data" || opt == "--in-index" ||
+            opt == "--out" || opt == "--temp-dir";
     };
     auto isFlag = [](const std::string& opt) {
         return opt == "--binary" || opt == "--print-index";
@@ -35,7 +36,7 @@ bool print_index_only_invocation(int32_t argc, char** argv) {
 } // namespace
 
 int32_t cmdManipulateTiles(int32_t argc, char** argv) {
-    std::string inPrefix, inData, inIndex, outPrefix;
+    std::string inPrefix, inData, inIndex, outPrefix, tempDir;
     std::vector<std::string> inMergeEmbFiles;
     std::vector<std::string> mergeEmbPrefixes;
     std::string inMergePtsPrefix;
@@ -116,6 +117,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
       .add_option("pixel-res-z-override", "Override the z pixel resolution used to map raw float 3D coordinates to integer pixels", pixelResZOverride)
       .add_option("raster-pixel-res", "Optional coarser raster resolution in original units for raster-style tile-op commands", rasterPixelRes)
       .add_option("threads", "Number of threads to use", threads)
+      .add_option("temp-dir", "Directory for temporary files used by TSV reorganization and PMTiles packaging", tempDir)
       .add_option("debug", "Debug", debug_);
 
     // Basic inspection, conversion, and region query.
@@ -235,6 +237,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     }
     if (K > 0) {tileOp.setFactorCount(K);}
     tileOp.setThreads(threads);
+    tileOp.setTempDir(tempDir);
     const bool hasFeatureIndex = tileOp.hasFeatureIndex();
     const bool hasRasterPixelResOverride = (rasterPixelRes > 0.0f);
     auto applyRasterPixelResOverride = [&]() {

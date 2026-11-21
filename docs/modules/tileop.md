@@ -92,6 +92,12 @@ Feature-bearing binary indexes now embed their feature dictionary directly in th
 - direct `--write-mlt-pmtiles` and `--write-mvt-pmtiles` also use the embedded dictionary
 - when multiple feature-bearing sources are merged together, `tile-op` first compares dictionaries and then either uses the original indices directly or remaps them through a canonical union of feature names
 
+### Temporary Files
+
+Use `--temp-dir DIR` to choose where `tile-op` stores temporary files (e.g. during TSV reorganization and MLT or MVT PMTiles packaging). PMTiles packaging uses temporary files for direct export with more than one thread, gene-bin export, and point annotation with or without a merge.
+
+By default, TSV reorganization uses the output prefix's parent directory (the current directory for a bare prefix), and PMTiles packaging uses the system temporary directory. When temporary files are needed, `tile-op` creates the specified parent if necessary and removes its own working subdirectory when it finishes.
+
 ### Parallel Execution
 
 Most `tile-op` subcommands accept `--threads N`. The current CLI default is `--threads 1`, which keeps all operations single-threaded unless you explicitly request more threads.
