@@ -1,5 +1,6 @@
 #include "punkst.h"
 #include "utils.h"
+#include "numerical_utils.hpp"
 
 #include <tbb/global_control.h>
 #include <tbb/parallel_for.h>
@@ -8,9 +9,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <filesystem>
 #include <iomanip>
 #include <limits>
 #include <mutex>
@@ -31,6 +34,12 @@ struct TargetMoments {
     Vector a;
     Matrix G;
     std::vector<double> T;
+    bool topk = false;
+    std::vector<int64_t> topkUnits;
+    Vector observedMeanMass;
+    Vector observedSecondMass;
+    double meanResidual = 0.0;
+    double maxResidual = 0.0;
     int64_t units = 0;
     int64_t skippedUnits = 0;
     int64_t activeLoadings = 0;
@@ -111,16 +120,175 @@ double percentile(std::vector<double> values, double fraction) {
     return (1.0 - weight) * values[left] + weight * values[right];
 }
 
-std::vector<std::string> tabFields(const std::string& line) {
-    std::vector<std::string> fields;
-    size_t start = 0;
-    while (true) {
-        const size_t end = line.find('\t', start);
-        fields.push_back(line.substr(start, end - start));
-        if (end == std::string::npos) break;
-        start = end + 1;
+struct TopKColumns {
+    std::vector<int> indices;
+    std::vector<int> probabilities;
+};
+
+TopKColumns topkColumns(const std::vector<std::string>& header, int K) {
+    std::unordered_map<std::string, int> columns;
+    for (int j = 0; j < static_cast<int>(header.size()); ++j) {
+        if (!columns.emplace(header[j], j).second) {
+            throw std::runtime_error("Duplicate target results header: " + header[j]);
+        }
     }
-    return fields;
+    TopKColumns out;
+    for (int j = 1; j <= K; ++j) {
+        const auto index = columns.find("K" + std::to_string(j));
+        const auto probability = columns.find("P" + std::to_string(j));
+        if (index == columns.end() && probability == columns.end()) break;
+        if (index == columns.end() || probability == columns.end()) {
+            throw std::runtime_error("Unpaired top-k index/probability column");
+        }
+        out.indices.push_back(index->second);
+        out.probabilities.push_back(probability->second);
+    }
+    for (const auto& entry : columns) {
+        const std::string& name = entry.first;
+        if (name.size() < 2 || (name[0] != 'K' && name[0] != 'P')) continue;
+        if (!std::all_of(name.begin() + 1, name.end(),
+                [](unsigned char ch) { return std::isdigit(ch); })) continue;
+        const int rank = std::stoi(name.substr(1));
+        if (rank < 1 || rank > static_cast<int>(out.indices.size())
+                || name != std::string(1, name[0]) + std::to_string(rank)) {
+            throw std::runtime_error("Noncontiguous or excessive top-k columns: " + name);
+        }
+    }
+    return out;
+}
+
+bool targetIsTopK(const std::string& path, const std::vector<std::string>& topics) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open target results: " + path);
+    std::string line;
+    if (!std::getline(input, line)) throw std::runtime_error("Empty target results: " + path);
+    const auto header = split_tab(line);
+    const bool hasIndex = std::find(header.begin(), header.end(), "K1") != header.end();
+    const bool hasProbability = std::find(header.begin(), header.end(), "P1") != header.end();
+    if (hasIndex != hasProbability) {
+        throw std::runtime_error("Unpaired K1/P1 target results columns");
+    }
+    if (!hasIndex) return false;
+    for (const auto& topic : topics) {
+        if (std::find(header.begin(), header.end(), topic) == header.end()) return true;
+    }
+    throw std::runtime_error("Ambiguous target results contain dense and top-k columns");
+}
+
+TargetMoments readTopKMoments(const std::string& path,
+        const std::vector<std::string>& topics, double loadingPruneThreshold) {
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open target results: " + path);
+    std::string line;
+    std::getline(input, line);
+    const int K = static_cast<int>(topics.size());
+    const auto header = split_tab(line);
+    const TopKColumns columns = topkColumns(header, K);
+    const int topk = static_cast<int>(columns.indices.size());
+    if (topk == 0) throw std::runtime_error("No top-k columns in target results");
+    int minColumns = 0;
+    for (int column : columns.indices) minColumns = std::max(minColumns, column);
+    for (int column : columns.probabilities) minColumns = std::max(minColumns, column);
+    TargetMoments out;
+    out.topk = true;
+    out.topics = topics;
+    out.a = Vector::Zero(K);
+    out.G = Matrix::Zero(K, K);
+    out.T.assign(static_cast<size_t>(K) * (K + 1) * (K + 2) / 6, 0.0);
+    out.topkUnits.assign(K, 0);
+    out.observedMeanMass = Vector::Zero(K);
+    out.observedSecondMass = Vector::Zero(K);
+    Vector theta = Vector::Zero(K);
+    std::vector<int> active;
+    active.reserve(topk);
+    std::vector<int> ids(topk);
+    std::vector<double> values(topk);
+    std::vector<std::string> tokens;
+    int64_t rows = 0;
+    notice("Reading top-%d target loadings (K=%d) from %s", topk, K, path.c_str());
+    while (std::getline(input, line)) {
+        if (line.empty()) continue;
+        ++rows;
+        if (rows % 50000 == 0) notice("Processed %lld target units", static_cast<long long>(rows));
+        split(tokens, "\t", line, UINT_MAX, true, false, true);
+        if (tokens.size() != header.size() || static_cast<int>(tokens.size()) <= minColumns) {
+            throw std::runtime_error("Wrong number of columns in target results row " + std::to_string(rows + 1));
+        }
+        std::unordered_set<int> seen;
+        double observedMass = 0.0;
+        double roundingAllowance = 0.0;
+        double previousProbability = std::numeric_limits<double>::infinity();
+        for (int j = 0; j < topk; ++j) {
+            const std::string& indexToken = tokens[columns.indices[j]];
+            char* end = nullptr;
+            const long index = std::strtol(indexToken.c_str(), &end, 10);
+            if (end == indexToken.c_str() || *end != '\0' || index < 0 || index >= K
+                    || !seen.insert(static_cast<int>(index)).second) {
+                throw std::runtime_error("Invalid or duplicate top-k index in row " + std::to_string(rows + 1));
+            }
+            ids[j] = static_cast<int>(index);
+            double value;
+            const std::string& probabilityToken = tokens[columns.probabilities[j]];
+            if (!str2double(probabilityToken, value) || !std::isfinite(value)
+                    || value < 0.0 || value > 1.0 + 1e-12) {
+                throw std::runtime_error("Invalid top-k probability in row " + std::to_string(rows + 1));
+            }
+            if (previousProbability + 1e-12 < value) {
+                throw std::runtime_error("Top-k probabilities are not ranked in row " + std::to_string(rows + 1));
+            }
+            previousProbability = value;
+            // The producer prints four digits after the decimal point in
+            // scientific notation. Permit that small aggregate print error.
+            roundingAllowance += 5e-5;
+            values[j] = value > loadingPruneThreshold ? value : 0.0;
+            observedMass += values[j];
+            ++out.topkUnits[ids[j]];
+        }
+        if (observedMass > 1.0 + roundingAllowance + 1e-12) {
+            throw std::runtime_error("Top-k probabilities exceed unit mass in row " + std::to_string(rows + 1));
+        }
+        const double residual = std::max(0.0, 1.0 - observedMass);
+        out.meanResidual += residual;
+        out.maxResidual = std::max(out.maxResidual, residual);
+        active.clear();
+        for (int j = 0; j < topk; ++j) {
+            const int k = ids[j];
+            theta[k] = values[j];
+            if (values[j] > 0.0) {
+                active.push_back(k);
+                out.observedMeanMass[k] += values[j] * observedMass;
+                out.observedSecondMass[k] += values[j] * observedMass * observedMass;
+            }
+        }
+        std::sort(active.begin(), active.end());
+        out.activeLoadings += active.size();
+        for (size_t j = 0; j < active.size(); ++j) {
+            const int a = active[j];
+            out.a[a] += theta[a];
+            for (size_t l = j; l < active.size(); ++l) {
+                const int b = active[l];
+                const double pair = theta[a] * theta[b];
+                out.G(a, b) += pair;
+                if (a != b) out.G(b, a) += pair;
+                for (size_t h = l; h < active.size(); ++h) {
+                    const int c = active[h];
+                    out.T[packedTripleIndex(a, b, c)] += pair * theta[c];
+                }
+            }
+        }
+        for (int k : active) theta[k] = 0.0;
+        ++out.units;
+    }
+    if (input.bad()) throw std::runtime_error("Cannot finish reading top-k target results");
+    if (out.units == 0) throw std::runtime_error("No target units in top-k results");
+    const double inverseUnits = 1.0 / out.units;
+    out.a *= inverseUnits;
+    out.G *= inverseUnits;
+    for (double& value : out.T) value *= inverseUnits;
+    out.observedMeanMass *= inverseUnits;
+    out.observedSecondMass *= inverseUnits;
+    out.meanResidual *= inverseUnits;
+    return out;
 }
 
 TargetMoments readTargetMoments(const std::string& path,
@@ -130,7 +298,7 @@ TargetMoments readTargetMoments(const std::string& path,
     if (!input) throw std::runtime_error("Cannot open target results: " + path);
     std::string line;
     if (!std::getline(input, line)) throw std::runtime_error("Empty target results: " + path);
-    const auto header = tabFields(line);
+    const auto header = split_tab(line);
     const int K = static_cast<int>(topics.size());
     std::unordered_map<std::string, int> headerIndex;
     for (int j = 0; j < static_cast<int>(header.size()); ++j) {
@@ -200,6 +368,7 @@ TargetMoments readTargetMoments(const std::string& path,
         out.discardedMass += discardedMass;
         out.maxDiscardedMass = std::max(out.maxDiscardedMass, discardedMass);
         out.activeLoadings += active.size();
+        for (int k : active) theta[k] /= retainedMass;
         for (size_t j = 0; j < active.size(); ++j) {
             const int a = active[j];
             out.a[a] += theta[a];
@@ -238,7 +407,7 @@ void readReferenceMatrix(const std::string& path, RowMatrix& matrix,
     if (!input) throw std::runtime_error("Cannot open reference matrix: " + path);
     std::string line;
     if (!std::getline(input, line)) throw std::runtime_error("Empty reference matrix");
-    const auto header = tabFields(line);
+    const auto header = split_tab(line);
     if (header.size() < 3) throw std::runtime_error("Fewer than two reference labels");
     labels.assign(header.begin() + 1, header.end());
     for (const auto& label : labels) {
@@ -249,7 +418,7 @@ void readReferenceMatrix(const std::string& path, RowMatrix& matrix,
     size_t lineNumber = 1;
     while (std::getline(input, line)) {
         ++lineNumber;
-        const auto fields = tabFields(line);
+        const auto fields = split_tab(line);
         if (fields.size() != header.size()) {
             throw std::runtime_error("Wrong number of columns in reference row "
                 + std::to_string(lineNumber));
@@ -281,19 +450,13 @@ void readReferenceMatrix(const std::string& path, RowMatrix& matrix,
 }
 
 ProjectedTarget prepareReference(const RowMatrix& model,
-        const std::vector<std::string>& modelFeatures,
+        const std::unordered_map<std::string, int>& modelIndex,
         const TargetMoments& moments, const RowMatrix& reference,
-        const std::vector<std::string>& refFeatures, int minSharedFeatures,
+        const std::vector<std::string>& refFeatures,
+        const std::vector<int>& scoredFactors, int minSharedFeatures,
         int& sharedCount) {
     const int K = static_cast<int>(model.cols());
     const int C = static_cast<int>(reference.cols());
-    std::unordered_map<std::string, int> modelIndex;
-    modelIndex.reserve(modelFeatures.size());
-    for (int m = 0; m < static_cast<int>(modelFeatures.size()); ++m) {
-        if (!modelIndex.emplace(modelFeatures[m], m).second) {
-            throw std::runtime_error("Duplicate target model feature: " + modelFeatures[m]);
-        }
-    }
     std::vector<bool> present(model.rows(), false);
     for (const auto& gene : refFeatures) {
         const auto found = modelIndex.find(gene);
@@ -322,10 +485,18 @@ ProjectedTarget prepareReference(const RowMatrix& model,
             X.row(panelIndex[found->second]) += reference.row(m);
         }
     }
+    std::vector<bool> scored(K, false);
+    for (int k : scoredFactors) scored[k] = true;
     for (int k = 0; k < K; ++k) {
         const double sum = V.col(k).sum();
-        if (!(sum > 0.0)) throw std::runtime_error("Target topic has zero mass on shared features");
-        V.col(k) /= sum;
+        if (!(sum > 0.0)) {
+            if (scored[k] || !moments.topk) {
+                throw std::runtime_error("Target topic has zero mass on shared features");
+            }
+            V.col(k).setZero();
+        } else {
+            V.col(k) /= sum;
+        }
     }
     for (int c = 0; c < C; ++c) {
         const double sum = X.col(c).sum();
@@ -356,49 +527,36 @@ ProjectedTarget prepareReference(const RowMatrix& model,
     out.means.resize(K);
     out.seconds.resize(K);
     double meanNorm = 0.0, secondNorm = 0.0;
-    int active = 0;
-    for (int k = 0; k < K; ++k) {
-        if (!(moments.a[k] > 0.0)) continue;
-        out.means[k] = F * (moments.G.col(k) / moments.a[k]);
+    for (int k : scoredFactors) {
+        const double meanMass = moments.topk
+            ? moments.observedMeanMass[k] : moments.a[k];
+        const double secondMass = moments.topk
+            ? moments.observedSecondMass[k] : moments.a[k];
+        out.means[k] = F * (moments.G.col(k) / meanMass);
         Matrix Tk(K, K);
         for (int j = 0; j < K; ++j) {
             for (int l = 0; l < K; ++l) {
                 Tk(j, l) = moments.T[symmetricTripleIndex(k, j, l)]
-                    / moments.a[k];
+                    / secondMass;
             }
         }
         out.seconds[k] = F * Tk * F.transpose();
         meanNorm += out.means[k].squaredNorm();
         secondNorm += out.seconds[k].squaredNorm();
-        ++active;
     }
-    out.meanScale = 1.0 / std::max(1e-12, meanNorm / active);
-    out.secondScale = 1.0 / std::max(1e-12, secondNorm / active);
+    const double count = static_cast<double>(scoredFactors.size());
+    out.meanScale = 1.0 / std::max(1e-12, meanNorm / count);
+    out.secondScale = 1.0 / std::max(1e-12, secondNorm / count);
     return out;
 }
 
-Vector simplexProjection(const Vector& values, double mass) {
-    Vector result = Vector::Zero(values.size());
-    if (values.size() == 0 || mass <= 0.0) return result;
-    std::vector<double> ordered(values.data(), values.data() + values.size());
-    std::sort(ordered.begin(), ordered.end(), std::greater<double>());
-    double cumulative = 0.0, threshold = 0.0;
-    for (int j = 0; j < values.size(); ++j) {
-        cumulative += ordered[j];
-        const double candidate = (cumulative - mass) / (j + 1);
-        if (ordered[j] > candidate) threshold = candidate;
-    }
-    result = (values.array() - threshold).max(0.0);
-    return result;
-}
-
 Vector projectWeights(const Vector& values, int C, double tau) {
-    Vector result = simplexProjection(values, 1.0);
+    Vector result = project_to_simplex(values, 1.0);
     if (result.head(C).sum() >= tau - 1e-12) return result;
-    result.head(C) = simplexProjection(values.head(C), tau);
+    result.head(C) = project_to_simplex(values.head(C), tau);
     if (values.size() > C) {
         result.tail(values.size() - C) =
-            simplexProjection(values.tail(values.size() - C), 1.0 - tau);
+            project_to_simplex(values.tail(values.size() - C), 1.0 - tau);
     }
     return result;
 }
@@ -544,19 +702,21 @@ int32_t cmdReferenceScreen(int argc, char** argv) {
     std::vector<std::string> references, referenceIds;
     std::vector<double> tauValues;
     int threads = 1, maxIter = 300, verbose = 0, minSharedFeatures = 50;
+    int minTopKFactorUnits = 10;
     double tolerance = 1e-5, factorMassThreshold = 0.999;
     double loadingPruneThreshold = 1e-6;
     ParamList pl;
     pl.add_option("model", "Fitted LDA .model.tsv", modelPath, true)
-      .add_option("results", "Dense LDA .results.tsv", resultsPath, true)
+      .add_option("results", "Dense or --topk-only LDA .results.tsv", resultsPath, true)
       .add_option("references", "Reference feature-by-profile TSV files", references)
       .add_option("reference-ids", "IDs matching --references in order", referenceIds)
       .add_option("reference-list", "TSV with reference ID and path in its first two columns", referenceList)
       .add_option("out-prefix", "Output prefix", outPrefix, true)
       .add_option("tau-values", "Concentration thresholds in [0,1]", tauValues)
       .add_option("factor-mass-threshold", "Fraction of target model mass to retain (0,1]", factorMassThreshold)
+      .add_option("min-topk-factor-units", "Minimum units listing a factor in top-k results (default 10)", minTopKFactorUnits)
       .add_option("min-shared-features", "Minimum distinct features shared with the target for a panel to be scored (default 50; at least 2)", minSharedFeatures)
-      .add_option("loading-prune-threshold", "Drop normalized target loadings at or below this value [0,1); 0 keeps all positive loadings", loadingPruneThreshold)
+      .add_option("loading-prune-threshold", "Drop loadings at or below this value [0,1); dense loadings are renormalized, top-k loadings are not", loadingPruneThreshold)
       .add_option("threads", "Total threads available for reference screening", threads)
       .add_option("verbose", "Report progress every this many screened panels (0 disables progress notices)", verbose)
       .add_option("max-iter", "Maximum projected-gradient iterations per solve", maxIter)
@@ -585,7 +745,7 @@ int32_t cmdReferenceScreen(int argc, char** argv) {
             ++lineNumber;
             const std::string stripped = trim(line);
             if (stripped.empty() || stripped[0] == '#') continue;
-            const auto cells = tabFields(line);
+            const auto cells = split_tab(line);
             if (cells.size() < 2) {
                 throw std::runtime_error("Reference list row " + std::to_string(lineNumber)
                     + " must have at least two tab-separated columns");
@@ -613,6 +773,9 @@ int32_t cmdReferenceScreen(int argc, char** argv) {
     }
     if (minSharedFeatures < 2) {
         throw std::runtime_error("--min-shared-features must be at least 2");
+    }
+    if (minTopKFactorUnits < 1) {
+        throw std::runtime_error("--min-topk-factor-units must be positive");
     }
     if (!std::isfinite(factorMassThreshold) || !(factorMassThreshold > 0.0)
             || factorMassThreshold > 1.0) {
@@ -643,6 +806,13 @@ int32_t cmdReferenceScreen(int argc, char** argv) {
     if (topics.size() != static_cast<size_t>(model.cols())) {
         throw std::runtime_error("Invalid target model header");
     }
+    std::unordered_map<std::string, int> modelIndex;
+    modelIndex.reserve(modelFeatures.size());
+    for (int m = 0; m < static_cast<int>(modelFeatures.size()); ++m) {
+        if (!modelIndex.emplace(modelFeatures[m], m).second) {
+            throw std::runtime_error("Duplicate target model feature: " + modelFeatures[m]);
+        }
+    }
     const Vector modelMass = model.colwise().sum().transpose();
     const double totalModelMass = modelMass.sum();
     if (!(totalModelMass > 0.0)) {
@@ -663,30 +833,61 @@ int32_t cmdReferenceScreen(int argc, char** argv) {
         selectedMass += modelMass[k];
     }
     if (selected.empty()) throw std::runtime_error("No nonempty target factors selected");
+    const bool topkMode = targetIsTopK(resultsPath, topics);
     std::vector<int> selectedIndex(model.cols(), -1);
-    std::vector<std::string> selectedTopics;
-    RowMatrix selectedModel(model.rows(), selected.size());
-    for (size_t j = 0; j < selected.size(); ++j) {
-        selectedIndex[selected[j]] = static_cast<int>(j);
-        selectedTopics.push_back(topics[selected[j]]);
-        selectedModel.col(j) = model.col(selected[j]);
+    std::vector<std::string> momentTopics;
+    RowMatrix momentModel;
+    if (topkMode) {
+        momentTopics = topics;
+        momentModel = model;
+        for (int k = 0; k < model.cols(); ++k) selectedIndex[k] = k;
+    } else {
+        momentTopics.reserve(selected.size());
+        momentModel.resize(model.rows(), selected.size());
+        for (size_t j = 0; j < selected.size(); ++j) {
+            selectedIndex[selected[j]] = static_cast<int>(j);
+            momentTopics.push_back(topics[selected[j]]);
+            momentModel.col(j) = model.col(selected[j]);
+        }
     }
     notice("Selected %zu of %d target factors covering %.6f of model mass",
         selected.size(), model.cols(), selectedMass / totalModelMass);
-    const TargetMoments target = readTargetMoments(resultsPath, selectedTopics,
-        selected.size() < static_cast<size_t>(model.cols()), loadingPruneThreshold);
+    const TargetMoments target = topkMode
+        ? readTopKMoments(resultsPath, momentTopics, loadingPruneThreshold)
+        : readTargetMoments(resultsPath, momentTopics,
+            selected.size() < static_cast<size_t>(model.cols()), loadingPruneThreshold);
+    std::vector<int> scoredFactors;
+    scoredFactors.reserve(selected.size());
+    for (int k : selected) {
+        const int j = selectedIndex[k];
+        if (target.a[j] > 0.0 && (!topkMode
+                || target.topkUnits[j] >= minTopKFactorUnits)) {
+            scoredFactors.push_back(j);
+        }
+    }
+    if (scoredFactors.empty()) {
+        throw std::runtime_error("No target factors have usable loadings after selection");
+    }
     notice("Read %lld target units over selected factors (%lld skipped)",
         static_cast<long long>(target.units), static_cast<long long>(target.skippedUnits));
-    notice("Target loading pruning at %.3g: mean %.2f active factors, mean %.3g and max %.3g discarded mass per retained unit",
-        loadingPruneThreshold,
-        static_cast<double>(target.activeLoadings) / target.units,
-        target.discardedMass / target.units, target.maxDiscardedMass);
+    if (topkMode) {
+        notice("Top-k target: %zu scored factors; mean residual mass %.4g, maximum %.4g",
+            scoredFactors.size(), target.meanResidual, target.maxResidual);
+    } else {
+        notice("Target loading pruning at %.3g: mean %.2f active factors, mean %.3g and max %.3g discarded mass per retained unit",
+            loadingPruneThreshold,
+            static_cast<double>(target.activeLoadings) / target.units,
+            target.discardedMass / target.units, target.maxDiscardedMass);
+    }
 
     std::ofstream summary(outPrefix + ".target_factors.tsv");
     if (!summary) throw std::runtime_error("Cannot open target factor output");
     summary << "Rank\tFactor\tModelMass\tModelMassFraction"
-        "\tCumulativeModelMassFraction\tIncluded\tAbundance\tEffectiveUnits\n"
+        "\tCumulativeModelMassFraction\tIncluded\tAbundance\tEffectiveUnits"
+        "\tModelMassSelected\tTopKUnits\tMeanObservedMass\tSecondObservedMass\n"
         << std::setprecision(6);
+    std::vector<bool> scoredMask(momentTopics.size(), false);
+    for (int j : scoredFactors) scoredMask[j] = true;
     double cumulativeMass = 0.0;
     for (size_t rank = 0; rank < modelOrder.size(); ++rank) {
         const int k = modelOrder[rank];
@@ -694,21 +895,30 @@ int32_t cmdReferenceScreen(int argc, char** argv) {
         cumulativeMass += modelMass[k];
         summary << rank + 1 << '\t' << topics[k] << '\t' << modelMass[k]
             << '\t' << modelMass[k] / totalModelMass << '\t'
-            << cumulativeMass / totalModelMass << '\t' << (j >= 0 ? 1 : 0);
+            << cumulativeMass / totalModelMass << '\t'
+            << (j >= 0 && (!topkMode || scoredMask[j]) ? 1 : 0);
         if (j >= 0) {
             const double effective = target.G(j, j) > 0.0
                 ? target.units * target.a[j] * target.a[j] / target.G(j, j) : 0.0;
-            summary << '\t' << target.a[j] << '\t' << effective << '\n';
+            summary << '\t' << target.a[j] << '\t' << effective;
         } else {
-            summary << "\tNA\tNA\n";
+            summary << "\tNA\tNA";
+        }
+        const bool massSelected = std::find(selected.begin(), selected.end(), k) != selected.end();
+        summary << '\t' << (massSelected ? 1 : 0);
+        if (topkMode) {
+            summary << '\t' << target.topkUnits[k] << '\t';
+            if (target.a[k] > 0.0) {
+                summary << target.observedMeanMass[k] / target.a[k] << '\t'
+                    << target.observedSecondMass[k] / target.a[k] << '\n';
+            } else {
+                summary << "NA\tNA\n";
+            }
+        } else {
+            summary << "\tNA\tNA\tNA\n";
         }
     }
 
-    std::ofstream factorOutput(outPrefix + ".factor_scores.tsv");
-    if (!factorOutput) throw std::runtime_error("Cannot open factor score output");
-    factorOutput << "Reference\tTau\tFactor\tLowerBound\tUpperBound\tGap"
-        "\tMeanLoss\tSecondLoss\tTrace\tIterations\tStatus\n";
-    factorOutput << std::setprecision(6);
     std::vector<ScoreRow> scores;
     tbb::global_control control(tbb::global_control::max_allowed_parallelism, threads);
     std::vector<ReferenceResult> panelResults(references.size());
@@ -730,9 +940,9 @@ int32_t cmdReferenceScreen(int argc, char** argv) {
             readReferenceMatrix(path, reference, refFeatures, headers);
             checkMatrix(reference, path);
             int shared = 0;
-            const ProjectedTarget projected = prepareReference(selectedModel, modelFeatures,
-                target, reference, refFeatures, minSharedFeatures, shared);
-            const int K = selectedModel.cols(), C = reference.cols();
+            const ProjectedTarget projected = prepareReference(momentModel, modelIndex,
+                target, reference, refFeatures, scoredFactors, minSharedFeatures, shared);
+            const int K = momentModel.cols(), C = reference.cols();
             std::vector<std::vector<FactorSolve>> results(K);
             auto solveTopic = [&](int k) {
                 if (!(target.a[k] > 0.0)) return;
@@ -748,10 +958,12 @@ int32_t cmdReferenceScreen(int argc, char** argv) {
                     results[k].push_back(std::move(fit));
                 }
             };
-            for (int k = 0; k < K; ++k) {
+            for (int position = 0; position < static_cast<int>(scoredFactors.size()); ++position) {
+                const int k = scoredFactors[position];
                 if (unfinishedPanels.load(std::memory_order_relaxed)
                         <= factorParallelCutoff) {
-                    tbb::parallel_for(k, K, solveTopic);
+                    tbb::parallel_for(position, static_cast<int>(scoredFactors.size()),
+                        [&](int index) { solveTopic(scoredFactors[index]); });
                     break;
                 }
                 solveTopic(k);
@@ -769,15 +981,16 @@ int32_t cmdReferenceScreen(int argc, char** argv) {
                 std::vector<double> factorLower, factorUpper;
                 factorLower.reserve(K);
                 factorUpper.reserve(K);
-                for (int k = 0; k < K; ++k) {
+                for (int k : scoredFactors) {
                     if (results[k].empty()) continue;
                     const auto& fit = results[k][t];
-                    factorRows << id << '\t' << row.tau << '\t' << selectedTopics[k]
+                    factorRows << id << '\t' << row.tau << '\t' << momentTopics[k]
                         << '\t' << fit.lower << '\t' << fit.upper << '\t'
                         << fit.gap << '\t' << fit.meanLoss << '\t'
                         << fit.secondLoss << '\t' << fit.trace << '\t'
                         << fit.iterations << '\t'
-                        << (fit.converged ? "converged" : "max_iter") << '\n';
+                        << (fit.converged ? "converged" : "max_iter")
+                        << '\t' << (topkMode ? "topk" : "dense") << '\n';
                     factorLower.push_back(fit.lower);
                     factorUpper.push_back(fit.upper);
                     if (row.worstFactor < 0 || fit.upper > row.upper[0]) {
@@ -816,12 +1029,32 @@ int32_t cmdReferenceScreen(int argc, char** argv) {
     });
     for (size_t panel = 0; panel < panelResults.size(); ++panel) {
         const auto& output = panelResults[panel];
-        if (output.error.empty()) {
-            factorOutput << output.factorRows;
-        } else {
+        if (!output.error.empty()) {
             warning("Skipping reference %s: %s", ids[panel].c_str(), output.error.c_str());
         }
         scores.insert(scores.end(), output.scores.begin(), output.scores.end());
+    }
+    if (scores.empty()) {
+        for (const auto& suffix : {".factor_scores.tsv", ".reference_scores.tsv"}) {
+            std::error_code ec;
+            std::filesystem::remove(outPrefix + suffix, ec);
+            if (ec) {
+                throw std::runtime_error("Cannot remove prior score output: "
+                    + outPrefix + suffix + ": " + ec.message());
+            }
+        }
+        notice("No reference panels could be scored; target factors written to %s.target_factors.tsv",
+            outPrefix.c_str());
+        return 0;
+    }
+    std::ofstream factorOutput(outPrefix + ".factor_scores.tsv");
+    if (!factorOutput) throw std::runtime_error("Cannot open factor score output");
+    factorOutput << "Reference\tTau\tFactor\tLowerBound\tUpperBound\tGap"
+        "\tMeanLoss\tSecondLoss\tTrace\tIterations\tStatus"
+        "\tInputMode\n"
+        << std::setprecision(6);
+    for (const auto& output : panelResults) {
+        if (output.error.empty()) factorOutput << output.factorRows;
     }
     std::sort(scores.begin(), scores.end(), [](const ScoreRow& x, const ScoreRow& y) {
         if (x.tau != y.tau) return x.tau < y.tau;
@@ -859,7 +1092,8 @@ int32_t cmdReferenceScreen(int argc, char** argv) {
         "\tP50Rank\tP50LowerBound\tP50UpperBound"
         "\tWorstFactor\tSharedFeatures\tTargetCoverage\tReferenceFeatures"
         "\tLabels\tSelectedFactors\tTargetUnits\tSkippedUnits"
-        "\tMaxIterations\tStatus\tPath\n"
+        "\tMaxIterations\tStatus\tPath"
+        "\tInputMode\tMeanTailMass\tMaxTailMass\n"
         << std::setprecision(6);
     for (const auto& row : scores) {
         scoreOutput << row.tau << '\t' << row.rank[0]
@@ -870,13 +1104,16 @@ int32_t cmdReferenceScreen(int argc, char** argv) {
                 << '\t' << row.upper[metric];
         }
         scoreOutput << '\t'
-            << (row.worstFactor >= 0 ? selectedTopics[row.worstFactor] : "NA") << '\t'
+            << (row.worstFactor >= 0 ? momentTopics[row.worstFactor] : "NA") << '\t'
             << row.sharedFeatures << '\t'
             << static_cast<double>(row.sharedFeatures) / model.rows() << '\t'
             << row.referenceFeatures << '\t' << row.labels << '\t'
             << row.selectedFactors << '\t' << target.units << '\t'
             << target.skippedUnits << '\t'
-            << row.iterations << '\t' << row.status << '\t' << row.path << '\n';
+            << row.iterations << '\t' << row.status << '\t' << row.path
+            << '\t' << (topkMode ? "topk" : "dense") << '\t'
+            << (topkMode ? target.meanResidual : 0.0) << '\t'
+            << (topkMode ? target.maxResidual : 0.0) << '\n';
     }
     notice("Reference screen written to %s.reference_scores.tsv", outPrefix.c_str());
 

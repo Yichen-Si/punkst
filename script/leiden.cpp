@@ -225,9 +225,8 @@ FactorTable read_factor_table(const std::string& path,
         const std::string& identifier =
             fields[static_cast<size_t>(identifier_column)];
         if (identifier.empty() || !seen_identifiers.insert(identifier).second) {
-            throw std::runtime_error(
-                "Factor table has an empty or duplicate identifier at line "
-                + std::to_string(row_number));
+            warning("Factor table has an empty or duplicate identifier at line %d", row_number);
+            continue;
         }
         table.identifiers.push_back(identifier);
 

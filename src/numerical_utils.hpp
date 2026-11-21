@@ -25,6 +25,27 @@ using RealScalar = typename Eigen::NumTraits<Scalar>::Real;
 constexpr double NEG_INF = -std::numeric_limits<double>::infinity();
 constexpr double TINY = 1e-300;
 
+// Euclidean projection onto {x >= 0, sum(x) = mass}.
+inline Eigen::VectorXd project_to_simplex(
+    const Eigen::Ref<const Eigen::VectorXd>& values, double mass) {
+    if (!std::isfinite(mass) || mass < 0.0 || !values.allFinite()
+        || (values.size() == 0 && mass > 0.0)) {
+        throw std::invalid_argument("Invalid simplex projection input");
+    }
+    Eigen::VectorXd result = Eigen::VectorXd::Zero(values.size());
+    if (mass == 0.0) return result;
+    std::vector<double> ordered(values.data(), values.data() + values.size());
+    std::sort(ordered.begin(), ordered.end(), std::greater<double>());
+    double cumulative = 0.0, threshold = 0.0;
+    for (Eigen::Index j = 0; j < values.size(); ++j) {
+        cumulative += ordered[j];
+        const double candidate = (cumulative - mass) / static_cast<double>(j + 1);
+        if (ordered[j] > candidate) threshold = candidate;
+    }
+    result = (values.array() - threshold).max(0.0);
+    return result;
+}
+
 /**
  * Scalar numerical primitives
  */

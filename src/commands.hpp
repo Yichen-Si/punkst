@@ -48,7 +48,12 @@ public:
         std::cerr << "[" << argv[0] << " " << cmd << "] -- "
                     << it->second.help << "\n\n";
         // Call the command's function with the rest of the arguments.
-        return it->second.func(argc - 1, argv + 1);
+        try {
+            return it->second.func(argc - 1, argv + 1);
+        } catch (const std::exception& ex) {
+            std::cerr << "Error in " << cmd << ": " << ex.what() << '\n';
+            return 1;
+        }
     }
 
     // Prints all available commands.
