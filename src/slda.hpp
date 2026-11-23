@@ -159,22 +159,30 @@ public:
         RowMajorMatrixXf* ss = nullptr,
         std::vector<std::unordered_map<uint32_t, float>>* phi0 = nullptr,
         int32_t* n_iter = nullptr, double* final_meanchange = nullptr,
-        bool parallelRows = false, EStepProfile* profile = nullptr)
+        bool parallelRows = false, EStepProfile* profile = nullptr,
+        const std::function<void(uint64_t, uint64_t)>& memoryObserver = {})
     {
+        struct FinishMemory {
+            const std::function<void(uint64_t, uint64_t)>& observer;
+            ~FinishMemory() noexcept {
+                // Optional accounting must not terminate exception unwinding.
+                try { if (observer) observer(0, 0); } catch (...) {}
+            }
+        } finishMemory{memoryObserver};
         if (fit_background_ && phi0 == nullptr) {
             error("%s: background mode requires phi0 storage", __func__);
         }
         if (batch.storageMode == Minibatch::StorageMode::SingleMolecule) {
             if (fit_background_) {
-                return do_e_step_single_molecule_bg(batch, *phi0, ss, n_iter, final_meanchange, parallelRows, profile);
+                return do_e_step_single_molecule_bg(batch, *phi0, ss, n_iter, final_meanchange, parallelRows, profile, memoryObserver);
             }
-            return do_e_step_single_molecule(batch, ss, n_iter, final_meanchange, parallelRows, profile);
+            return do_e_step_single_molecule(batch, ss, n_iter, final_meanchange, parallelRows, profile, memoryObserver);
         }
         if (fit_background_) {
             if (profile) error("E-step profiling is unsupported for sparse background SLDA");
-            return do_e_step_bg(batch, *phi0, ss, n_iter, final_meanchange, parallelRows);
+            return do_e_step_bg(batch, *phi0, ss, n_iter, final_meanchange, parallelRows, memoryObserver);
         }
-        return do_e_step_standard(batch, ss, n_iter, final_meanchange, parallelRows, profile);
+        return do_e_step_standard(batch, ss, n_iter, final_meanchange, parallelRows, profile, memoryObserver);
     }
 
     void approx_ll(Minibatch& batch) {
@@ -245,7 +253,8 @@ public:
 
     float do_e_step_standard(Minibatch& batch, RowMajorMatrixXf* ss = nullptr,
         int32_t* n_iter = nullptr, double* final_meanchange = nullptr, bool parallelRows = false,
-        EStepProfile* profile = nullptr) {
+        EStepProfile* profile = nullptr,
+        const std::function<void(uint64_t, uint64_t)>& memoryObserver = {}) {
         // (N x M) * (M x K) = (N x K)
         RowMajorMatrixXf Xb = batch.mtx * Elog_beta_;
         RowMajorMatrixXf alpha = get_alpha(batch);
@@ -267,6 +276,17 @@ public:
         int it = 0;
         GammaWorkspace gammaWorkspace(batch.N, batch.n, K_, parallelRows, 8);
         if (profile) profile->mark(EStepProfile::Setup);
+        auto reportMemory = [&] {
+            if (!memoryObserver) return;
+            uint64_t live = tile_memory_bytes(static_cast<long double>(Xb.size() + alpha.size() + gamma_old.size()) * sizeof(float) + 0);
+            live = tile_memory_add(live, gammaWorkspace.memoryBytes());
+            const uint64_t phiBytes = tile_memory_bytes(static_cast<long double>(batch.phi.size() + phi_old.size()) * sizeof(float));
+            live = tile_memory_add(live, phiBytes);
+            const uint64_t phiPeak = tile_memory_bytes(2.0L * batch.N * K_ * sizeof(float));
+            memoryObserver(live, tile_memory_add(live, tile_memory_add(phiPeak > phiBytes ? phiPeak - phiBytes : 0,
+                tile_memory_bytes(4.0L * batch.n * K_ * sizeof(float)))));
+        };
+        reportMemory();
         while (it < max_iter_inner_ && meanchange_phi > tol_) {
             it++;
             Elog_theta = dirichlet_entropy_2d(batch.gamma);
@@ -326,6 +346,7 @@ public:
                 meanchange_phi = mean_max_row_change(batch.phi, phi_old);
             phi_old = batch.phi;
             if (profile) profile->mark(EStepProfile::Convergence);
+            if (it <= 2) reportMemory();
             if (verbose_ > 2 || (verbose_ > 1 && it % 10 == 0)) {
                 printf("E-step, iteration %d, mean change in gamma: %.4e; mean change in phi: %.4e\n", it, meanchange, meanchange_phi);
             }
@@ -366,7 +387,8 @@ public:
     float do_e_step_single_molecule(Minibatch& batch,
         RowMajorMatrixXf* ss = nullptr,
         int32_t* n_iter = nullptr, double* final_meanchange = nullptr, bool parallelRows = false,
-        EStepProfile* profile = nullptr) {
+        EStepProfile* profile = nullptr,
+        const std::function<void(uint64_t, uint64_t)>& memoryObserver = {}) {
         if (batch.storageMode != Minibatch::StorageMode::SingleMolecule) {
             error("%s: expected SingleMolecule minibatch", __func__);
         }
@@ -374,12 +396,10 @@ public:
             error("%s: inconsistent SingleMolecule minibatch layout", __func__);
         }
 
-        RowMajorMatrixXf Xb(batch.N, K_);
         for (int32_t i = 0; i < batch.N; ++i) {
             if (batch.featureIdx[i] >= static_cast<uint32_t>(M_)) {
                 error("%s: feature index %u out of range [0, %d)", __func__, batch.featureIdx[i], M_);
             }
-            Xb.row(i) = Elog_beta_.row(batch.featureIdx[i]);
         }
         RowMajorMatrixXf alpha = get_alpha(batch);
         init_gamma(batch);
@@ -390,13 +410,27 @@ public:
         double meanchange = tol_ + 1;
         double meanchange_phi = tol_ + 1;
         int it = 0;
-        GammaWorkspace gammaWorkspace(batch.N, batch.n, K_, parallelRows, 16);
+        GammaWorkspace gammaWorkspace(batch.N, batch.n, K_, parallelRows,
+            tbb::this_task_arena::max_concurrency(), 96u * 1024u * 1024u);
         if (profile) profile->mark(EStepProfile::Setup);
+        auto reportMemory = [&] {
+            if (!memoryObserver) return;
+            uint64_t live = tile_memory_bytes(static_cast<long double>(alpha.size() + gamma_old.size() + Elog_theta.size()) * sizeof(float) + 0);
+            live = tile_memory_add(live, gammaWorkspace.memoryBytes());
+            const uint64_t phiBytes = tile_memory_bytes(static_cast<long double>(batch.phi.size() + phi_old.size()) * sizeof(float));
+            live = tile_memory_add(live, phiBytes);
+            const uint64_t phiPeak = tile_memory_bytes(2.0L * batch.N * K_ * sizeof(float));
+            memoryObserver(live, tile_memory_add(live, tile_memory_add(phiPeak > phiBytes ? phiPeak - phiBytes : 0,
+                tile_memory_bytes(4.0L * batch.n * K_ * sizeof(float)))));
+        };
+        reportMemory();
         while (it < max_iter_inner_ && meanchange_phi > tol_) {
             it++;
-            batch.phi = Xb;
+            if (it > 1) batch.phi.swap(phi_old);
+            batch.phi.resize(batch.N, K_);
             // Update phi: phi_i = Xb_i + sum_{j in N(i)} psi_ij * Elog_theta_j
             auto updatePhi = [&](int32_t i) {
+                batch.phi.row(i) = Elog_beta_.row(batch.featureIdx[i]);
                 for (uint32_t e = batch.rowOffsets[i]; e < batch.rowOffsets[i + 1]; ++e) {
                     batch.phi.row(i) += batch.psiVal[e] * Elog_theta.row(batch.edgeAnchorIdx[e]);
                 }
@@ -406,7 +440,7 @@ public:
             if (profile) profile->mark(EStepProfile::PhiUpdate);
             softmax_phi(batch.phi, parallelRows);
             if (profile) profile->mark(EStepProfile::PhiNormalize);
-            update_single_molecule_psi(batch, Xb, Elog_theta, parallelRows);
+            update_single_molecule_psi(batch, Elog_theta, parallelRows);
             if (profile) profile->mark(EStepProfile::PsiUpdate);
             if (!gammaWorkspace.accumulate(batch.gamma, alpha, [&](RowMajorMatrixXf& part, int i) {
                     for (uint32_t e = batch.rowOffsets[i]; e < batch.rowOffsets[i + 1]; ++e)
@@ -426,9 +460,9 @@ public:
             meanchange = mean_max_row_change(batch.gamma, gamma_old);
             gamma_old = std::move(batch.gamma);
             if (it > 0)
-                meanchange_phi = mean_max_row_change(batch.phi, phi_old);
-            phi_old = batch.phi;
+                meanchange_phi = feature_row_change(batch.phi, phi_old, parallelRows);
             if (profile) profile->mark(EStepProfile::Convergence);
+            if (it <= 2) reportMemory();
             if (verbose_ > 2 || (verbose_ > 1 && it % 10 == 0)) {
                 printf("SingleMolecule E-step, iteration %d, mean change in gamma: %.4e; mean change in phi: %.4e\n", it, meanchange, meanchange_phi);
             }
@@ -458,8 +492,9 @@ public:
                 }
             }
             Elog_theta = dirichlet_entropy_2d(gamma_old);
-            batch.phi = Xb;
+            batch.phi.resize(batch.N, K_);
             for (int32_t i = 0; i < batch.N; ++i) {
+                batch.phi.row(i) = Elog_beta_.row(batch.featureIdx[i]);
                 for (uint32_t e = batch.rowOffsets[i]; e < batch.rowOffsets[i + 1]; ++e) {
                     batch.phi.row(i) += batch.psiVal[e] * Elog_theta.row(batch.edgeAnchorIdx[e]);
                 }
@@ -473,7 +508,8 @@ public:
     float do_e_step_bg(Minibatch& batch,
         std::vector<std::unordered_map<uint32_t, float>>& phi0,
         RowMajorMatrixXf* ss = nullptr,
-        int32_t* n_iter = nullptr, double* final_meanchange = nullptr, bool parallelRows = false) {
+        int32_t* n_iter = nullptr, double* final_meanchange = nullptr, bool parallelRows = false,
+        const std::function<void(uint64_t, uint64_t)>& memoryObserver = {}) {
         SparseMatrix<float, Eigen::RowMajor> fgmtx = batch.mtx; // N x M
         const float pi0 = static_cast<float> (a0_ / (a0_ + b0_));
         phi0.clear();
@@ -506,6 +542,16 @@ public:
         double meanchange = tol_ + 1;
         double meanchange_phi = tol_ + 1;
         int it = 0;
+        auto reportMemory = [&] {
+            if (!memoryObserver) return;
+            uint64_t live = tile_memory_bytes(static_cast<long double>(Xb.size() + alpha.size() + gamma_old.size() + Elog_theta.size()) * sizeof(float) + static_cast<long double>(fgmtx.nonZeros()) * (128 + 2 * sizeof(float)));
+            const uint64_t phiBytes = tile_memory_bytes(static_cast<long double>(batch.phi.size() + phi_old.size()) * sizeof(float));
+            live = tile_memory_add(live, phiBytes);
+            const uint64_t phiPeak = tile_memory_bytes(2.0L * batch.N * K_ * sizeof(float));
+            memoryObserver(live, tile_memory_add(live, tile_memory_add(phiPeak > phiBytes ? phiPeak - phiBytes : 0,
+                tile_memory_bytes(4.0L * batch.n * K_ * sizeof(float)))));
+        };
+        reportMemory();
         while (it < max_iter_inner_ && meanchange > tol_) {
             it++;
             // Update phi.
@@ -551,6 +597,7 @@ public:
             if (it > 0)
                 meanchange_phi = mean_max_row_change(batch.phi, phi_old);
             phi_old = batch.phi;
+            if (it <= 2) reportMemory();
             if (verbose_ > 2 || (verbose_ > 1 && it % 10 == 0)) {
                 printf("E-step, iteration %d, mean change in gamma: %.4e; mean change in phi: %.4e\n", it, meanchange, meanchange_phi);
             }
@@ -594,7 +641,8 @@ public:
         std::vector<std::unordered_map<uint32_t, float>>& phi0,
         RowMajorMatrixXf* ss = nullptr,
         int32_t* n_iter = nullptr, double* final_meanchange = nullptr, bool parallelRows = false,
-        EStepProfile* profile = nullptr) {
+        EStepProfile* profile = nullptr,
+        const std::function<void(uint64_t, uint64_t)>& memoryObserver = {}) {
         if (batch.storageMode != Minibatch::StorageMode::SingleMolecule) {
             error("%s: expected SingleMolecule minibatch", __func__);
         }
@@ -624,6 +672,16 @@ public:
         double meanchange_phi = tol_ + 1;
         int it = 0;
         if (profile) profile->mark(EStepProfile::Setup);
+        auto reportMemory = [&] {
+            if (!memoryObserver) return;
+            uint64_t live = tile_memory_bytes(static_cast<long double>(Xb.size() + alpha.size() + gamma_old.size() + Elog_theta.size()) * sizeof(float) + static_cast<long double>(batch.N) * 128 + tile_vector_bytes(fgWeight));
+            const uint64_t phiBytes = tile_memory_bytes(static_cast<long double>(batch.phi.size() + phi_old.size()) * sizeof(float));
+            live = tile_memory_add(live, phiBytes);
+            const uint64_t phiPeak = tile_memory_bytes(2.0L * batch.N * K_ * sizeof(float));
+            memoryObserver(live, tile_memory_add(live, tile_memory_add(phiPeak > phiBytes ? phiPeak - phiBytes : 0,
+                tile_memory_bytes(4.0L * batch.n * K_ * sizeof(float)))));
+        };
+        reportMemory();
         while (it < max_iter_inner_ && meanchange > tol_) {
             it++;
             batch.phi = Xb;
@@ -667,6 +725,7 @@ public:
                 meanchange_phi = mean_max_row_change(batch.phi, phi_old);
             phi_old = batch.phi;
             if (profile) profile->mark(EStepProfile::Convergence);
+            if (it <= 2) reportMemory();
             if (verbose_ > 2 || (verbose_ > 1 && it % 10 == 0)) {
                 printf("SingleMolecule background E-step, iteration %d, mean change in gamma: %.4e; mean change in phi: %.4e\n", it, meanchange, meanchange_phi);
             }
@@ -711,9 +770,9 @@ private:
         int shards = 0;
         std::vector<RowMajorMatrixXf> parts;
 
-        GammaWorkspace(int N, int n, int K, bool parallelRows, int maxShards) : nRows(N) {
+        GammaWorkspace(int N, int n, int K, bool parallelRows, int maxShards, size_t scratchBytes = 16u * 1024u * 1024u) : nRows(N) {
             const size_t shardBytes = static_cast<size_t>(n) * static_cast<size_t>(K) * sizeof(float);
-            const size_t scratchShards = shardBytes ? (16u * 1024u * 1024u) / shardBytes : 0;
+            const size_t scratchShards = shardBytes ? scratchBytes / shardBytes : 0;
             shards = parallelRows && N >= 8192
                 ? static_cast<int>(std::min({static_cast<size_t>(maxShards),
                     static_cast<size_t>(tbb::this_task_arena::max_concurrency()),
@@ -721,6 +780,13 @@ private:
             if (shards < 2) return;
             parts.resize(static_cast<size_t>(shards));
             for (auto& part : parts) part.resize(n, K);
+        }
+
+        uint64_t memoryBytes() const {
+            uint64_t bytes = tile_vector_bytes(parts);
+            for (const auto& part : parts) bytes = tile_memory_add(bytes,
+                tile_memory_bytes(static_cast<long double>(part.size()) * sizeof(float)));
+            return bytes;
         }
 
         template<class UpdateRow>
@@ -810,14 +876,42 @@ private:
         }
     }
 
+    static float feature_row_change(const RowMajorMatrixXf& a,
+        const RowMajorMatrixXf& b, bool parallelRows) {
+        if (a.rows() != b.rows() || a.cols() != b.cols())
+            return std::numeric_limits<float>::infinity();
+        if (!parallelRows || a.rows() < 1024) return mean_max_row_change(a, b);
+        // Keep the scalar summation order while parallelizing the expensive K-wide scan.
+        VectorXf maxima(a.rows());
+        tbb::parallel_for(0, static_cast<int>(a.rows()), [&](int i) {
+            maxima(i) = (a.row(i) - b.row(i)).cwiseAbs().maxCoeff();
+        });
+        float total = 0;
+        for (int i = 0; i < maxima.size(); ++i) total += maxima(i);
+        return total / a.rows();
+    }
+
+    void update_single_molecule_psi(Minibatch& batch,
+        const RowMajorMatrixXf& theta, bool parallelRows) const {
+        update_single_molecule_psi_rows(batch, theta, parallelRows,
+            [&](int i) { return batch.phi.row(i).dot(Elog_beta_.row(batch.featureIdx[i])); });
+    }
+
     void update_single_molecule_psi(Minibatch& batch,
         const RowMajorMatrixXf& Xb, const RowMajorMatrixXf& Elog_theta,
         bool parallelRows = false) const
     {
-        VectorXf extra = (batch.phi.array() * Xb.array()).rowwise().sum();
+        update_single_molecule_psi_rows(batch, Elog_theta, parallelRows,
+            [&](int i) { return batch.phi.row(i).dot(Xb.row(i)); });
+    }
+
+    template<class FeatureScore>
+    void update_single_molecule_psi_rows(Minibatch& batch,
+        const RowMajorMatrixXf& Elog_theta, bool parallelRows, FeatureScore featureScore) const {
         auto updateRow = [&](int32_t i) {
             const uint32_t start = batch.rowOffsets[i];
             const uint32_t end = batch.rowOffsets[i + 1];
+            const float extra = featureScore(i);
             if (start == end) {
                 return;
             }
@@ -825,7 +919,7 @@ private:
                 float rowMax = -std::numeric_limits<float>::infinity();
                 for (uint32_t e = start; e < end; ++e) {
                     const uint32_t j = batch.edgeAnchorIdx[e];
-                    const float score = batch.wijVal[e] + batch.phi.row(i).dot(Elog_theta.row(j)) + extra(i);
+                    const float score = batch.wijVal[e] + batch.phi.row(i).dot(Elog_theta.row(j)) + extra;
                     batch.psiVal[e] = score;
                     rowMax = std::max(rowMax, score);
                 }
@@ -840,7 +934,7 @@ private:
                 float rowsum = 0.0f;
                 for (uint32_t e = start; e < end; ++e) {
                     const uint32_t j = batch.edgeAnchorIdx[e];
-                    const float score = batch.wijVal[e] + batch.phi.row(i).dot(Elog_theta.row(j)) + extra(i);
+                    const float score = batch.wijVal[e] + batch.phi.row(i).dot(Elog_theta.row(j)) + extra;
                     const float val = expit(score);
                     batch.psiVal[e] = val;
                     rowsum += val;

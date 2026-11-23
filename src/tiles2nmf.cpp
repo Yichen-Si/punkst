@@ -8,7 +8,7 @@
 #include <utility>
 #include <unordered_map>
 
-void PixelEM::run_em_mlr(Minibatch& batch, EMstats& stats, int max_iter, double tol, bool parallelRows) const {
+void PixelEM::run_em_mlr(Minibatch& batch, EMstats& stats, int max_iter, double tol, bool parallelRows, const std::function<void(uint64_t, uint64_t)>& memoryObserver) const {
     if (!mlr_initialized_) {
         error("%s: not initialized, run init_global_parameter first", __func__);
     }
@@ -25,12 +25,22 @@ void PixelEM::run_em_mlr(Minibatch& batch, EMstats& stats, int max_iter, double 
     }
     RowMajorMatrixXf theta_old = batch.theta;
     RowMajorMatrixXf Xb = batch.mtx * logBeta_; // N x K
+    if (memoryObserver) {
+        const uint64_t live = tile_memory_bytes(static_cast<long double>(Xb.size() + theta_old.size()) * sizeof(float));
+        memoryObserver(live, tile_memory_add(live, tile_memory_bytes(2.0L * batch.n * M_ * sizeof(float) +
+            static_cast<long double>(batch.N) * K_ * sizeof(float))));
+    }
     double meanchange_theta = tol + 1.0;
     debug("%s: Starting EM", __func__);
     int iter = 0;
     for (; iter < max_iter; iter++) {
         SparseRowMatf ymtx = batch.psi.transpose() * batch.mtx; // n x M
         batch.theta = mlr_.predict(ymtx); // n x K
+        if (memoryObserver && iter < 2) {
+            const uint64_t live = tile_memory_bytes(static_cast<long double>(Xb.size() + theta_old.size()) * sizeof(float) +
+                static_cast<long double>(ymtx.data().allocatedSize()) * 8 + (ymtx.outerSize() + 1.0L) * sizeof(int));
+            memoryObserver(live, tile_memory_add(live, tile_memory_bytes(static_cast<long double>(batch.N) * K_ * sizeof(float))));
+        }
         auto updateRow = [&](int j) {
             for (SparseRowMatf::InnerIterator it1(batch.psi, j), it2(batch.wij, j); it1 && it2; ++it1, ++it2) {
                 int i = it1.col();
@@ -59,7 +69,7 @@ void PixelEM::run_em_mlr(Minibatch& batch, EMstats& stats, int max_iter, double 
     notice("%s: Finished EM with %d iterations. Final mean max change in theta: %.4e", __func__, iter, meanchange_theta);
 }
 
-void PixelEM::run_em_pnmf(Minibatch& batch, EMstats& stats, int max_iter, double tol, std::vector<std::unordered_map<uint32_t, float>>* phi0, bool parallelRows) const {
+void PixelEM::run_em_pnmf(Minibatch& batch, EMstats& stats, int max_iter, double tol, std::vector<std::unordered_map<uint32_t, float>>* phi0, bool parallelRows, const std::function<void(uint64_t, uint64_t)>& memoryObserver) const {
     if (!pnmf_initialized_) {
         error("%s: not initialized, run init_global_parameter first", __func__);
     }
@@ -99,6 +109,13 @@ void PixelEM::run_em_pnmf(Minibatch& batch, EMstats& stats, int max_iter, double
     double meanchange_theta = tol + 1.0;
     double avg_iters = 0.0f;
     // RowMajorMatrixXf Xb = batch.mtx * logBeta_; // N x K
+    if (memoryObserver) {
+        const uint64_t live = tile_memory_bytes(static_cast<long double>(theta_old.size()) * sizeof(float) +
+            static_cast<long double>(mtx_local.data().allocatedSize()) * 8 +
+            (fit_background_ ? static_cast<long double>(batch.mtx.nonZeros()) * 128 : 0));
+        memoryObserver(live, tile_memory_add(live, tile_memory_bytes(2.0L * batch.n * M_ * sizeof(float) +
+            static_cast<long double>(batch.N) * K_ * sizeof(float))));
+    }
     debug("%s: Starting EM", __func__);
     int iter = 0;
     for (; iter < max_iter; iter++) {
@@ -144,6 +161,12 @@ void PixelEM::run_em_pnmf(Minibatch& batch, EMstats& stats, int max_iter, double
         MatrixXf loglam = (((beta_f_ * batch.theta.transpose()).array().exp() - 1.0)).max(1e-12).log(); // M x n
 
         RowMajorMatrixXf theta_norm = rowNormalize(batch.theta);
+        if (memoryObserver && iter < 2) {
+            const uint64_t live = tile_memory_bytes(static_cast<long double>(theta_old.size() + loglam.size() + theta_norm.size()) * sizeof(float) +
+                static_cast<long double>(ymtx.data().allocatedSize() + mtx_local.data().allocatedSize()) * 8 +
+                (fit_background_ ? static_cast<long double>(batch.mtx.nonZeros()) * 128 : 0));
+            memoryObserver(live, tile_memory_add(live, tile_memory_bytes(static_cast<long double>(batch.N) * K_ * sizeof(float))));
+        }
         auto updateRow = [&](int i) {
             for (SparseRowMatf::InnerIterator it1(batch.psi, i), it2(batch.wij, i); it1 && it2; ++it1, ++it2) {
                 int j = it1.col();
@@ -346,7 +369,9 @@ void Tiles2NMF<T>::processTile(TileData<T>& tileData, int threadId, int ticket, 
     if (nAnchors <= 0) {
         return;
     }
+    Base::observeJobMemory(threadId, tileData, &minibatch, &anchors);
     double avgDegree = makeMinibatch(tileData, anchors, minibatch);
+    Base::observeJobMemory(threadId, tileData, &minibatch, &anchors);
     const size_t nPixels = (Base::coordDim_ == MinibatchCoordDim::Dim3)
         ? tileData.coords3d.size() : tileData.coords.size();
     debug("%s: Thread %d (ticket %d) made minibatch with %zu pixels and average degree %.2f",
@@ -358,9 +383,10 @@ void Tiles2NMF<T>::processTile(TileData<T>& tileData, int threadId, int ticket, 
     // store background probability (per pixel per feature)
     std::vector<std::unordered_map<uint32_t, float>> phi0;
     empois_.run_em(minibatch, stats, -1, -1, &phi0,
-                   Base::activeJobs_.load(std::memory_order_relaxed) < Base::nThreads);
+                   Base::activeJobs_.load(std::memory_order_relaxed) < Base::nThreads, Base::inferenceMemoryObserver(threadId));
     debug("%s: Thread %d (ticket %d) finished EM", __func__, threadId, ticket);
 
+    Base::observeJobMemory(threadId, tileData, &minibatch, &anchors);
     MatrixXf topVals;
     MatrixXi topIds;
     findTopK(topVals, topIds, minibatch.phi, topk_);

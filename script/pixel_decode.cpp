@@ -100,6 +100,7 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
     bool singleFeaturePixel = false;
     bool singleMolecule = false;
     bool profileEStep = false;
+    bool profileScheduler = false;
     bool featureIsIndex = false;
     bool coordsAreInt = false;
     bool outputAnchor = false;
@@ -165,6 +166,7 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
       .add_option("threads", "Number of threads to use (default: 1)", nThreads)
       .add_option("max-concurrent-tiles", "Maximum simultaneously processed tiles (default: --threads)", maxConcurrentTiles)
       .add_option("max-ram-gb", "Best-effort RAM target in decimal GB (default: no target)", maxRamGb)
+      .add_option("profile-scheduler", "Write memory admission decisions to <out-pref>.scheduler_profile.tsv", profileScheduler)
       .add_option("profile-e-step", "Write per-minibatch SLDA E-step timing TSV", profileEStep)
       .add_option("seed", "Random seed", seed);
     // Background model options
@@ -535,6 +537,7 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
                 }
                 configure_decoder(decoder, ds.anchorFile, true);
                 decoder.setParallelLimits(maxConcurrentTiles, maxRamGb);
+                decoder.setProfileScheduler(profileScheduler);
                 decoder.run();
             } else {
                 Tiles2NMF<float> decoder(
@@ -547,6 +550,7 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
                 }
                 configure_decoder(decoder, ds.anchorFile, true);
                 decoder.setParallelLimits(maxConcurrentTiles, maxRamGb);
+                decoder.setProfileScheduler(profileScheduler);
                 decoder.run();
             }
         }
@@ -577,6 +581,7 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
             configure_decoder(tiles2slda, ds.anchorFile, !use3D);
             if (profileEStep) tiles2slda.setProfileEStep();
             tiles2slda.setParallelLimits(maxConcurrentTiles, maxRamGb);
+            tiles2slda.setProfileScheduler(profileScheduler);
             tiles2slda.run();
         } else {
             Tiles2SLDA<float> tiles2slda(nThreads, decoderRadius, decoderPadding, ds.outPref, tmpDirPath, lda, tileReader, parser, ioConfig, seed, minInitCount, halfLifeDist, pixelResolution, 0, topK, verbose, debug_, geometryUnitSize, nMoves, inMemory);
@@ -587,6 +592,7 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
             configure_decoder(tiles2slda, ds.anchorFile, !use3D);
             if (profileEStep) tiles2slda.setProfileEStep();
             tiles2slda.setParallelLimits(maxConcurrentTiles, maxRamGb);
+            tiles2slda.setProfileScheduler(profileScheduler);
             tiles2slda.run();
         }
     }

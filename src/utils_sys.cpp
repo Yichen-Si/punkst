@@ -1,6 +1,32 @@
 #include "utils_sys.hpp"
 #include <unistd.h>
 #include <cerrno>
+#include <limits>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#endif
+
+std::optional<uint64_t> process_rss_bytes() {
+#if defined(__linux__)
+    std::ifstream statm("/proc/self/statm");
+    uint64_t pages = 0, resident = 0;
+    const long pageSize = ::sysconf(_SC_PAGESIZE);
+    if (pageSize > 0 && (statm >> pages >> resident) &&
+        resident <= std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(pageSize)) {
+        return resident * static_cast<uint64_t>(pageSize);
+    }
+#elif defined(__APPLE__)
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO,
+                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS &&
+        count >= TASK_VM_INFO_COUNT) {
+        return info.resident_size;
+    }
+#endif
+    return std::nullopt;
+}
 
 bool createDirectory(const std::string& dir) {
     if (std::filesystem::exists(dir)) {

@@ -243,6 +243,10 @@ public:
         auto it = tile_map_.find(tile);
         return it == tile_map_.end() ? 0 : it->second.idx.ed - it->second.idx.st;
     }
+    uint64_t getTileRecordCount(const TileKey& tile) const {
+        auto it = tile_map_.find(tile);
+        return it == tile_map_.end() ? 0 : it->second.idx.n;
+    }
     void getBlockList(std::vector<TileInfo>& blockList) const {
         blockList = blocks_;
     }

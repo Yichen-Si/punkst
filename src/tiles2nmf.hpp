@@ -87,15 +87,22 @@ public:
         min_ct_ = min_ct;
     }
 
-    void run_em(Minibatch& batch, EMstats& stats, int max_iter = -1, double tol = -1, std::vector<std::unordered_map<uint32_t, float>>* phi0 = nullptr, bool parallelRows = false) const {
+    void run_em(Minibatch& batch, EMstats& stats, int max_iter = -1, double tol = -1, std::vector<std::unordered_map<uint32_t, float>>* phi0 = nullptr, bool parallelRows = false, const std::function<void(uint64_t, uint64_t)>& memoryObserver = {}) const {
+        struct FinishMemory {
+            const std::function<void(uint64_t, uint64_t)>& observer;
+            ~FinishMemory() noexcept {
+                // Optional accounting must not terminate exception unwinding.
+                try { if (observer) observer(0, 0); } catch (...) {}
+            }
+        } finishMemory{memoryObserver};
         if (mlr_initialized_) {
-            run_em_mlr(batch, stats, max_iter, tol, parallelRows);
+            run_em_mlr(batch, stats, max_iter, tol, parallelRows, memoryObserver);
             return;
         }
         if (!pnmf_initialized_) {
             error("%s: model not initialized, call init_pnmf or init_mlr first", __func__);
         }
-        run_em_pnmf(batch, stats, max_iter, tol, phi0, parallelRows);
+        run_em_pnmf(batch, stats, max_iter, tol, phi0, parallelRows, memoryObserver);
     }
 
     template<typename Derived>
@@ -113,7 +120,7 @@ public:
         mlr_initialized_ = true;
     }
 
-    void run_em_mlr(Minibatch& batch, EMstats& stats, int max_iter = -1, double tol = -1, bool parallelRows = false) const;
+    void run_em_mlr(Minibatch& batch, EMstats& stats, int max_iter = -1, double tol = -1, bool parallelRows = false, const std::function<void(uint64_t, uint64_t)>& memoryObserver = {}) const;
 
     template<typename Derived>
     void init_pnmf(const Eigen::MatrixBase<Derived>& beta, MLEOptions opts, double L = 1000, bool exact = false) {
@@ -141,7 +148,7 @@ public:
         beta0_ = beta0;
     }
 
-    void run_em_pnmf(Minibatch& batch, EMstats& stats, int max_iter = -1, double tol = -1, std::vector<std::unordered_map<uint32_t, float>>* phi0 = nullptr, bool parallelRows = false) const;
+    void run_em_pnmf(Minibatch& batch, EMstats& stats, int max_iter = -1, double tol = -1, std::vector<std::unordered_map<uint32_t, float>>* phi0 = nullptr, bool parallelRows = false, const std::function<void(uint64_t, uint64_t)>& memoryObserver = {}) const;
 
     bool is_mlr_initialized() const {return mlr_initialized_;}
     bool is_pnmf_initialized() const {return pnmf_initialized_;}
@@ -182,6 +189,19 @@ public:
         Base::configureOutputMode();
     }
     int32_t getFactorCount() const override { return K_; }
+    std::string memoryDecoderMode() const override { return Base::outputBackgroundProbDense_ || Base::outputBackgroundProbExpand_ ? "nmf-background" : "nmf"; }
+    uint64_t memoryAuxiliary(uint64_t anchors) const override {
+        return tile_memory_bytes(2.0L * anchors * M_ * sizeof(float));
+    }
+    uint64_t memoryAnchorEstimate(uint64_t rows) const override {
+        if (Base::coordDim_ == MinibatchCoordDim::Dim3) return rows;
+        const long double step = std::sqrt(3.0L) * hexGrid_.size / std::max(1, nMoves_);
+        if (!(step > 0)) return rows;
+        const long double width = Base::tileSize + 2 * Base::r;
+        return std::min(rows, tile_memory_bytes((std::ceil(width / step) + 3) *
+            (std::ceil(width / (step * 0.866025403784)) + 3)));
+    }
+
 
 protected:
     using Base = Tiles2MinibatchBase<T>;

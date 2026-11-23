@@ -86,7 +86,7 @@ void Tiles2SLDA<T>::setProfileEStep() {
     if (!profileStream_) error("Cannot open E-step profile for %s", outPref.c_str());
     profileStream_ << "phase\tsource\tticket\tobservations\tanchors\tfeatures\ttopics\titerations\tparallel_rows\ttotal_ms"
         "\tsetup_ms\ttheta_ms\tphi_update_ms\tphi_normalize_ms\tpsi_update_ms\tpsi_normalize_ms"
-        "\tgamma_ms\tbackground_ms\tconvergence_ms\tsufficient_stats_ms\tother_ms\n";
+        "\tgamma_ms\tbackground_ms\tconvergence_ms\tsufficient_stats_ms\tother_ms\tpostprocess_ms\n";
     profileEStep_ = true;
 }
 
@@ -379,7 +379,9 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
     const size_t nObsInput = (Base::coordDim_ == MinibatchCoordDim::Dim3)
         ? (Base::isSingleMoleculeMode() ? tileData.singleMolecule3D().coords3dFloat.size() : (Base::useExtended_ ? tileData.extended3D().extPts3d.size() : tileData.standard3D().pts3d.size()))
         : (Base::isSingleMoleculeMode() ? tileData.singleMolecule2D().coordsFloat.size() : (Base::useExtended_ ? tileData.extended2D().extPts.size() : tileData.standard2D().pts.size()));
+    Base::observeJobMemory(threadId, tileData, &minibatch, &anchors);
     double avgDegree = makeMinibatch(tileData, anchors, minibatch);
+    Base::observeJobMemory(threadId, tileData, &minibatch, &anchors);
     const size_t nPixels = (Base::coordDim_ == MinibatchCoordDim::Dim3)
         ? (Base::isSingleMoleculeMode() ? tileData.singleMolecule3D().coords3dFloat.size() : tileData.coords3d.size())
         : (Base::isSingleMoleculeMode() ? tileData.singleMolecule2D().coordsFloat.size() : tileData.coords.size());
@@ -423,27 +425,15 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
     if (profilePtr) profile.begin();
     if (fitBackground_) {
         f0 = slda_.do_e_step(minibatch, nullptr, &phi0, &n_iter, &delta,
-                             parallelRows, profilePtr);
+                             parallelRows, profilePtr, Base::inferenceMemoryObserver(threadId));
         phi0_ptr = &phi0;
     } else {
         f0 = slda_.do_e_step(minibatch, nullptr, nullptr, &n_iter, &delta,
-                             parallelRows, profilePtr);
+                             parallelRows, profilePtr, Base::inferenceMemoryObserver(threadId));
     }
-    if (profilePtr) {
-        const double totalMs = profile.total();
-        const auto& ctx = Base::workerOutputContext_[static_cast<size_t>(threadId)];
-        std::lock_guard<std::mutex> lock(profileMutex_);
-        profileStream_ << (ctx.kind == Base::OutputSourceKind::MainTile ? "tile" : "boundary") << '\t';
-        if (ctx.kind == Base::OutputSourceKind::MainTile)
-            profileStream_ << ctx.tile.row << ',' << ctx.tile.col;
-        else
-            profileStream_ << static_cast<int32_t>(ctx.boundaryKey);
-        profileStream_ << '\t' << ticket << '\t' << minibatch.N << '\t' << minibatch.n
-            << '\t' << M_ << '\t' << K_ << '\t' << n_iter << '\t' << parallelRows
-            << '\t' << totalMs;
-        for (double ms : profile.ms) profileStream_ << '\t' << ms;
-        profileStream_ << '\n' << std::flush;
-    }
+    Base::observeJobMemory(threadId, tileData, &minibatch, &anchors);
+    const double estepTotalMs = profilePtr ? profile.total() : 0.0;
+    const auto postStart = profilePtr ? EStepProfile::Clock::now() : EStepProfile::Clock::time_point{};
     RowMajorMatrixXf localPseudobulk = RowMajorMatrixXf::Zero(M_, K_);
     VectorXf localBackground = VectorXf::Zero(M_);
     std::vector<uint8_t> internalRows(static_cast<size_t>(minibatch.N), 0);
@@ -476,9 +466,26 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
         if (fitBackground_) localBackground(feature) += count * background;
     }
     RowMajorMatrixXf local_cmtx = RowMajorMatrixXf::Zero(K_, K_);
-    for (int32_t row = 0; row < minibatch.N; ++row) {
-        if (internalRows[row])
-            local_cmtx.noalias() += minibatch.phi.row(row).transpose() * minibatch.phi.row(row);
+    const int confusionShards = Base::usesFeatureSpecificMode() && parallelRows
+        ? std::min(static_cast<int>(tbb::this_task_arena::max_concurrency()), minibatch.N / 4096) : 0;
+    if (confusionShards >= 2) {
+        std::vector<RowMajorMatrixXf> parts(static_cast<size_t>(confusionShards));
+        tbb::parallel_for(0, confusionShards, [&](int shard) {
+            auto& part = parts[shard];
+            part = RowMajorMatrixXf::Zero(K_, K_);
+            const int first = static_cast<int>(static_cast<int64_t>(minibatch.N) * shard / confusionShards);
+            const int last = static_cast<int>(static_cast<int64_t>(minibatch.N) * (shard + 1) / confusionShards);
+            for (int row = first; row < last; ++row) {
+                if (internalRows[row])
+                    part.noalias() += minibatch.phi.row(row).transpose() * minibatch.phi.row(row);
+            }
+        });
+        for (const auto& part : parts) local_cmtx += part;
+    } else {
+        for (int32_t row = 0; row < minibatch.N; ++row) {
+            if (internalRows[row])
+                local_cmtx.noalias() += minibatch.phi.row(row).transpose() * minibatch.phi.row(row);
+        }
     }
     {
         std::lock_guard<std::mutex> lock(pseudobulkMutex_);
@@ -501,6 +508,22 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
     findTopK(topVals, topIds, minibatch.phi, topk_);
     ResultBuf result = Base::formatPixelResult(tileData, topVals, topIds, ticket, phi0_ptr);
     Base::submitPixelResult(std::move(result), threadId);
+    if (profilePtr) {
+        const double totalMs = estepTotalMs;
+        const auto& ctx = Base::workerOutputContext_[static_cast<size_t>(threadId)];
+        std::lock_guard<std::mutex> lock(profileMutex_);
+        profileStream_ << (ctx.kind == Base::OutputSourceKind::MainTile ? "tile" : "boundary") << '\t';
+        if (ctx.kind == Base::OutputSourceKind::MainTile)
+            profileStream_ << ctx.tile.row << ',' << ctx.tile.col;
+        else
+            profileStream_ << static_cast<int32_t>(ctx.boundaryKey);
+        profileStream_ << '\t' << ticket << '\t' << minibatch.N << '\t' << minibatch.n
+            << '\t' << M_ << '\t' << K_ << '\t' << n_iter << '\t' << parallelRows
+            << '\t' << totalMs;
+        for (double ms : profile.ms) profileStream_ << '\t' << ms;
+        profileStream_ << '\t' << std::chrono::duration<double, std::milli>(
+            EStepProfile::Clock::now() - postStart).count() << '\n' << std::flush;
+    }
     if (Base::outputAnchor_) {
         MatrixXf prob = rowNormalize(minibatch.gamma);
         MatrixXf anchorTopVals;

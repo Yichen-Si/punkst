@@ -56,16 +56,16 @@ Current restrictions for both `--single-feature-pixel` and `--single-molecule`:
 ## Parallelism and memory
 
 `pixel-decode` processes the data by tiles in parallel. `--threads` sets the
-total number of threads; by default each thread works on one tile at a time so the peak memory scales with the number of threads. There are two options to separately control the number of threads and the peak memory usage:
-- `--max-concurrent-tiles` limits the number of tiles that can be processed simultaneously. For example, `--threads 8 --max-concurrent-tiles 2` allows two active
-tiles and allocate the remaining threads to within-tile parallelization.
-- `--max-ram-gb` sets a best-effort RAM target; it is **not** a hard limit. On Linux and macOS,
-  the scheduler samples process resident memory and increases tile estimates after an observed excess.
-  It reports the sampled peak for each phase. If RSS sampling fails, it warns and uses fixed estimates
-  for that phase. A tile whose estimate exceeds the target still runs alone, so memory use can exceed
-  the target.
+total number of threads; by default each thread works on one tile at a time so the peak memory scales with the number of threads. There are two options to control the number of threads and the peak memory usage separately:
+- `--max-concurrent-tiles` limits the number of tiles that can be processed simultaneously. For example, `--threads 8 --max-concurrent-tiles 2` allows two active tiles and allocate the remaining threads to within-tile parallelization.
+- `--max-ram-gb` sets a best-effort RAM target; it is **not** a hard limit.
+  The scheduler uses indexed record counts and input bytes, model dimensions, tracked
+  allocations, and process RSS on Linux/macOS. A genuinely oversized job can still
+  run alone with a warning. If RSS queries fail, the scheduler falls back to allocation estimates.
 
-Both limits apply when set. For runtime overhead diagnosis, use `--profile-e-step` to profile the time spent in each inference stage.
+The two options are intended to be used separately, but both apply when set simultaneously.
+
+- `--profile-e-step` and `--profile-scheduler` are for developers.
 
 ## Required Parameters
 
@@ -203,6 +203,8 @@ shortest z interval used in adaptive thin 3D. Default: `0.95`.
 `--max-concurrent-tiles` - Maximum active tiles or boundary jobs. Default: `--threads`.
 
 `--max-ram-gb` - Best-effort RAM target in decimal gigabytes; not a hard limit. Unset by default.
+
+`--profile-scheduler` - Write memory scheduler decisions and allocation snapshots to `<out-pref>.scheduler_profile.tsv`; available for both SLDA and NMF.
 
 `--profile-e-step` - Write per-region SLDA stage timings to `<out-pref>.estep_profile.tsv`. Available for standard pixels without background and either feature-specific mode with or without background; unavailable for NMF.
 

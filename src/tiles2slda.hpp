@@ -29,6 +29,24 @@ public:
     void set_background_prior(VectorXf& eta0, double a0, double b0, bool outputExpand = false);
     void set_background_prior(std::string& bgModelFile, double a0, double b0, bool outputExpand = false);
     int32_t getFactorCount() const override { return K_; }
+    std::string memoryDecoderMode() const override { return fitBackground_ ? "slda-background" : "slda"; }
+    int memoryMatrixCopies() const override { return !fitBackground_ && Base::usesFeatureSpecificMode() ? 2 : 3; }
+    uint64_t memoryAnchorEstimate(uint64_t rows) const override {
+        if (Base::coordDim_ == MinibatchCoordDim::Dim3) return rows;
+        const long double step = std::sqrt(3.0L) * hexGrid_.size / std::max(1, nMoves_);
+        if (!(step > 0)) return rows;
+        const long double width = Base::tileSize + 2 * Base::r;
+        return std::min(rows, tile_memory_bytes((std::ceil(width / step) + 3) *
+            (std::ceil(width / (step * 0.866025403784)) + 3)));
+    }
+    uint64_t memoryScratch(uint64_t rows, uint64_t anchors) const override {
+        if (fitBackground_ || rows < 8192 || !anchors) return 0;
+        const uint64_t per = tile_memory_bytes(static_cast<long double>(anchors) * K_ * sizeof(float));
+        const uint64_t cap = Base::usesFeatureSpecificMode() ? 96u * 1024u * 1024u : 16u * 1024u * 1024u;
+        const uint64_t shards = per ? std::min({static_cast<uint64_t>(Base::nThreads), rows / 4096,
+            cap / per, Base::usesFeatureSpecificMode() ? UINT64_MAX : uint64_t(8)}) : 0;
+        return shards >= 2 ? per * shards : 0;
+    }
 
     protected:
     using Base = Tiles2MinibatchBase<T>;

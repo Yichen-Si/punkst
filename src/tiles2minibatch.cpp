@@ -1,4 +1,5 @@
 #include "tiles2minibatch.hpp"
+#include "tile_memory.hpp"
 #include "numerical_utils.hpp"
 #include <cmath>
 #include <numeric>
@@ -13,35 +14,8 @@
 #include <algorithm>
 #include <limits>
 #include <optional>
-#if defined(__linux__)
-#include <unistd.h>
-#elif defined(__APPLE__)
-#include <mach/mach.h>
-#include <mach/task_info.h>
-#endif
 
 namespace {
-
-std::optional<uint64_t> process_rss_bytes() {
-#if defined(__linux__)
-    std::ifstream statm("/proc/self/statm");
-    uint64_t pages = 0, resident = 0;
-    const long pageSize = ::sysconf(_SC_PAGESIZE);
-    if (pageSize > 0 && (statm >> pages >> resident) &&
-        resident <= std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(pageSize)) {
-        return resident * static_cast<uint64_t>(pageSize);
-    }
-#elif defined(__APPLE__)
-    task_vm_info_data_t info{};
-    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
-    if (task_info(mach_task_self(), TASK_VM_INFO,
-                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS &&
-        count >= TASK_VM_INFO_COUNT) {
-        return info.resident_size;
-    }
-#endif
-    return std::nullopt;
-}
 
 template<typename CoordT>
 void append_record_bytes(std::vector<char>& bytes, const PixTopProbs<CoordT>& obj, size_t recordSize) {
@@ -208,19 +182,135 @@ float Tiles2MinibatchBase<T>::anchor_distance_weight(float dist, float radius, f
 }
 
 template<typename T>
-void Tiles2MinibatchBase<T>::run() {
-    setupOutput();
-    const bool useLegacyWriter = !nativeBinaryRegularTiles_;
-    std::thread writer;
-    if (useLegacyWriter) {
-        writer = std::thread(&Tiles2MinibatchBase<T>::writerWorker, this);
-    }
-    std::thread anchorWriter;
-    if (outputAnchor_) {
-        anchorWriter = std::thread(&Tiles2MinibatchBase<T>::anchorWriterWorker, this);
-    }
+std::string Tiles2MinibatchBase<T>::memoryMode() const {
+    return memoryDecoderMode() + ":" + std::to_string(static_cast<int>(featureSpecificMode_)) +
+        ":" + std::to_string(static_cast<int>(coordDim_)) + ":" +
+        std::to_string(static_cast<int>(inputMode_)) + ":" + std::to_string(static_cast<int>(outputMode_));
+}
 
+template<typename T>
+uint64_t Tiles2MinibatchBase<T>::estimateJobMemory(uint64_t rows, uint64_t inputBytes) const {
+    if (!rows) return tile_memory_bytes(12.0L * inputBytes);
+    const auto hint = memoryLedger_ ? memoryLedger_->hint(memoryMode()) : TileMemoryHint{};
+    const uint64_t anchors = memoryAnchorEstimate(rows);
+    const long double input = rows * hint.value(0, 64.0);
+    const long double edges = rows * std::max(hint.value(1, coordDim_ == MinibatchCoordDim::Dim3 ? 24.0 : 8.0) * 12,
+        hint.value(2, 0));
+    const long double metadata = rows * 20.0L;
+    const long double inference = rows * static_cast<long double>(getFactorCount()) * sizeof(float) * memoryMatrixCopies() +
+        anchors * static_cast<long double>(getFactorCount()) * sizeof(float) * 8 + memoryScratch(rows, anchors) + memoryAuxiliary(anchors);
+    const long double output = rows * (sizeof(PixTopProbs<T>) + 24.0L * topk_ + 64.0L) +
+        rows * static_cast<long double>(getFactorCount()) * sizeof(float) +
+        ((outputOriginalData_ || outputBackgroundProbExpand_) ? inputBytes : 0);
+    return std::max(tile_memory_bytes(12.0L * inputBytes),
+        tile_memory_bytes(input + edges + metadata + std::max(inference, output)));
+}
+
+template<typename T>
+void Tiles2MinibatchBase<T>::observeJobMemory(int slot, const TileData<T>& data,
+    const Minibatch* batch, const std::vector<AnchorPoint>* anchors) {
+    if (!memoryLedger_) return;
+    uint64_t rows = 0;
+    uint64_t input = tile_vector_bytes(data.coords) + tile_vector_bytes(data.coords3d) +
+        tile_vector_bytes(data.idxinternal) + tile_vector_bytes(data.orgpts2pixel) + tile_vector_bytes(data.rowFeatureIdx);
+    std::visit([&](const auto& v) {
+        using V = std::decay_t<decltype(v)>;
+        if constexpr (std::is_same_v<V, Standard2DTileInput<T>>) { rows = v.pts.size(); input = tile_memory_add(input, tile_vector_bytes(v.pts)); }
+        else if constexpr (std::is_same_v<V, Standard3DTileInput<T>>) { rows = v.pts3d.size(); input = tile_memory_add(input, tile_vector_bytes(v.pts3d)); }
+        else if constexpr (std::is_same_v<V, Extended2DTileInput<T>>) { rows = v.extPts.size(); input = tile_memory_add(input, BoundaryBuffer::extendedMemoryBytes(v.extPts)); }
+        else if constexpr (std::is_same_v<V, Extended3DTileInput<T>>) { rows = v.extPts3d.size(); input = tile_memory_add(input, BoundaryBuffer::extendedMemoryBytes(v.extPts3d)); }
+        else if constexpr (std::is_same_v<V, SingleMolecule2DTileInput> || std::is_same_v<V, SingleMolecule3DTileInput>) {
+            rows = v.featureIdx.size();
+            if constexpr (std::is_same_v<V, SingleMolecule2DTileInput>) input = tile_memory_add(input, tile_vector_bytes(v.coordsFloat));
+            else input = tile_memory_add(input, tile_vector_bytes(v.coords3dFloat));
+            input = tile_memory_add(input, tile_memory_add(tile_vector_bytes(v.featureIdx), tile_vector_bytes(v.obsWeight)));
+        }
+    }, data.input);
+    uint64_t live = input;
+    if (!batch) { workerInputBytes_[slot] = input; workerInputRows_[slot] = rows; }
+    uint64_t nAnchors = anchors ? anchors->size() : memoryAnchorEstimate(rows);
+    uint64_t edges = 0, edgeBytes = 0;
+    auto matrixBytes = [](const auto& matrix) { return tile_memory_bytes(static_cast<long double>(matrix.size()) * sizeof(typename std::decay_t<decltype(matrix)>::Scalar)); };
+    if (batch) {
+        if (batch->N > 0) rows = batch->N;
+        if (batch->n > 0) nAnchors = batch->n;
+        for (const auto* m : {&batch->gamma, &batch->phi, &batch->theta}) live = tile_memory_add(live, matrixBytes(*m));
+        for (const auto* m : {&batch->mtx, &batch->wij, &batch->psi}) {
+            live = tile_memory_add(live, tile_memory_bytes(static_cast<long double>(m->data().allocatedSize()) *
+                (sizeof(float) + sizeof(typename std::decay_t<decltype(*m)>::StorageIndex)) +
+                static_cast<long double>(m->outerSize() + 1) * sizeof(typename std::decay_t<decltype(*m)>::StorageIndex)));
+        }
+        live = tile_memory_add(live, tile_vector_bytes(batch->featureIdx) + tile_vector_bytes(batch->featureWeight) +
+            tile_vector_bytes(batch->rowOffsets) + tile_vector_bytes(batch->edgeAnchorIdx) +
+            tile_vector_bytes(batch->wijVal) + tile_vector_bytes(batch->psiVal));
+        edges = batch->storageMode == Minibatch::StorageMode::SingleMolecule ? batch->edgeAnchorIdx.size() : batch->wij.nonZeros();
+        if (batch->storageMode == Minibatch::StorageMode::SingleMolecule) {
+            edgeBytes = tile_memory_add(tile_vector_bytes(batch->rowOffsets), tile_memory_add(tile_vector_bytes(batch->edgeAnchorIdx),
+                tile_memory_add(tile_vector_bytes(batch->wijVal), tile_vector_bytes(batch->psiVal))));
+        } else {
+            edgeBytes = tile_memory_bytes(static_cast<long double>(batch->wij.data().allocatedSize() + batch->psi.data().allocatedSize()) * 8 +
+                (batch->wij.outerSize() + batch->psi.outerSize() + 2.0L) * sizeof(int));
+        }
+        if (edges && workerInputRows_[slot]) memoryLedger_->sample(workerMemoryTicket_[slot],
+            static_cast<double>(workerInputBytes_[slot]) / workerInputRows_[slot], static_cast<double>(edges) / std::max<uint64_t>(1, rows), static_cast<double>(edgeBytes) / std::max<uint64_t>(1, rows));
+    }
+    if (anchors) live = tile_memory_add(live, tile_vector_bytes(*anchors));
+    const long double nk = static_cast<long double>(rows) * getFactorCount() * sizeof(float);
+    const long double ak = static_cast<long double>(nAnchors) * getFactorCount() * sizeof(float);
+    // Before dimensions are known retain the conservative metadata estimate.
+    uint64_t peak = estimateJobMemory(rows, workerInputBytes_[slot]);
+    if (batch && batch->N > 0) {
+        const long double newPhi = std::max<long double>(0, nk * memoryMatrixCopies() - matrixBytes(batch->phi));
+        const uint64_t inference = tile_memory_bytes(static_cast<long double>(live) + newPhi + 6 * ak +
+            memoryScratch(rows, nAnchors) + memoryAuxiliary(nAnchors) + (memoryDecoderMode().find("background") != std::string::npos ? rows * 128.0L : 0));
+        const uint64_t outputRows = (outputOriginalData_ || outputBackgroundProbExpand_)
+            ? std::max(rows, workerInputRows_[slot]) : rows;
+        const uint64_t output = tile_memory_bytes(static_cast<long double>(live) + std::max<long double>(0, nk - matrixBytes(batch->phi)) +
+            outputRows * (sizeof(PixTopProbs<T>) + topk_ * 24.0L + 64) +
+            ((outputOriginalData_ || outputBackgroundProbExpand_) ? workerInputBytes_[slot] : 0) +
+            static_cast<long double>(M_) * getFactorCount() * sizeof(float) +
+            static_cast<long double>(getFactorCount()) * getFactorCount() * sizeof(float) * (nThreads + 1));
+        workerPostPeak_[slot] = output;
+        peak = batch->phi.size() ? output : std::max(inference, output);
+    } else workerPostPeak_[slot] = peak;
+    workerOwnedBytes_[slot] = live;
+    memoryLedger_->update(workerMemoryTicket_[slot], live, peak);
+}
+
+template<typename T>
+std::function<void(uint64_t, uint64_t)> Tiles2MinibatchBase<T>::inferenceMemoryObserver(int slot) {
+    if (!memoryLedger_) return {};
+    return [this, slot](uint64_t live, uint64_t peak) {
+        memoryLedger_->update(workerMemoryTicket_[slot], tile_memory_add(workerOwnedBytes_[slot], live),
+            std::max(workerPostPeak_[slot], tile_memory_add(workerOwnedBytes_[slot], peak)));
+    };
+}
+
+template<typename T>
+void Tiles2MinibatchBase<T>::run() {
+    const bool useLegacyWriter = !nativeBinaryRegularTiles_;
+    std::thread writer, anchorWriter;
+    std::mutex writerFailureMutex;
+    std::exception_ptr writerFailure;
+    std::atomic<bool> writerFailed{false};
+    auto runWriter = [&](bool anchors) {
+        try {
+            if (anchors) anchorWriterWorker(); else writerWorker();
+        } catch (...) {
+            {
+                std::lock_guard<std::mutex> lock(writerFailureMutex);
+                if (!writerFailure) writerFailure = std::current_exception();
+            }
+            writerFailed.store(true, std::memory_order_release);
+            // Wake blocked producers; the coordinator stops admitting new jobs.
+            resultQueue.set_done();
+            anchorQueue.set_done();
+        }
+    };
     try {
+    setupOutput();
+    if (useLegacyWriter) writer = std::thread(runWriter, false);
+    if (outputAnchor_) anchorWriter = std::thread(runWriter, true);
     std::vector<TileKey> tileList;
     tileReader.getTileList(tileList);
     std::sort(tileList.begin(), tileList.end());
@@ -230,140 +320,229 @@ void Tiles2MinibatchBase<T>::run() {
     }
     const int tileLimit = maxConcurrentTiles_ > 0 ? maxConcurrentTiles_ : nThreads;
     tbb::task_arena arena(nThreads, 0);
-    auto runJobs = [&](size_t count, auto estimate, auto execute) {
+    const bool trackMemory = maxRamBytes_ || profileScheduler_;
+    if (trackMemory) memoryLedger_ = std::make_shared<TileMemoryLedger>();
+    workerMemoryTicket_.assign(tileLimit, -1);
+    workerInputBytes_.assign(tileLimit, 0);
+    workerInputRows_.assign(tileLimit, 0);
+    workerPostPeak_.assign(tileLimit, 0);
+    workerOwnedBytes_.assign(tileLimit, 0);
+    std::ofstream schedulerProfile;
+    const auto schedulerStart = std::chrono::steady_clock::now();
+    if (profileScheduler_) {
+        schedulerProfile.open(outPref + ".scheduler_profile.tsv");
+        if (!schedulerProfile) error("Cannot open scheduler profile for %s", outPref.c_str());
+        schedulerProfile << "elapsed_ms\tphase\tevent\tticket\tsource\tmode\testimate_bytes\ttracked_live_bytes"
+            "\treserved_bytes\tqueued_bytes\tpersistent_bytes\trss_bytes\treason\toldest_pending_ticket\n";
+    }
+    auto runJobs = [&](size_t count, const char* phase, auto estimate, auto execute, auto describe) {
+        if (count > static_cast<size_t>(INT32_MAX - ticket)) error("Too many decode jobs for 32-bit tickets");
         tbb::task_group group;
         std::mutex mutex;
         std::condition_variable changed;
-        size_t next = 0;
-        size_t head = 0;
-        std::vector<uint8_t> finished(count, 0);
+        TileAdmissionQueue pending(count, tileLimit);
+        const int32_t ticketBase = ticket;
+        const bool ordered = useTicketSystem_ && (useLegacyWriter || outputAnchor_);
         int active = 0;
         size_t completed = 0;
-        uint64_t reserved = 0;
+        std::vector<size_t> completedJobs;
+        if (profileScheduler_) completedJobs.reserve(tileLimit);
         std::exception_ptr failure;
         std::vector<bool> occupied(static_cast<size_t>(tileLimit), false);
-        const auto initialRss = maxRamBytes_ ? process_rss_bytes() : std::nullopt;
-        uint64_t baseline = initialRss.value_or(0);
-        std::atomic<bool> rssFailed{maxRamBytes_ && !initialRss.has_value()};
-        double expansion = 12.0;
-        uint64_t peakRss = baseline;
+        const auto initialRss = trackMemory ? process_rss_bytes() : std::nullopt;
+        if (memoryLedger_) memoryLedger_->baseline(initialRss.value_or(0));
+        uint64_t currentRss = initialRss.value_or(0);
+        std::atomic<bool> rssFailed{trackMemory && !initialRss.has_value()};
         std::atomic<bool> stopSampling{false};
-        std::atomic<uint64_t> sampledPeak{baseline};
-        std::thread sampler;
-        if (maxRamBytes_ && !rssFailed.load()) {
-            sampler = std::thread([&] {
-                while (!stopSampling.load(std::memory_order_relaxed)) {
-                    const auto currentRss = process_rss_bytes();
-                    if (!currentRss) {
-                        rssFailed.store(true, std::memory_order_relaxed);
-                        break;
+        std::atomic<uint64_t> sampledPeak{currentRss}, sampledCurrent{currentRss};
+        // Own the sampling thread through all coordinator failure paths.
+        struct SamplingThread {
+            std::atomic<bool>& stop;
+            std::thread thread;
+            void join() {
+                stop.store(true, std::memory_order_relaxed);
+                if (thread.joinable()) thread.join();
+            }
+            ~SamplingThread() { join(); }
+        } sampler{stopSampling, {}};
+        if (trackMemory && !rssFailed.load()) {
+            sampler.thread = std::thread([&] {
+                try {
+                    while (!stopSampling.load(std::memory_order_relaxed)) {
+                        const auto rss = process_rss_bytes();
+                        if (!rss) { rssFailed.store(true, std::memory_order_relaxed); break; }
+                        sampledCurrent.store(*rss, std::memory_order_relaxed);
+                        uint64_t old = sampledPeak.load(std::memory_order_relaxed);
+                        while (*rss > old && !sampledPeak.compare_exchange_weak(old, *rss, std::memory_order_relaxed)) {}
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
-                    const uint64_t current = *currentRss;
-                    uint64_t old = sampledPeak.load(std::memory_order_relaxed);
-                    while (current > old && !sampledPeak.compare_exchange_weak(
-                        old, current, std::memory_order_relaxed)) {}
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                }
+                } catch (...) { rssFailed.store(true, std::memory_order_relaxed); }
             });
         }
-        bool warned = false;
+        auto log = [&](const char* event, size_t job, uint64_t charge, uint64_t live,
+            const TileMemoryLedger::Snapshot& s, const char* reason) {
+            if (!profileScheduler_) return;
+            schedulerProfile << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - schedulerStart).count()
+                << '\t' << phase << '\t' << event << '\t';
+            if (job < count) schedulerProfile << ticketBase + job << '\t' << describe(job);
+            else schedulerProfile << "-1\t-";
+            schedulerProfile << '\t' << memoryMode() << '\t' << charge << '\t' << live << '\t' << s.peaks
+                << '\t' << s.queued << '\t' << s.persistent << '\t';
+            if (rssFailed.load(std::memory_order_relaxed)) schedulerProfile << "NA"; else schedulerProfile << currentRss;
+            schedulerProfile << '\t' << reason << '\t';
+            if (!pending.done()) schedulerProfile << ticketBase + pending.pending(); else schedulerProfile << -1;
+            schedulerProfile << '\n';
+        };
+        auto logCompleted = [&](const TileMemoryLedger::Snapshot& snapshot) {
+            for (size_t job : completedJobs) log("finish", job, 0, 0, snapshot, failure ? "worker_failed_or_draining" : "complete");
+            completedJobs.clear();
+        };
+        bool warned = false, warnedRss = false;
+        std::string lastWait;
+        std::map<int32_t, TileMemoryLedger::Entry> previousEntries;
         try {
         for (;;) {
             std::unique_lock<std::mutex> lock(mutex);
-            if ((next >= count || failure) && active == 0) break;
-            while (!failure && next < count && active < tileLimit &&
-                   (!useTicketSystem_ || next - head < static_cast<size_t>(2 * tileLimit))) {
-                if (rssFailed.load(std::memory_order_relaxed)) {
-                    baseline = 0;
-                    expansion = 12.0;
+            currentRss = sampledCurrent.load(std::memory_order_relaxed);
+            auto snapshot = memoryLedger_ ? memoryLedger_->snapshot(profileScheduler_) : TileMemoryLedger::Snapshot{};
+            if (writerFailed.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> guard(writerFailureMutex);
+                if (!failure) failure = writerFailure;
+            }
+            logCompleted(snapshot);
+            if (profileScheduler_) {
+                for (const auto& j : snapshot.jobs) {
+                    auto before = previousEntries.find(j.first);
+                    if (before == previousEntries.end() || before->second.live != j.second.live || before->second.peak != j.second.peak)
+                        log("refine", j.first - ticketBase, j.second.peak, j.second.live, snapshot, "tracked_allocations");
                 }
-                const uint64_t charge = maxRamBytes_ ? static_cast<uint64_t>(std::min<long double>(
-                    static_cast<long double>(std::numeric_limits<uint64_t>::max()),
-                    static_cast<long double>(std::max<uint64_t>(1, estimate(next))) * expansion)) : 0;
-                if (maxRamBytes_ && active > 0 &&
-                    (baseline >= maxRamBytes_ || charge > maxRamBytes_ - baseline ||
-                     reserved > maxRamBytes_ - baseline - charge)) {
+                previousEntries = std::move(snapshot.jobs);
+            }
+            if (rssFailed.load(std::memory_order_relaxed) && !warnedRss) {
+                warning("Process RSS query failed; using allocation estimates for this phase");
+                log("rss_fail", count, 0, 0, snapshot, "ledger_only"); warnedRss = true;
+            }
+            if ((pending.done() || failure) && active == 0) break;
+            while (!failure && !pending.done() && active < tileLimit) {
+                snapshot = memoryLedger_ ? memoryLedger_->snapshot(maxRamBytes_ && ordered) : TileMemoryLedger::Snapshot{};
+                const size_t first = pending.pending();
+                // Freeze each estimate for this selection; hints can change on completion.
+                std::map<size_t, uint64_t> estimates;
+                auto jobEstimate = [&](size_t i) {
+                    if (!trackMemory) return uint64_t(0);
+                    auto found = estimates.find(i);
+                    if (found != estimates.end()) return found->second;
+                    const uint64_t bytes = trackMemory ? estimate(i) : 0;
+                    estimates.emplace(i, bytes);
+                    return bytes;
+                };
+                const uint64_t headEstimate = jobEstimate(first);
+                const bool oversized = maxRamBytes_ && tile_memory_add(tile_memory_add(snapshot.baseline, snapshot.persistent), headEstimate) > maxRamBytes_;
+                const auto fits = [&](uint64_t bytes) {
+                    return !maxRamBytes_ || snapshot.fits(bytes, maxRamBytes_, currentRss, !rssFailed.load(std::memory_order_relaxed));
+                };
+                const size_t job = pending.select(maxRamBytes_ != 0, ordered, active == 0, oversized,
+                    jobEstimate, fits,
+                    [&](uint64_t head, uint64_t candidate) { return snapshot.preservesHead(ticketBase + first, head, candidate, maxRamBytes_); });
+                if (job == pending.sentinel()) {
+                    const char* reason = ordered && first >= pending.head() + 2 * static_cast<size_t>(tileLimit) ? "ticket_window" :
+                        (oversized ? "oversized_head" : (pending.draining() ? "bypass_limit" : "memory_or_ordered_headroom"));
+                    const std::string waitKey = std::string(reason) + ":" + std::to_string(first);
+                    if (lastWait != waitKey) {
+                        log(oversized || pending.draining() ? "drain" : "wait", first, headEstimate, 0, snapshot, reason);
+                        lastWait = waitKey;
+                    }
                     break;
                 }
-                if (maxRamBytes_ && active == 0 &&
-                    (baseline >= maxRamBytes_ || charge > maxRamBytes_ - baseline) && !warned) {
-                    warning("RAM target cannot fit this tile estimate; running it alone");
-                    warned = true;
+                const uint64_t charge = jobEstimate(job);
+                const bool escape = maxRamBytes_ && !fits(charge);
+                uint64_t skippedPeak = 0;
+                if (ordered && job != first) {
+                    for (const auto& e : estimates) if (e.first < job) skippedPeak = std::max(skippedPeak, e.second);
                 }
+                // A worker may refine/transfer allocations since the snapshot.
+                // Only an idle scheduler may bypass the final locked budget check.
+                if (memoryLedger_ && !memoryLedger_->reserve(ticketBase + static_cast<int32_t>(job), charge,
+                    memoryMode(), maxRamBytes_, currentRss, !rssFailed.load(std::memory_order_relaxed), active == 0,
+                    ordered && job != first ? ticketBase + static_cast<int32_t>(first) : -1, skippedPeak)) {
+                    log("wait", job, charge, 0, snapshot, "ledger_changed");
+                    break;
+                }
+                if (maxRamBytes_ && active == 0 && escape && !warned) {
+                    warning("RAM target cannot fit the oldest pending job estimate; running it alone"); warned = true;
+                }
+                if (job != first) log("bypass", first, headEstimate, 0, snapshot, "later_job_fits");
+                lastWait.clear();
+                log("admit", job, charge, 0, snapshot, escape ? "idle_best_effort_escape" : "fits");
                 int slot = 0;
                 while (occupied[static_cast<size_t>(slot)]) ++slot;
                 occupied[static_cast<size_t>(slot)] = true;
+                workerMemoryTicket_[slot] = ticketBase + static_cast<int32_t>(job);
+                workerInputBytes_[slot] = workerInputRows_[slot] = workerOwnedBytes_[slot] = workerPostPeak_[slot] = 0;
+                pending.admit(job);
                 ++active;
                 activeJobs_.fetch_add(1, std::memory_order_relaxed);
-                reserved += charge;
-                const size_t job = next++;
                 lock.unlock();
                 arena.execute([&] {
-                    group.run([&, job, slot, charge] {
-                        try {
-                            execute(job, slot);
-                        } catch (...) {
-                            std::lock_guard<std::mutex> lock(mutex);
+                    group.run([&, job, slot] {
+                        try { execute(job, slot); }
+                        catch (...) {
+                            std::lock_guard<std::mutex> guard(mutex);
                             if (!failure) failure = std::current_exception();
                         }
+                        // execute's local input/minibatch allocations have been destroyed.
+                        if (memoryLedger_) {
+                            try { memoryLedger_->finish(workerMemoryTicket_[slot]); }
+                            catch (...) { std::lock_guard<std::mutex> guard(mutex); if (!failure) failure = std::current_exception(); }
+                        }
                         {
-                            std::lock_guard<std::mutex> lock(mutex);
+                            std::lock_guard<std::mutex> guard(mutex);
                             occupied[static_cast<size_t>(slot)] = false;
-                            --active;
-                            ++completed;
-                            finished[job] = 1;
-                            while (head < count && finished[head]) ++head;
-                            reserved -= charge;
+                            --active; ++completed;
+                            pending.finish(job);
+                            if (profileScheduler_) completedJobs.push_back(job);
                             activeJobs_.fetch_sub(1, std::memory_order_relaxed);
                         }
                         changed.notify_one();
                     });
                 });
                 lock.lock();
+                currentRss = sampledCurrent.load(std::memory_order_relaxed);
+                // At most tileLimit completions accumulate between drains, so
+                // worker cleanup uses only the capacity reserved before launch.
+                if (profileScheduler_) logCompleted(memoryLedger_->snapshot(false));
+                if (writerFailed.load(std::memory_order_acquire)) break;
             }
             if (active > 0) {
                 const size_t before = completed;
-                changed.wait(lock, [&] { return completed != before; });
-                if (maxRamBytes_ && !rssFailed.load(std::memory_order_relaxed)) {
-                    const auto currentRss = process_rss_bytes();
-                    if (currentRss) {
-                        peakRss = std::max({peakRss, *currentRss, sampledPeak.load(std::memory_order_relaxed)});
-                        if (active == 0) baseline = std::max(baseline, *currentRss);
-                        if (peakRss > maxRamBytes_) {
-                            expansion = std::min(1024.0, expansion *
-                                static_cast<double>(peakRss) / static_cast<double>(maxRamBytes_));
-                        }
-                    } else {
-                        rssFailed.store(true, std::memory_order_relaxed);
-                    }
-                }
+                changed.wait_for(lock, std::chrono::milliseconds(50), [&] { return completed != before; });
             }
         }
         arena.execute([&] { group.wait(); });
         } catch (...) {
-            arena.execute([&] { group.wait(); });
-            stopSampling.store(true, std::memory_order_relaxed);
-            if (sampler.joinable()) sampler.join();
-            throw;
+            const auto original = std::current_exception();
+            try { arena.execute([&] { group.wait(); }); } catch (...) {}
+            if (memoryLedger_) memoryLedger_->clearActive();
+            activeJobs_.store(0, std::memory_order_relaxed);
+            std::rethrow_exception(original);
         }
-        stopSampling.store(true, std::memory_order_relaxed);
-        if (sampler.joinable()) sampler.join();
-        peakRss = std::max(peakRss, sampledPeak.load(std::memory_order_relaxed));
-        if (maxRamBytes_) {
-            if (rssFailed.load(std::memory_order_relaxed)) {
-                warning("Process RSS query failed; using fixed tile estimates for this phase");
-                notice("RAM target %.2f GB; sampled phase peak RSS unavailable", maxRamBytes_ / 1e9);
-            } else {
-                notice("RAM target %.2f GB; sampled phase peak RSS %.2f GB",
-                       maxRamBytes_ / 1e9, peakRss / 1e9);
-                if (peakRss > maxRamBytes_) warning("Observed RSS exceeded the best-effort RAM target");
+        sampler.join();
+        if (trackMemory) {
+            if (rssFailed.load()) notice("Sampled phase peak RSS unavailable");
+            else {
+                const double peak = sampledPeak.load() / 1e9;
+                notice("Sampled phase peak RSS %.2f GB%s", peak, maxRamBytes_ ? " (best-effort target enabled)" : "");
+                if (maxRamBytes_ && sampledPeak.load() > maxRamBytes_) warning("Observed RSS exceeded the best-effort RAM target");
             }
         }
+        if (profileScheduler_) schedulerProfile.flush();
         if (failure) std::rethrow_exception(failure);
     };
     notice("Phase 1: %d compute threads, at most %d concurrent tiles", nThreads, tileLimit);
-    runJobs(tileList.size(), [&](size_t i) { return tileReader.getTileInputBytes(tileList[i]); },
-        [&](size_t i, int slot) { tileWorker(slot, tileList[i], static_cast<int32_t>(i)); });
+    runJobs(tileList.size(), "tile", [&](size_t i) -> uint64_t {
+        return estimateJobMemory(tileReader.getTileRecordCount(tileList[i]), tileReader.getTileInputBytes(tileList[i]));
+    }, [&](size_t i, int slot) { tileWorker(slot, tileList[i], static_cast<int32_t>(i)); },
+       [&](size_t i) { return std::to_string(tileList[i].row) + "," + std::to_string(tileList[i].col); });
     ticket = static_cast<int32_t>(tileList.size());
 
     notice("Phase 2: %d compute threads, at most %d concurrent boundary jobs", nThreads, tileLimit);
@@ -377,23 +556,35 @@ void Tiles2MinibatchBase<T>::run() {
            const std::shared_ptr<BoundaryBuffer>& B) {
             return A->key < B->key;
         });
-    runJobs(buffers.size(), [&](size_t i) -> uint64_t {
+    auto boundaryInput = [&](size_t i) -> std::pair<uint64_t, uint64_t> {
         const auto& storage = buffers[i]->storage;
         if (auto* path = std::get_if<std::string>(&storage)) {
             std::error_code ec;
             const uint64_t size = std::filesystem::file_size(*path, ec);
-            return ec ? 0 : size;
+            if (ec) return {0, 0};
+            const uint64_t record = useExtended_ ? recordSize_ :
+                (coordDim_ == MinibatchCoordDim::Dim3 ? sizeof(RecordT3D<T>) : sizeof(RecordT<T>));
+            return {record ? size / record : 0, size};
         }
         if (auto* ptr = std::get_if<std::unique_ptr<IBoundaryStorage>>(&storage)) {
-            if (auto* p = dynamic_cast<InMemoryStorageStandard<T>*>(ptr->get())) return p->data.size() * sizeof(RecordT<T>);
-            if (auto* p = dynamic_cast<InMemoryStorageStandard3D<T>*>(ptr->get())) return p->data.size() * sizeof(RecordT3D<T>);
-            if (auto* p = dynamic_cast<InMemoryStorageExtended<T>*>(ptr->get())) return p->dataExtended.size() * sizeof(RecordExtendedT<T>);
-            if (auto* p = dynamic_cast<InMemoryStorageExtended3D<T>*>(ptr->get())) return p->dataExtended.size() * sizeof(RecordExtendedT3D<T>);
+            if (auto* p = dynamic_cast<InMemoryStorageStandard<T>*>(ptr->get())) return {p->data.size(), tile_memory_bytes(static_cast<long double>(p->data.size()) * sizeof(RecordT<T>))};
+            if (auto* p = dynamic_cast<InMemoryStorageStandard3D<T>*>(ptr->get())) return {p->data.size(), tile_memory_bytes(static_cast<long double>(p->data.size()) * sizeof(RecordT3D<T>))};
+            if (auto* p = dynamic_cast<InMemoryStorageExtended<T>*>(ptr->get())) return {p->dataExtended.size(), tile_memory_bytes(static_cast<long double>(p->dataExtended.size()) * sizeof(RecordExtendedT<T>))};
+            if (auto* p = dynamic_cast<InMemoryStorageExtended3D<T>*>(ptr->get())) return {p->dataExtended.size(), tile_memory_bytes(static_cast<long double>(p->dataExtended.size()) * sizeof(RecordExtendedT3D<T>))};
         }
-        return 0;
+        return {0, 0};
+    };
+    // Input descriptors do not change; avoid repeated metadata reads while waiting.
+    std::vector<std::pair<uint64_t, uint64_t>> boundarySizes;
+    if (trackMemory) {
+        boundarySizes.reserve(buffers.size());
+        for (size_t i = 0; i < buffers.size(); ++i) boundarySizes.push_back(boundaryInput(i));
+    }
+    runJobs(buffers.size(), "boundary", [&](size_t i) -> uint64_t {
+        return estimateJobMemory(boundarySizes[i].first, boundarySizes[i].second);
     }, [&](size_t i, int slot) {
         boundaryWorker(slot, buffers[i], ticket + static_cast<int32_t>(i));
-    });
+    }, [&](size_t i) { return std::to_string(buffers[i]->key); });
 
     if (useLegacyWriter) {
         resultQueue.set_done();
@@ -409,6 +600,7 @@ void Tiles2MinibatchBase<T>::run() {
     if (anchorWriter.joinable()) {
         anchorWriter.join();
     }
+    if (writerFailure) std::rethrow_exception(writerFailure);
     if (nativeBinaryRegularTiles_) {
         closeNativeBinaryShards();
         mergeNativeBinaryShards();
@@ -418,10 +610,13 @@ void Tiles2MinibatchBase<T>::run() {
 
     postRun();
     } catch (...) {
-        if (useLegacyWriter) resultQueue.set_done();
-        if (outputAnchor_) anchorQueue.set_done();
+        resultQueue.set_done();
+        anchorQueue.set_done();
         if (writer.joinable()) writer.join();
         if (anchorWriter.joinable()) anchorWriter.join();
+        // A failed writer can leave accepted payloads in its queue.
+        { ResultBuf discarded; while (resultQueue.pop(discarded)) {} }
+        { ResultBuf discarded; while (anchorQueue.pop(discarded)) {} }
         closeOutput();
         throw;
     }
@@ -535,6 +730,7 @@ void Tiles2MinibatchBase<T>::tileWorker(int threadId, TileKey tile, int32_t tick
         finishWorkerOutput(threadId, ticket);
         return;
     }
+    observeJobMemory(threadId, tileData);
     vec2f_t* anchorPtr = lookupTileAnchors(tile);
     processTile(tileData, threadId, ticket, anchorPtr);
     finishWorkerOutput(threadId, ticket);
@@ -558,6 +754,11 @@ void Tiles2MinibatchBase<T>::boundaryWorker(int threadId, std::shared_ptr<Bounda
     }
     notice("%s: Thread %d (ticket %d) read boundary buffer (%d) with %d internal pixels",
         __func__, threadId, ticket, bufferPtr->key, ret);
+    if (memoryLedger_ && useMemoryBuffer_) {
+        if (auto* ptr = std::get_if<std::unique_ptr<IBoundaryStorage>>(&bufferPtr->storage)) ptr->reset();
+        memoryLedger_->persistent(bufferPtr->key, 0);
+    }
+    observeJobMemory(threadId, tileData);
     vec2f_t* anchorPtr = lookupBoundaryAnchors(bufferPtr->key);
     processTile(tileData, threadId, ticket, anchorPtr);
     finishWorkerOutput(threadId, ticket);
@@ -1079,6 +1280,7 @@ template<typename T>
 void Tiles2MinibatchBase<T>::submitPixelResult(ResultBuf&& result, int threadId) {
     workerSubmitted_[static_cast<size_t>(threadId)] = 1;
     if (!nativeBinaryRegularTiles_) {
+        if (memoryLedger_) result.memoryCharge = memoryLedger_->transfer(result.ticket, result.memoryBytes());
         resultQueue.push(std::move(result));
         return;
     }
@@ -1088,6 +1290,7 @@ void Tiles2MinibatchBase<T>::submitPixelResult(ResultBuf&& result, int threadId)
 template<typename T>
 void Tiles2MinibatchBase<T>::submitAnchorResult(ResultBuf&& result, int threadId) {
     workerAnchorSubmitted_[static_cast<size_t>(threadId)] = 1;
+    if (memoryLedger_) result.memoryCharge = memoryLedger_->transfer(result.ticket, result.memoryBytes());
     anchorQueue.push(std::move(result));
 }
 

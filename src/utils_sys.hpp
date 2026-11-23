@@ -16,6 +16,7 @@
 #include <thread>
 #include <algorithm>
 #include <functional>
+#include <optional>
 
 #include <tbb/parallel_pipeline.h>
 #include <tbb/parallel_sort.h>
@@ -24,6 +25,9 @@
 
 #include "utils.h"
 #include "error.hpp"
+
+// Current process resident memory in bytes; unavailable platforms/queries return nullopt.
+std::optional<uint64_t> process_rss_bytes();
 
 bool createDirectory(const std::string& dir);
 

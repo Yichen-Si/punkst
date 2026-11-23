@@ -23,6 +23,7 @@
 #include "utils.h"
 #include "utils_sys.hpp"
 #include "threads.hpp"
+#include "tile_memory.hpp"
 #include <tbb/task_arena.h>
 #include <tbb/task_group.h>
 
@@ -107,6 +108,7 @@ using AnchorPoint = PointCloud<float>::Point;
 struct BoundaryBuffer {
     uint32_t key; // row|col|isVertical
     uint8_t nTiles;
+    std::function<void(uint32_t, uint64_t)> memoryObserver;
     std::shared_ptr<std::mutex> mutex;
     // Either a temporary file path or an in-memory storage
     std::variant<std::string, std::unique_ptr<IBoundaryStorage>> storage;
@@ -136,6 +138,18 @@ struct BoundaryBuffer {
         return false;
     }
 
+    template<class Record>
+    static uint64_t extendedMemoryBytes(const std::vector<Record>& records) {
+        uint64_t bytes = tile_vector_bytes(records);
+        for (const auto& rec : records) {
+            bytes = tile_memory_add(bytes, tile_vector_bytes(rec.intvals));
+            bytes = tile_memory_add(bytes, tile_vector_bytes(rec.floatvals));
+            bytes = tile_memory_add(bytes, tile_vector_bytes(rec.strvals));
+            for (const auto& str : rec.strvals) bytes = tile_memory_add(bytes, str.capacity());
+        }
+        return bytes;
+    }
+
     // Write (to file) or store (in memory) records with fixed fields
     template<typename T>
     void addRecords(const std::vector<RecordT<T>>& recs) {
@@ -150,6 +164,7 @@ struct BoundaryBuffer {
             // Cast to the concrete type and append data
             if (auto* memStore = dynamic_cast<InMemoryStorageStandard<T>*>(storagePtr->get())) {
                 memStore->data.insert(memStore->data.end(), recs.begin(), recs.end());
+                if (memoryObserver) memoryObserver(key, tile_vector_bytes(memStore->data));
             } else {
                 throw std::runtime_error("Mismatched storage type in BoundaryBuffer::addRecords");
             }
@@ -177,6 +192,7 @@ struct BoundaryBuffer {
             }
             if (auto* memStore = dynamic_cast<InMemoryStorageStandard3D<T>*>(storagePtr->get())) {
                 memStore->data.insert(memStore->data.end(), recs.begin(), recs.end());
+                if (memoryObserver) memoryObserver(key, tile_vector_bytes(memStore->data));
             } else {
                 throw std::runtime_error("Mismatched storage type in BoundaryBuffer::addRecords3D");
             }
@@ -208,6 +224,7 @@ struct BoundaryBuffer {
             // Cast to the concrete type and append data
             if (auto* memStore = dynamic_cast<InMemoryStorageExtended<T>*>(storagePtr->get())) {
                 memStore->dataExtended.insert(memStore->dataExtended.end(), recs.begin(), recs.end());
+                if (memoryObserver) memoryObserver(key, extendedMemoryBytes(memStore->dataExtended));
             } else {
                 throw std::runtime_error("Mismatched storage type in BoundaryBuffer::addRecords (Extended)");
             }
@@ -268,6 +285,7 @@ struct BoundaryBuffer {
             }
             if (auto* memStore = dynamic_cast<InMemoryStorageExtended3D<T>*>(storagePtr->get())) {
                 memStore->dataExtended.insert(memStore->dataExtended.end(), recs.begin(), recs.end());
+                if (memoryObserver) memoryObserver(key, extendedMemoryBytes(memStore->dataExtended));
             } else {
                 throw std::runtime_error("Mismatched storage type in BoundaryBuffer::addRecords3D (Extended)");
             }
@@ -360,9 +378,11 @@ public:
     virtual ~Tiles2MinibatchBase() {closeOutput();}
 
     void run();
+    void setProfileScheduler(bool enabled = true) { profileScheduler_ = enabled; }
+
     void setParallelLimits(int maxConcurrentTiles, double maxRamGb) {
         maxConcurrentTiles_ = maxConcurrentTiles;
-        maxRamBytes_ = maxRamGb > 0 ? static_cast<uint64_t>(maxRamGb * 1e9) : 0;
+        maxRamBytes_ = maxRamGb > 0 ? tile_memory_bytes(static_cast<long double>(maxRamGb) * 1e9L) : 0;
     }
     // Load fixed anchor points from a file and assign to tiles/boundaries
     int32_t loadAnchors(const std::string& anchorFile);
@@ -449,7 +469,20 @@ protected:
 
         int32_t ticket;
         float xmin, xmax, ymin, ymax;
+        // Destroy the payload before releasing its memory reservation.
+        std::shared_ptr<TileMemoryLedger::QueueCharge> memoryCharge;
         Payload payload;
+        uint64_t memoryBytes() const {
+            return std::visit([](const auto& data) {
+                uint64_t bytes = tile_vector_bytes(data);
+                using Item = typename std::decay_t<decltype(data)>::value_type;
+                for (const auto& item : data) {
+                    if constexpr (std::is_same_v<Item, std::string>) bytes = tile_memory_add(bytes, item.capacity());
+                    else bytes = tile_memory_add(bytes, tile_memory_add(tile_vector_bytes(item.ks), tile_vector_bytes(item.ps)));
+                }
+                return bytes;
+            }, payload);
+        }
         ResultBuf(int32_t t=0, float x1=0, float x2=0, float y1=0, float y2=0)
         : ticket(t), xmin(x1), xmax(x2), ymin(y1), ymax(y2), payload(TextLines{}) {}
         bool operator>(const ResultBuf& other) const {
@@ -487,6 +520,22 @@ protected:
     int maxConcurrentTiles_ = 0;
     uint64_t maxRamBytes_ = 0;
     std::atomic<int> activeJobs_{0};
+    bool profileScheduler_ = false;
+    std::shared_ptr<TileMemoryLedger> memoryLedger_;
+    std::vector<int32_t> workerMemoryTicket_;
+    std::vector<uint64_t> workerInputBytes_, workerInputRows_, workerPostPeak_;
+    std::vector<uint64_t> workerOwnedBytes_;
+    virtual std::string memoryDecoderMode() const { return "generic"; }
+    virtual int memoryMatrixCopies() const { return 3; }
+    virtual uint64_t memoryAuxiliary(uint64_t anchors) const { (void)anchors; return 0; }
+    virtual uint64_t memoryAnchorEstimate(uint64_t rows) const { return rows; }
+    virtual uint64_t memoryScratch(uint64_t rows, uint64_t anchors) const { (void)rows; (void)anchors; return 0; }
+    std::string memoryMode() const;
+    uint64_t estimateJobMemory(uint64_t rows, uint64_t inputBytes) const;
+    void observeJobMemory(int slot, const TileData<T>& data, const Minibatch* batch = nullptr,
+        const std::vector<AnchorPoint>* anchors = nullptr);
+    std::function<void(uint64_t, uint64_t)> inferenceMemoryObserver(int slot);
+
     int tileSize; // Tile size (square)
     double r;     // Processing radius (padding width)
     std::string outPref;
@@ -591,6 +640,12 @@ protected:
                 tmpFile = (tmpDir.path / std::to_string(key)).string();
             }
             auto buffer = std::make_shared<BoundaryBuffer>(key, tmpFile);
+            if (memoryLedger_) {
+                std::weak_ptr<TileMemoryLedger> ledger = memoryLedger_;
+                buffer->memoryObserver = [ledger](uint32_t id, uint64_t bytes) {
+                    if (auto owner = ledger.lock()) owner->persistent(id, bytes);
+                };
+            }
             boundaryBuffers[key] = buffer;
             return buffer;
         }
