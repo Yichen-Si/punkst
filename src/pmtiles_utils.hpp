@@ -62,7 +62,7 @@ struct LoadedPmtilesArchive {
     std::vector<pmtiles::entry_zxy> entries;
 };
 
-std::string gzip_compress(const std::string& data);
+std::string gzip_compress(const std::string& data, int level = -1);
 std::string gzip_decompress(const std::string& data);
 
 void epsg3857_to_wgs84(double x, double y, double& lon, double& lat);
@@ -126,6 +126,10 @@ bool parse_exact_schema_json(const nlohmann::json& metadata,
 
 void write_single_layer_vector_pmtiles_archive(const std::string& outFile,
     std::vector<pm_core::EncodedTilePayload> encodedTiles,
+    const SingleLayerVectorPmtilesOptions& options);
+
+void write_single_layer_vector_pmtiles_archive_from_blob(const std::string& outFile,
+    const std::string& blobFile, std::vector<pm_core::StoredTilePayloadRef> tiles,
     const SingleLayerVectorPmtilesOptions& options);
 
 } // namespace pm_vector

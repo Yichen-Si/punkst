@@ -1,5 +1,7 @@
 #include "tileoperator.hpp"
+#include "tile_probability.hpp"
 #include "tileoperator_common.hpp"
+#include "tile_work.hpp"
 #include "region_query.hpp"
 #include "numerical_utils.hpp"
 #include "geometry_utils.hpp"
@@ -24,8 +26,6 @@
 
 namespace {
 
-using tileoperator_detail::cellagg::add_nested_map;
-using tileoperator_detail::cellagg::add_numeric_map;
 using tileoperator_detail::cellagg::CellAgg;
 using tileoperator_detail::cellagg::FactorSums;
 using tileoperator_detail::cellagg::write_cell_row;
@@ -33,8 +33,6 @@ using tileoperator_detail::fmt::append_format;
 using tileoperator_detail::io::close_text_output;
 using tileoperator_detail::io::open_text_output;
 using tileoperator_detail::io::TextOutputHandle;
-using tileoperator_detail::io::TileWriteResult;
-using tileoperator_detail::io::write_tile_result;
 using tileoperator_detail::merge::build_merge_column_names;
 using tileoperator_detail::merge::check_k2keep;
 
@@ -299,11 +297,8 @@ void TileOperator::merge(const std::vector<std::string>& otherFiles, const std::
 
     // 4. Process tiles
     notice("%s: Start merging %u files across %lu main tiles", __func__, nSources, mainTiles.size());
-    if (use3d) {
-        mergeTiles3D(mainTiles, mergePlans, keepAllMain, keepAll, binaryOutput, fp, fdMain, fdIndex, currentOffset);
-    } else {
-        mergeTiles2D(mainTiles, mergePlans, keepAllMain, keepAll, binaryOutput, fp, fdMain, fdIndex, currentOffset);
-    }
+    writeMergedTiles(mainTiles, mergePlans, nullptr, keepAllMain, keepAll,
+        binaryOutput, fp, fdMain, fdIndex, currentOffset);
 
     if (binaryOutput) {
         close(fdMain);
@@ -358,7 +353,6 @@ void TileOperator::annotateMerged(const std::vector<std::string>& otherFiles,
     }
     check_k2keep(k2keep, opPtrs);
     const std::vector<MergeSourcePlan> mergePlans = validateMergeSources(opPtrs, k2keep);
-    const size_t totalK = std::accumulate(k2keep.begin(), k2keep.end(), size_t(0));
 
     const std::string ptData = ptPrefix + ".tsv";
     const std::string ptIndex = ptPrefix + ".index";
@@ -396,68 +390,8 @@ void TileOperator::annotateMerged(const std::vector<std::string>& otherFiles,
         error("%s: Index header write error", __func__);
     }
 
-    std::vector<TileKey> tiles;
-    reader.getTileList(tiles);
-    const char* funcName = __func__;
-    notice("%s: Start annotating merged query with %lu tiles", funcName, tiles.size());
-    if (use3d) {
-        auto buildTileResult = [&](const TileKey& tile, std::vector<std::ifstream>& streams) {
-            TileWriteResult result;
-            result.tile = tile;
-            const auto counts = annotateMergedTile3DPlainShared(reader, tile, streams,
-                mergePlans, ntok, icol_x, icol_y, icol_z, res, res,
-                keepAllMain, keepAll, annoKeepAll, totalK,
-                [&](const std::string& line, const std::vector<std::string>&,
-                    float, float, float, int32_t, int32_t, int32_t,
-                    const TopProbs& merged) {
-                    result.textData += line;
-                    appendTopProbsText(result.textData, merged);
-                    result.textData.push_back('\n');
-                    return true;
-                },
-                funcName);
-            result.nMain = counts.nMain;
-            result.n = counts.nEmit;
-            return result;
-        };
-
-        auto writeResult = [&](const TileWriteResult& result) {
-            tileoperator_detail::io::write_tile_result(result, false, fp, -1, fdIndex, currentOffset, formatInfo_.tileSize);
-            notice("%s: Annotated merged tile (%d, %d) with %u points",
-                funcName, result.tile.row, result.tile.col, result.n);
-        };
-        tileoperator_detail::parallel::process_tile_results_parallel(tiles, threads_,
-            [&]() { return std::vector<std::ifstream>(nSources); },
-            buildTileResult, writeResult);
-    } else {
-        auto buildTileResult = [&](const TileKey& tile, std::vector<std::ifstream>& streams) {
-            TileWriteResult result;
-            result.tile = tile;
-            const auto counts = annotateMergedTile2DPlainShared(reader, tile, streams,
-                mergePlans, ntok, icol_x, icol_y, res,
-                keepAllMain, keepAll, annoKeepAll, totalK,
-                [&](const std::string& line, const std::vector<std::string>&,
-                    float, float, int32_t, int32_t, const TopProbs& merged) {
-                    result.textData += line;
-                    appendTopProbsText(result.textData, merged);
-                    result.textData.push_back('\n');
-                    return true;
-                },
-                funcName);
-            result.nMain = counts.nMain;
-            result.n = counts.nEmit;
-            return result;
-        };
-
-        auto writeResult = [&](const TileWriteResult& result) {
-            tileoperator_detail::io::write_tile_result(result, false, fp, -1, fdIndex, currentOffset, formatInfo_.tileSize);
-            notice("%s: Annotated merged tile (%d, %d) with %u points",
-                funcName, result.tile.row, result.tile.col, result.n);
-        };
-        tileoperator_detail::parallel::process_tile_results_parallel(tiles, threads_,
-            [&]() { return std::vector<std::ifstream>(nSources); },
-            buildTileResult, writeResult);
-    }
+    writeAnnotationTiles(reader, mergePlans, nullptr, nullptr, ntok,
+        icol_x, icol_y, icol_z, icol_f, res, res, keepAllMain, keepAll, annoKeepAll, fp, fdIndex, currentOffset);
 
     close_text_output(textOut);
     notice("Merged annotation finished, data written to %s", textOut.outFile.c_str());
@@ -517,17 +451,12 @@ void TileOperator::annotate(const std::string& ptPrefix, const std::string& outP
     idxHeader.recordSize = 0;
     if (fdIndex >= 0 && !write_all(fdIndex, &idxHeader, sizeof(idxHeader))) error("Index header write error");
 
-    std::vector<TileKey> tiles;
-    reader.getTileList(tiles);
-    if (use3d) {
-        annotateTiles3D(tiles, reader,
-            static_cast<uint32_t>(icol_x), static_cast<uint32_t>(icol_y), static_cast<uint32_t>(icol_z),
-            ntok, fp, fdIndex, currentOffset, annoKeepAll);
-    } else {
-        annotateTiles2D(tiles, reader,
-            static_cast<uint32_t>(icol_x), static_cast<uint32_t>(icol_y),
-            ntok, fp, fdIndex, currentOffset, annoKeepAll);
-    }
+    std::vector<MergeSourcePlan> mergePlans(1);
+    mergePlans[0].op = this;
+    mergePlans[0].keepK = static_cast<uint32_t>(k_);
+    mergePlans[0].srcDim = coord_dim_;
+    writeAnnotationTiles(reader, mergePlans, nullptr, nullptr, ntok,
+        icol_x, icol_y, icol_z, icol_f, res, res, false, false, annoKeepAll, fp, fdIndex, currentOffset);
 
     close_text_output(textOut);
     notice("Annotation finished, data written to %s", textOut.outFile.c_str());
@@ -773,10 +702,8 @@ void TileOperator::reorgTiles(const std::string& outPrefix, int32_t tileSize) {
 
     const std::filesystem::path outPath(outPrefix);
     const std::filesystem::path outParent = outPath.has_parent_path() ? outPath.parent_path() : ".";
-    ScopedTempDir tempDirScope(tempDir_.empty() ? outParent : tempDir_);
-    if (!tempDir_.empty()) {
-        std::filesystem::create_directories(outParent);
-    }
+    ScopedTempDir tempDirScope(tempDir_);
+    std::filesystem::create_directories(outParent);
 
     std::map<TileKey, ReorgTextShard> tileShards;
     auto getShard = [&](const TileKey& key) -> ReorgTextShard& {
@@ -1116,11 +1043,6 @@ void TileOperator::probDot(const std::string& outPrefix, int32_t probDigits) {
     }
     size_t nSets = kvec_.size();
 
-    // Accumulators
-    std::vector<std::map<int32_t, double>> marginals(nSets);
-    std::vector<std::map<std::pair<int32_t, int32_t>, double>> internalDots(nSets);
-    std::map<std::pair<size_t, size_t>, std::map<std::pair<int32_t, int32_t>, double>> crossDots;
-
     PixTopProbs<float> recFloat;
     PixTopProbs<int32_t> recInt;
     std::vector<int32_t>* ksPtr = nullptr;
@@ -1130,123 +1052,59 @@ void TileOperator::probDot(const std::string& outPrefix, int32_t probDigits) {
     std::vector<uint32_t> offsets(nSets + 1, 0);
     for (size_t s = 0; s < nSets; ++s) offsets[s+1] = offsets[s] + kvec_[s];
 
-    auto accumulate_record = [&](const std::vector<int32_t>& ks, const std::vector<float>& ps,
-                                 std::vector<std::map<int32_t, double>>& oneMarginals,
-                                 std::vector<std::map<std::pair<int32_t, int32_t>, double>>& oneInternalDots,
-                                 std::map<std::pair<size_t, size_t>, std::map<std::pair<int32_t, int32_t>, double>>& oneCrossDots) {
-        for (size_t s1 = 0; s1 < nSets; ++s1) {
-            uint32_t off1 = offsets[s1];
-            for (uint32_t i = 0; i < kvec_[s1]; ++i) {
-                int32_t k1 = ks[off1 + i];
-                float p1 = ps[off1 + i];
-                if (k1 < 0 || p1 <= 0.0f) { continue; }
-                oneMarginals[s1][k1] += p1;
-                // Internal
-                for (uint32_t j = i; j < kvec_[s1]; ++j) {
-                    int32_t k2 = ks[off1 + j];
-                    float p2 = ps[off1 + j];
-                    if (k2 < 0 || p2 <= 0.0f) { continue; }
-                    std::pair<int32_t, int32_t> k12 = (k1 <= k2) ? std::make_pair(k1, k2) : std::make_pair(k2, k1);
-                    oneInternalDots[s1][k12] += static_cast<double>(p1) * p2;
-                }
-                // Cross with s2 > s1
-                for (size_t s2 = s1 + 1; s2 < nSets; ++s2) {
-                    uint32_t off2 = offsets[s2];
-                    for (uint32_t j = 0; j < kvec_[s2]; ++j) {
-                        int32_t k2 = ks[off2 + j];
-                        float p2 = ps[off2 + j];
-                        if (k2 < 0 || p2 <= 0.0f) { continue; }
-                        // Ordered pair (k1 from s1, k2 from s2)
-                        oneCrossDots[std::make_pair(s1, s2)][std::make_pair(k1, k2)] += static_cast<double>(p1) * p2;
-                    }
-                }
-            }
-        }
-    };
+    TileProbabilitySums sums(offsets, threads_, maxRamBytes_, tempDir_);
 
     size_t count = 0;
     const bool canParallelizeByBlock = !bounded_ && !blocks_.empty() &&
         ((mode_ & 0x1) != 0 || canSeekTextInput());
-    if (canParallelizeByBlock && threads_ > 1 && blocks_.size() > 1) {
-        struct LocalAccum {
-            std::vector<std::map<int32_t, double>> marginals;
-            std::vector<std::map<std::pair<int32_t, int32_t>, double>> internalDots;
-            std::map<std::pair<size_t, size_t>, std::map<std::pair<int32_t, int32_t>, double>> crossDots;
-            size_t count = 0;
-
-            explicit LocalAccum(size_t nSets_)
-                : marginals(nSets_), internalDots(nSets_) {}
-        };
-
-        const size_t chunkBlockCount = std::max<size_t>(
-            (blocks_.size() + static_cast<size_t>(threads_) - 1) / static_cast<size_t>(threads_), 1);
-        const size_t nChunks = (blocks_.size() + chunkBlockCount - 1) / chunkBlockCount;
-        std::vector<LocalAccum> partials;
-        partials.reserve(nChunks);
-        for (size_t i = 0; i < nChunks; ++i) {
-            partials.emplace_back(nSets);
+    if (canParallelizeByBlock && (threads_ > 1 || maxRamBytes_)) {
+        TileWorkScheduler scheduler(threads_, maxRamBytes_);
+        const bool binary = (mode_ & 1u) != 0;
+        if (binary && formatInfo_.recordSize == 0) error("Probability summary: binary input requires a record size");
+        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+        for (const auto& block : blocks_) {
+            const auto cuts = indexed_range_cuts(dataFile_, block.idx.st, block.idx.ed, scheduler.slots(),
+                binary ? formatInfo_.recordSize : 0);
+            for (size_t i = 0; i + 1 < cuts.size(); ++i) {
+                if (cuts[i] < cuts[i+1]) ranges.emplace_back(cuts[i], cuts[i+1]);
+            }
         }
-        std::atomic<int32_t> processed{0};
-
-        auto processChunk = [&](size_t chunkIdx) {
-            const size_t begin = chunkIdx * chunkBlockCount;
-            const size_t end = std::min(blocks_.size(), begin + chunkBlockCount);
-            LocalAccum& local = partials[chunkIdx];
-            std::ifstream in;
-            if (mode_ & 0x1) {
-                in.open(dataFile_, std::ios::binary);
+        std::mutex countMutex;
+        scheduler.run(ranges.size(), "Probability summary", [&](size_t) {
+            return tile_memory_bytes(80.L * sums.localLimit());
+        }, [&](size_t i, size_t) {
+            TileProbabilitySums::Partial partial;
+            size_t records = 0;
+            const auto [begin, end] = ranges[i];
+            PixTopProbs<float> rec;
+            const auto accumulate = [&] {
+                sums.accumulate(rec.ks, rec.ps, partial, false);
+                sums.submit(partial);
+                ++records;
+            };
+            if (binary) {
+                std::ifstream in(dataFile_, std::ios::binary);
+                in.seekg(static_cast<std::streamoff>(begin));
+                if (!in) error("Probability summary: cannot seek input %s", dataFile_.c_str());
+                for (uint64_t pos = begin; pos < end; pos += formatInfo_.recordSize) {
+                    if (!readBinaryRecord2D(in, rec, true)) error("Probability summary: truncated binary record");
+                    accumulate();
+                }
             } else {
-                in.open(dataFile_);
-            }
-            if (!in.is_open()) {
-                error("%s: Error opening data file: %s", __func__, dataFile_.c_str());
-            }
-            TopProbs rec;
-            for (size_t bi = begin; bi < end; ++bi) {
-                const auto& blk = blocks_[bi];
-                in.clear();
-                in.seekg(static_cast<std::streamoff>(blk.idx.st));
-                if (!in.good()) {
-                    error("%s: Error seeking input stream to block %zu", __func__, bi);
-                }
-                uint64_t pos = blk.idx.st;
-                if (coord_dim_ == 3) {
-                    int32_t recX = 0, recY = 0, recZ = 0;
-                    while (readNextRecord3DAsPixel(in, pos, blk.idx.ed, recX, recY, recZ, rec)) {
-                        accumulate_record(rec.ks, rec.ps, local.marginals, local.internalDots, local.crossDots);
-                        local.count++;
-                    }
-                } else {
-                    int32_t recX = 0, recY = 0;
-                    while (readNextRecord2DAsPixel(in, pos, blk.idx.ed, recX, recY, rec)) {
-                        accumulate_record(rec.ks, rec.ps, local.marginals, local.internalDots, local.crossDots);
-                        local.count++;
-                    }
-                }
-                const int32_t done = processed.fetch_add(1) + 1;
-                if (done % 10 == 0) {
-                    notice("probDot: Processed %d blocks...", done);
+                BoundedReadline in(dataFile_, begin, end, true);
+                std::string line;
+                while (in.next(line)) {
+                    if (line.empty() || line[0] == '#') continue;
+                    if (!decodeTextRecord2D(line, rec, true)) error("Probability summary: invalid text record");
+                    accumulate();
                 }
             }
-        };
-
-        tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, nChunks),
-            [&](const tbb::blocked_range<size_t>& range) {
-                for (size_t chunkIdx = range.begin(); chunkIdx < range.end(); ++chunkIdx) {
-                    processChunk(chunkIdx);
-                }
-            });
-
-        for (const auto& local : partials) {
-            count += local.count;
-            for (size_t s = 0; s < nSets; ++s) {
-                add_numeric_map(marginals[s], local.marginals[s]);
-                add_numeric_map(internalDots[s], local.internalDots[s]);
-            }
-            add_nested_map(crossDots, local.crossDots);
-        }
+            sums.submit(partial, true);
+            const std::lock_guard<std::mutex> lock(countMutex);
+            count += records;
+        });
     } else {
+        TileProbabilitySums::Partial partial;
         resetReader();
         while (true) {
             int32_t ret = 0;
@@ -1265,75 +1123,15 @@ void TileOperator::probDot(const std::string& outPrefix, int32_t probDigits) {
             std::vector<float>& ps = *psPtr;
 
             count++;
-            accumulate_record(ks, ps, marginals, internalDots, crossDots);
+            sums.accumulate(ks, ps, partial, false);
+            sums.submit(partial);
         }
+        sums.submit(partial, true);
     }
 
     notice("%s: Processed %lu records", __func__, count);
-
-    // Write outputs
-    for (size_t s = 0; s < nSets; ++s) {
-        std::string fn = outPrefix + ".";
-        if (nSets > 1) {fn += std::to_string(s) + ".marginal.tsv";}
-        else {fn += "marginal.tsv";}
-        FILE* fp = fopen(fn.c_str(), "w");
-        if (!fp) error("Cannot open output file %s", fn.c_str());
-        fprintf(fp, "#K\tSum\n");
-        for (const auto& kv : marginals[s]) {
-             fprintf(fp, "%d\t%.*e\n", kv.first, probDigits, kv.second);
-        }
-        fclose(fp);
-    }
-
-    for (size_t s = 0; s < nSets; ++s) {
-        std::string fn = outPrefix + ".";
-        if (nSets > 1) {fn += std::to_string(s) + ".joint.tsv";}
-        else fn += "joint.tsv";
-        FILE* fp = fopen(fn.c_str(), "w");
-        if (!fp) error("Cannot open output file %s", fn.c_str());
-        fprintf(fp, "#K1\tK2\tJoint\n");
-        for (const auto& kv : internalDots[s]) {
-             fprintf(fp, "%d\t%d\t%.*e\n", kv.first.first, kv.first.second, probDigits, kv.second);
-        }
-        fclose(fp);
-    }
-
-    for (auto const& [setPair, mapVal] : crossDots) {
-        std::string fn = outPrefix + "." + std::to_string(setPair.first) + "v" + std::to_string(setPair.second) + ".cross.tsv";
-        FILE* fp = fopen(fn.c_str(), "w");
-        if (!fp) error("Cannot open output file %s", fn.c_str());
-        std::map<int32_t, double> rowSums;
-        std::map<int32_t, double> colSums;
-        double total = 0.0;
-        double pseudo = 0.5;
-        for (const auto& kv : mapVal) {
-            rowSums[kv.first.first] += kv.second;
-            colSums[kv.first.second] += kv.second;
-            total += kv.second;
-            if (kv.second > 0 && kv.second < pseudo) {
-                pseudo = kv.second;
-            }
-        }
-        pseudo *= 0.5;
-        std::map<int32_t, double> colFreq = colSums;
-        for (auto& kv : colFreq) {kv.second /= total;}
-        fprintf(fp, "#K1\tK2\tJoint\tlog10pval\tlog2OR\n");
-        for (const auto& kv : mapVal) {
-             double a = kv.second;
-             double rowSum = rowSums[kv.first.first];
-             double colSum = colSums[kv.first.second];
-             double b = std::max(0.0, rowSum - a);
-             double c = std::max(0.0, colSum - a);
-             double d = std::max(0.0, total - rowSum - colSum + a);
-             auto stats = chisq2x2_log10p(a, b, c, d, pseudo);
-             double log2OR = std::log2(a+pseudo) - std::log2(rowSums[kv.first.first] * colFreq[kv.first.second] + pseudo);
-             fprintf(fp, "%d\t%d\t%.*e\t%.4e\t%.4e\n",
-                 kv.first.first, kv.first.second, probDigits, kv.second, stats.second, log2OR);
-        }
-        fclose(fp);
-    }
+    sums.write(outPrefix, probDigits);
 }
-
 
 void TileOperator::probDot_multi(const std::vector<std::string>& otherFiles, const std::string& outPrefix, std::vector<uint32_t> k2keep, int32_t probDigits) {
     if (k2keep.size() > 0) {assert(k2keep.size() == otherFiles.size() + 1);}
@@ -1377,17 +1175,11 @@ void TileOperator::probDot_multi(const std::vector<std::string>& otherFiles, con
     }
 
     size_t nSets = nSources;
-    bool use3d = (coord_dim_ == 3);
     for (auto* op : opPtrs) {
         if (op->coord_dim_ != coord_dim_) {
             error("%s: Mixed 2D/3D inputs are not supported", __func__);
         }
     }
-    // Accumulators
-    std::vector<std::map<int32_t, double>> marginals(nSets);
-    std::vector<std::map<std::pair<int32_t, int32_t>, double>> internalDots(nSets);
-    std::map<std::pair<size_t, size_t>, std::map<std::pair<int32_t, int32_t>, double>> crossDots;
-
     // Precompute offsets
     std::vector<uint32_t> offsets(nSets + 1, 0);
     for (size_t s = 0; s < nSets; ++s) offsets[s+1] = offsets[s] + k2keep[s];
@@ -1417,73 +1209,10 @@ void TileOperator::probDot_multi(const std::vector<std::string>& otherFiles, con
 
     notice("%s: Start computing on %u files (%lu shared tiles)", __func__, nSources, commonTiles.size());
 
-    // 3. Process tiles
-    size_t count = 0;
-    if (use3d) {
-        probDotTiles3D(commonTiles, opPtrs, k2keep, offsets, marginals, internalDots, crossDots, count);
-    } else {
-        probDotTiles2D(commonTiles, opPtrs, k2keep, offsets, marginals, internalDots, crossDots, count);
-    }
-
+    TileProbabilitySums sums(offsets, threads_, maxRamBytes_, tempDir_);
+    const size_t count = probDotJoinedTiles(commonTiles, opPtrs, k2keep, nullptr, sums);
     notice("%s: Processed %lu shared pixels", __func__, count);
-
-    // Write outputs
-    for (size_t s = 0; s < nSets; ++s) {
-        std::string fn = outPrefix + "." + std::to_string(s) + ".marginal.tsv";
-        FILE* fp = fopen(fn.c_str(), "w");
-        if (!fp) error("Cannot open output file %s", fn.c_str());
-        fprintf(fp, "#K\tSum\n");
-        for (const auto& kv : marginals[s]) {
-             fprintf(fp, "%d\t%.*e\n", kv.first, probDigits, kv.second);
-        }
-        fclose(fp);
-    }
-
-    for (size_t s = 0; s < nSets; ++s) {
-        std::string fn = outPrefix + "." + std::to_string(s) + ".joint.tsv";
-        FILE* fp = fopen(fn.c_str(), "w");
-        if (!fp) error("Cannot open output file %s", fn.c_str());
-        fprintf(fp, "#K1\tK2\tJoint\n");
-        for (const auto& kv : internalDots[s]) {
-             fprintf(fp, "%d\t%d\t%.*e\n", kv.first.first, kv.first.second, probDigits, kv.second);
-        }
-        fclose(fp);
-    }
-
-    for (auto const& [setPair, mapVal] : crossDots) {
-        std::string fn = outPrefix + "." + std::to_string(setPair.first) + "v" + std::to_string(setPair.second) + ".cross.tsv";
-        FILE* fp = fopen(fn.c_str(), "w");
-        if (!fp) error("Cannot open output file %s", fn.c_str());
-        std::map<int32_t, double> rowSums;
-        std::map<int32_t, double> colSums;
-        double total = 0.0;
-        double pseudo = 0.5;
-        for (const auto& kv : mapVal) {
-            rowSums[kv.first.first] += kv.second;
-            colSums[kv.first.second] += kv.second;
-            total += kv.second;
-            if (kv.second > 0 && kv.second < pseudo) {
-                pseudo = kv.second;
-            }
-        }
-        std::map<int32_t, double> colFreq = colSums;
-        for (auto& kv : colFreq) {kv.second /= total;}
-        pseudo *= 0.5;
-        fprintf(fp, "#K1\tK2\tJoint\tlog10pval\tlog2OR\n");
-        for (const auto& kv : mapVal) {
-             double a = kv.second;
-             double rowSum = rowSums[kv.first.first];
-             double colSum = colSums[kv.first.second];
-             double b = std::max(0.0, rowSum - a);
-             double c = std::max(0.0, colSum - a);
-             double d = std::max(0.0, total - rowSum - colSum + a);
-             double log2OR = std::log2(a+pseudo) - std::log2(rowSums[kv.first.first] * colFreq[kv.first.second] + pseudo);
-             auto stats = chisq2x2_log10p(a, b, c, d, pseudo);
-             fprintf(fp, "%d\t%d\t%.*e\t%.4e\t%.4e\n",
-                 kv.first.first, kv.first.second, probDigits, kv.second, stats.second, log2OR);
-        }
-        fclose(fp);
-    }
+    sums.write(outPrefix, probDigits);
 }
 
 std::unordered_map<int32_t, TileOperator::Slice> TileOperator::aggOneTile(
@@ -1644,117 +1373,10 @@ std::unordered_map<int32_t, TileOperator::Slice> TileOperator::aggOneTileRegion(
 
 Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>
 TileOperator::computeConfusionMatrix(double resolution, const char* outPref, int32_t probDigits) const {
-    if (hasFeatureIndex()) {
-        auto confusion = computeConfusionMatrixSingleMolecule(resolution);
-        if (outPref) {
-            std::vector<std::string> factorNames(K_);
-            for (int32_t k = 0; k < K_; ++k) {factorNames[k] = std::to_string(k);}
-            std::string outFile(outPref);
-            outFile += ".confusion.tsv";
-            write_matrix_to_file(outFile, confusion, probDigits, true, factorNames, "K", &factorNames);
-            notice("Confusion matrix written to %s", outFile.c_str());
-        }
-        return confusion;
-    }
-    if (coord_dim_ != 2) {error("%s: only 2D data are supported", __func__);}
-    if (K_ <= 0) {error("%s: K is 0 or unknown", __func__);}
+    if (coord_dim_ != 2) error("%s: only 2D data are supported", __func__);
+    if (K_ <= 0) error("%s: K is 0 or unknown", __func__);
     const int32_t K = K_;
-    float res = formatInfo_.pixelResolution;
-    if (res <= 0) res = 1.0f;
-    if (resolution > 0) res /= resolution;
-    std::map<std::pair<int32_t, int32_t>, TopProbs> pixelMap;
-    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> confusion;
-    confusion.setZero(K, K);
-    auto accumulateTileConfusion = [&](
-        const std::map<std::pair<int32_t, int32_t>, TopProbs>& onePixelMap,
-        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>& out) {
-        if (resolution > 0) {
-            std::unordered_map<std::pair<int32_t, int32_t>, Eigen::VectorXd, PairHash> squareSums;
-            for (const auto& kv : onePixelMap) {
-                const auto& coord = kv.first;
-                int32_t sx = static_cast<int32_t>(std::floor(coord.first * res));
-                int32_t sy = static_cast<int32_t>(std::floor(coord.second * res));
-                auto& merged = squareSums[std::make_pair(sx, sy)];
-                if (merged.size() == 0) {
-                    merged = Eigen::VectorXd::Zero(K);
-                }
-                const TopProbs& tp = kv.second;
-                for (size_t i = 0; i < tp.ks.size(); ++i) {
-                    int32_t k = tp.ks[i];
-                    if (k < 0 || k >= K) {
-                        error("%s: factor index %d out of range [0, %d)", __func__, k, K);
-                    }
-                    merged[k] += tp.ps[i];
-                }
-            }
-            for (auto& kv : squareSums) {
-                auto& merged = kv.second;
-                double w = merged.sum();
-                if (w == 0.0) continue;
-                merged = merged.array() / w;
-                out += merged * merged.transpose() * w;
-            }
-            return;
-        }
-
-        for (const auto& kv : onePixelMap) {
-            const TopProbs& tp = kv.second;
-            for (size_t i = 0; i < tp.ks.size(); ++i) {
-                int32_t k1 = tp.ks[i];
-                float p1 = tp.ps[i];
-                for (size_t j = 0; j < tp.ks.size(); ++j) {
-                    int32_t k2 = tp.ks[j];
-                    float p2 = tp.ps[j];
-                    out(k1, k2) += static_cast<double>(p1 * p2);
-                }
-            }
-        }
-    };
-
-    if (threads_ > 1 && blocks_.size() > 1) {
-        using ConfusionMat = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
-        tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-        tbb::combinable<ConfusionMat> tls([&] {
-            ConfusionMat local;
-            local.setZero(K, K);
-            return local;
-        });
-        std::atomic<int32_t> processed{0};
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, blocks_.size()),
-            [&](const tbb::blocked_range<size_t>& range) {
-                std::ifstream tileStream;
-                std::map<std::pair<int32_t, int32_t>, TopProbs> localPixelMap;
-                auto& localConfusion = tls.local();
-                for (size_t bi = range.begin(); bi < range.end(); ++bi) {
-                    const auto& tileInfo = blocks_[bi];
-                    TileKey tile{tileInfo.row, tileInfo.col};
-                    if (loadTileToMap(tile, localPixelMap, nullptr, &tileStream) > 0) {
-                        accumulateTileConfusion(localPixelMap, localConfusion);
-                    }
-                    const int32_t done = processed.fetch_add(1) + 1;
-                    if (done % 10 == 0) {
-                        notice("%s: Processed %d tiles...", __func__, done);
-                    }
-                }
-            });
-        tls.combine_each([&](const ConfusionMat& local) {
-            confusion += local;
-        });
-    } else {
-        std::ifstream tileStream;
-        int32_t nTiles = 0;
-        for (const auto& tileInfo : blocks_) {
-            nTiles++;
-            if (nTiles % 10 == 0) {
-                notice("%s: Processed %d tiles...", __func__, nTiles);
-            }
-            TileKey tile{tileInfo.row, tileInfo.col};
-            if (loadTileToMap(tile, pixelMap, nullptr, &tileStream) <= 0) {
-                continue;
-            }
-            accumulateTileConfusion(pixelMap, confusion);
-        }
-    }
+    auto confusion = accumulateConfusionTiles(resolution);
 
     if (outPref) {
         std::vector<std::string> factorNames(K);

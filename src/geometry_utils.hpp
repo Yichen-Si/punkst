@@ -1,6 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -64,7 +67,8 @@ struct NeighborVotes {
 } // namespace detail
 
 inline Result smoothLabels8Neighborhood(std::vector<int32_t>& labels, std::vector<float>* probs,
-    size_t width, size_t height, int32_t rounds, const Options& opts = Options()) {
+    size_t width, size_t height, int32_t rounds, const Options& opts = Options(),
+    bool parallel = false) {
     Result result;
     const size_t nCells = width * height;
     if (rounds <= 0 || nCells == 0 || labels.size() != nCells) {
@@ -82,8 +86,9 @@ inline Result smoothLabels8Neighborhood(std::vector<int32_t>& labels, std::vecto
         if (updateProb) {
             nextProbs = *probs;
         }
-        bool changed = false;
-        for (size_t y = 0; y < height; ++y) {
+        std::atomic<bool> changed{false};
+        const auto updateRow = [&](size_t y) {
+            bool rowChanged = false;
             for (size_t x = 0; x < width; ++x) {
                 const size_t idx = y * width + x;
                 const int32_t center = labels[idx];
@@ -131,17 +136,20 @@ inline Result smoothLabels8Neighborhood(std::vector<int32_t>& labels, std::vecto
                     if (updateProb) {
                         nextProbs[idx] = votes.minProbs[bestIdx];
                     }
-                    changed = true;
+                    rowChanged = true;
                 }
             }
-        }
+            if (rowChanged) changed.store(true, std::memory_order_relaxed);
+        };
+        if (parallel && nCells >= 65536) tbb::parallel_for(size_t{0}, height, updateRow);
+        else for (size_t y = 0; y < height; ++y) updateRow(y);
 
         labels.swap(nextLabels);
         if (updateProb) {
             probs->swap(nextProbs);
         }
         result.roundsRun = round + 1;
-        if (!changed) {
+        if (!changed.load(std::memory_order_relaxed)) {
             result.converged = true;
             break;
         }
@@ -153,7 +161,7 @@ inline Result smoothLabels8Neighborhood(std::vector<int32_t>& labels, std::vecto
 
 template <typename InT, typename OutT, typename AccT>
 inline void boxFilterSum2D(const std::vector<InT>& in, size_t W, size_t H,
-    int32_t radius, std::vector<OutT>& out) {
+    int32_t radius, std::vector<OutT>& out, bool parallel = false) {
     if (in.size() != W * H) {
         error("%s: Input size mismatch", __func__);
     }
@@ -166,50 +174,55 @@ inline void boxFilterSum2D(const std::vector<InT>& in, size_t W, size_t H,
     out.resize(in.size());
     const size_t r = static_cast<size_t>(radius);
     std::vector<OutT> tmp(in.size());
-    std::vector<AccT> prefix(std::max(W, H) + 1, static_cast<AccT>(0));
-
-    for (size_t y = 0; y < H; ++y) {
-        const size_t row = y * W;
-        prefix[0] = static_cast<AccT>(0);
-        for (size_t x = 0; x < W; ++x) {
-            prefix[x + 1] = prefix[x] + static_cast<AccT>(in[row + x]);
+    const auto sumRows = [&](const tbb::blocked_range<size_t>& rows) {
+        std::vector<AccT> prefix(W + 1, static_cast<AccT>(0));
+        for (size_t y = rows.begin(); y < rows.end(); ++y) {
+            const size_t row = y * W;
+            for (size_t x = 0; x < W; ++x) {
+                prefix[x + 1] = prefix[x] + static_cast<AccT>(in[row + x]);
+            }
+            for (size_t x = 0; x < W; ++x) {
+                const size_t x0 = (x > r) ? (x - r) : 0;
+                const size_t x1 = std::min(W - 1, x + r);
+                tmp[row + x] = static_cast<OutT>(prefix[x1 + 1] - prefix[x0]);
+            }
         }
-        for (size_t x = 0; x < W; ++x) {
-            const size_t x0 = (x > r) ? (x - r) : 0;
-            const size_t x1 = std::min(W - 1, x + r);
-            tmp[row + x] = static_cast<OutT>(prefix[x1 + 1] - prefix[x0]);
-        }
-    }
+    };
+    const bool useParallel = parallel && W * H >= 65536;
+    const tbb::blocked_range<size_t> rows(0, H, 8);
+    if (useParallel) tbb::parallel_for(rows, sumRows);
+    else sumRows(rows);
 
-    std::vector<AccT> colRunningSum(W, static_cast<AccT>(0));
-    for (size_t y = 0; y <= std::min(H - 1, r); ++y) {
-        const size_t row = y * W;
-        for (size_t x = 0; x < W; ++x) {
-            colRunningSum[x] += static_cast<AccT>(tmp[row + x]);
+    // Partition columns independently and preserve the running sum order
+    // within each column, including for floating-point thresholds.
+    const size_t columnBlock = useParallel ? 64 : W;
+    const auto sumColumns = [&](size_t block) {
+        const size_t begin = block * columnBlock;
+        const size_t end = std::min(W, begin + columnBlock);
+        std::vector<AccT> running(end - begin, static_cast<AccT>(0));
+        for (size_t y = 0; y <= std::min(H - 1, r); ++y) {
+            for (size_t x = begin; x < end; ++x) {
+                running[x - begin] += static_cast<AccT>(tmp[y * W + x]);
+            }
         }
-    }
-
-    for (size_t y = 0; y < H; ++y) {
-        if (y > 0) {
-            const size_t addY = y + r;
-            if (addY < H) {
-                const size_t addRow = addY * W;
-                for (size_t x = 0; x < W; ++x) {
-                    colRunningSum[x] += static_cast<AccT>(tmp[addRow + x]);
+        for (size_t y = 0; y < H; ++y) {
+            if (y > 0 && y + r < H) {
+                for (size_t x = begin; x < end; ++x) {
+                    running[x - begin] += static_cast<AccT>(tmp[(y + r) * W + x]);
                 }
             }
-        }
-        if (y > r) {
-            const size_t subRow = (y - r - 1) * W;
-            for (size_t x = 0; x < W; ++x) {
-                colRunningSum[x] -= static_cast<AccT>(tmp[subRow + x]);
+            if (y > r) {
+                for (size_t x = begin; x < end; ++x) {
+                    running[x - begin] -= static_cast<AccT>(tmp[(y - r - 1) * W + x]);
+                }
+            }
+            for (size_t x = begin; x < end; ++x) {
+                out[y * W + x] = static_cast<OutT>(running[x - begin]);
             }
         }
-        const size_t row = y * W;
-        for (size_t x = 0; x < W; ++x) {
-            out[row + x] = static_cast<OutT>(colRunningSum[x]);
-        }
-    }
+    };
+    if (useParallel) tbb::parallel_for(size_t{0}, 1 + (W - 1) / columnBlock, sumColumns);
+    else sumColumns(0);
 }
 
 template <typename T>

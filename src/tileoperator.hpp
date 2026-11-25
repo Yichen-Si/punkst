@@ -17,10 +17,13 @@
 #include "tilereader.hpp"
 #include "hexgrid.h"
 #include "gene_bin_utils.hpp"
+#include "tile_array.hpp"
 
+class TileProbabilitySums;
 struct PreparedRegionMask2D;
 struct PreparedRegionRasterMask2D;
 enum class RegionPixelState : uint8_t;
+namespace tileoperator_detail { class TileLookup; }
 namespace tileoperator_detail { namespace feature { struct FeatureRemapPlan; } }
 
 struct SparseObsDict {
@@ -64,7 +67,9 @@ public:
         double gene_bin_singleton_ratio = 1.0;
         std::string gene_bin_mode = "adaptive";
         int32_t zoom = -1;
+        int32_t gzipLevel = -1;
         std::vector<uint32_t> factorCounts;
+        bool verbose = false;
     };
 
     struct ExportPmtilesOptions {
@@ -141,6 +146,7 @@ public:
     void setTempDir(const std::filesystem::path& tempDir) {
         tempDir_ = tempDir;
     }
+    void setMaxRamBytes(uint64_t bytes) { maxRamBytes_ = bytes; }
     void setNullPlaceholders(const std::string& nullK, const std::string& nullP) {
         if (nullK.empty() || nullP.empty()) {
             error("%s: null placeholders must be non-empty", __func__);
@@ -309,7 +315,30 @@ private:
         MergeSourceRelation relation = MergeSourceRelation::Same2D;
     };
 
-    struct MergedAnnotate2DCounts;
+    using AnnotatedRow = std::function<void(const std::string&, const std::vector<std::string>&,
+        float, float, float, bool, uint32_t, const TopProbs&)>;
+    using AnnotationRange = std::function<uint64_t(const AnnotatedRow&)>;
+    using AnnotationBatch = std::function<void(size_t, const AnnotationRange&)>;
+
+    void annotateTileChunks(const TileReader& reader, const TileKey& tile,
+        const std::vector<MergeSourcePlan>& plans,
+        const tileoperator_detail::feature::FeatureRemapPlan* remap,
+        const std::unordered_map<std::string, uint32_t>* features,
+        uint32_t ntok, int32_t icol_x, int32_t icol_y, int32_t icol_z, int32_t icol_f,
+        float resXY, float resZ, bool keepAllMain, bool keepAll, bool annoKeepAll,
+        const std::filesystem::path& scratch, const AnnotationBatch& batch) const;
+    void writeAnnotationTiles(const TileReader& reader, const std::vector<MergeSourcePlan>& plans,
+        const tileoperator_detail::feature::FeatureRemapPlan* remap,
+        const std::unordered_map<std::string, uint32_t>* features,
+        uint32_t ntok, int32_t icol_x, int32_t icol_y, int32_t icol_z, int32_t icol_f,
+        float resXY, float resZ, bool keepAllMain, bool keepAll, bool annoKeepAll,
+        FILE* fp, int fdIndex, long& currentOffset) const;
+    std::unique_ptr<tileoperator_detail::TileLookup> loadTileLookup(const TileKey& tile, size_t pairs,
+        uint64_t tableBytes, const std::vector<int32_t>* featureRemap,
+        const std::filesystem::path& scratch, bool parallelSort = true) const;
+    void writeMergedTiles(const std::vector<TileKey>& tiles, const std::vector<MergeSourcePlan>& plans,
+        const tileoperator_detail::feature::FeatureRemapPlan* remap, bool keepAllMain, bool keepAll,
+        bool binaryOutput, FILE* fp, int fdMain, int fdIndex, long& currentOffset) const;
 
     std::string dataFile_, indexFile_;
     std::ifstream dataStream_;
@@ -336,7 +365,9 @@ private:
     uint64_t pos_;
     std::unordered_map<TileKey, size_t, TileKeyHash> tile_lookup_;
     int32_t threads_ = 1;
-    std::filesystem::path tempDir_;
+    std::filesystem::path tempDir_ = ".";
+    uint64_t maxRamBytes_ = 0;
+    uint64_t estimateLookupBytes(const TileKey& tile) const;
     bool regular_labeled_raster_ = false;
     bool hasRasterResolutionOverride_ = false;
     float rasterPixelResolution_ = -1.0f;
@@ -357,7 +388,6 @@ private:
     float getRasterPixelResolution() const {
         return hasRasterResolutionOverride_ ? rasterPixelResolution_ : getPixelResolution();
     }
-    static int32_t floorDivInt32(int32_t value, int32_t divisor);
     static int32_t ceilDivInt32(int32_t value, int32_t divisor);
 
     int32_t mapPixelToRasterFloor(int32_t value) const;
@@ -443,50 +473,17 @@ private:
     std::vector<MergeSourcePlan> validateMergeSources(
         const std::vector<TileOperator*>& opPtrs,
         const std::vector<uint32_t>& k2keep) const;
-    void mergeTiles2D(const std::vector<TileKey>& mainTiles,
-        const std::vector<MergeSourcePlan>& mergePlans,
-        bool keepAllMain, bool keepAll,
-        bool binaryOutput,
-        FILE* fp, int fdMain, int fdIndex,
-        long& currentOffset);
-    void mergeTiles3D(const std::vector<TileKey>& mainTiles,
-        const std::vector<MergeSourcePlan>& mergePlans,
-        bool keepAllMain, bool keepAll,
-        bool binaryOutput,
-        FILE* fp, int fdMain, int fdIndex,
-        long& currentOffset);
     void mergeSingleMolecule(const std::vector<std::string>& otherFiles,
         const std::string& outPrefix, std::vector<uint32_t> k2keep,
         bool binaryOutput, bool keepAllMain, bool keepAll,
         const std::vector<std::string>& mergePrefixes);
     // Impl for probDot
-    void probDotTiles2D(const std::set<TileKey>& commonTiles,
-        const std::vector<TileOperator*>& opPtrs,
-        const std::vector<uint32_t>& k2keep,
-        const std::vector<uint32_t>& offsets,
-        std::vector<std::map<int32_t, double>>& marginals,
-        std::vector<std::map<std::pair<int32_t, int32_t>, double>>& internalDots,
-        std::map<std::pair<size_t, size_t>, std::map<std::pair<int32_t, int32_t>, double>>& crossDots,
-        size_t& count);
-    void probDotTiles3D(const std::set<TileKey>& commonTiles,
-        const std::vector<TileOperator*>& opPtrs,
-        const std::vector<uint32_t>& k2keep,
-        const std::vector<uint32_t>& offsets,
-        std::vector<std::map<int32_t, double>>& marginals,
-        std::vector<std::map<std::pair<int32_t, int32_t>, double>>& internalDots,
-        std::map<std::pair<size_t, size_t>, std::map<std::pair<int32_t, int32_t>, double>>& crossDots,
-        size_t& count);
+    size_t probDotJoinedTiles(const std::set<TileKey>& commonTiles,
+        const std::vector<TileOperator*>& sources, const std::vector<uint32_t>& k2keep,
+        const tileoperator_detail::feature::FeatureRemapPlan* remap, TileProbabilitySums& sums);
     void probDotMultiSingleMolecule(const std::vector<std::string>& otherFiles,
         const std::string& outPrefix, std::vector<uint32_t> k2keep, int32_t probDigits);
     // Impl for annotate
-    void annotateTiles2D(const std::vector<TileKey>& tiles,
-        TileReader& reader, uint32_t icol_x, uint32_t icol_y,
-        uint32_t ntok, FILE* fp, int fdIndex, long& currentOffset,
-        bool annoKeepAll);
-    void annotateTiles3D(const std::vector<TileKey>& tiles,
-        TileReader& reader, uint32_t icol_x, uint32_t icol_y, uint32_t icol_z,
-        uint32_t ntok, FILE* fp, int fdIndex, long& currentOffset,
-        bool annoKeepAll);
     void annotateSingleMolecule(const std::string& ptPrefix,
         const std::string& outPrefix,
         int32_t icol_x, int32_t icol_y, int32_t icol_z,
@@ -535,7 +532,7 @@ private:
         float qzmax = std::numeric_limits<float>::quiet_NaN(),
         const std::vector<std::string>& mergePrefixes = {});
     Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>
-        computeConfusionMatrixSingleMolecule(double resolution) const;
+        accumulateConfusionTiles(double resolution) const;
     int32_t loadTileToMapFeature(const TileKey& key,
         std::map<PixelFeatureKey2, TopProbs>& pixelMap,
         std::ifstream* dataStream = nullptr) const;
@@ -555,11 +552,12 @@ private:
     };
     // Populate TileGeom from TileInfo
     void initTileGeom(const TileInfo& blk, TileGeom& out) const;
+    uint64_t estimateRasterBytes(const TileInfo& blk, size_t bytesPerPixel, size_t bytesPerRecord = 0) const;
 
     struct DenseTile {
         TileGeom geom;
-        std::vector<uint8_t> lab;
-        std::vector<uint8_t> boundary;
+        TileArray<uint8_t> lab;
+        TileArray<uint8_t> boundary;
     };
 
     struct PixBox {
@@ -598,7 +596,7 @@ private:
         std::vector<uint64_t> compSumX;
         std::vector<uint64_t> compSumY;
         std::vector<PixBox> compBox;
-        std::vector<uint32_t> pixelCid;
+        TileArray<uint32_t> pixelCid;
         std::vector<uint32_t> bndPix;
         std::vector<uint32_t> bndCid;
     };
@@ -683,7 +681,7 @@ private:
         size_t H = 0;
         uint32_t ncomp = 0;
         uint64_t keptArea = 0;
-        std::vector<uint32_t> pixelCid;
+        TileArray<uint32_t> pixelCid;
         std::vector<uint32_t> compArea;
         std::vector<PixBox> compBox;
         std::vector<uint8_t> compTouchesBorder;
@@ -693,6 +691,12 @@ private:
         std::vector<uint32_t> bottomCid;
     };
 
+    struct PolygonFragment {
+        uint64_t offset = 0;
+        uint64_t bytes = 0;
+        uint64_t paths = 0;
+    };
+
     struct SoftMaskTileFactorResult {
         int32_t factor = -1;
         uint64_t maskArea = 0;
@@ -700,8 +704,8 @@ private:
         std::vector<uint32_t> borderCompAreas;
         std::vector<uint32_t> borderSourceCid;
         std::vector<PixBox> borderSourceBox;
-        std::vector<Clipper2Lib::Paths64> interiorPolys;
-        std::vector<Clipper2Lib::Paths64> borderPolys;
+        std::vector<PolygonFragment> interiorPolys;
+        std::vector<PolygonFragment> borderPolys;
         std::vector<uint32_t> leftCid;
         std::vector<uint32_t> rightCid;
         std::vector<uint32_t> topCid;
@@ -764,7 +768,7 @@ private:
     Clipper2Lib::Paths64 buildMaskComponentRuns(const BinaryMaskCCL& ccl, uint32_t cid, const TileGeom& geom) const;
     Clipper2Lib::Paths64 buildMaskComponentPolygons(const BinaryMaskCCL& ccl, uint32_t cid, const TileGeom& geom, uint32_t minHoleArea, double simplifyTolerance) const;
     Clipper2Lib::Paths64 buildLabelComponentPolygons(
-        const std::vector<uint32_t>& pixelCid, size_t W, uint32_t cid,
+        const TileArray<uint32_t>& pixelCid, size_t W, uint32_t cid,
         const PixBox& box, const TileGeom& geom,
         uint32_t minHoleArea, double simplifyTolerance) const;
     // detect CCs crossing tile borders and remap them to global IDs
@@ -784,72 +788,10 @@ private:
     void computeTileBoundaryMasks(std::vector<DenseTile>& tiles) const;
     // compute CCs (with boundary info for global merging)
     TileCCL tileLocalCCL(const DenseTile& tile, uint8_t bg,
-        const std::vector<uint8_t>* boundaryMask = nullptr,
-        bool keepPixelCid = true) const;
+        const TileArray<uint8_t>* boundaryMask = nullptr, bool keepPixelCid = true,
+        const std::filesystem::path& pixelFile = {}) const;
 
 
 
     /* Shared per-tile annotate/merge logic */
-    template<typename OnEmitFn>
-    uint32_t annotateTile2DPlainShared(TileReader& reader, const TileKey& tile,
-        std::ifstream& tileStream,
-        uint32_t ntok, int32_t icol_x, int32_t icol_y, float resXY,
-        bool annoKeepAll, uint32_t placeholderK,
-        OnEmitFn&& onEmit, const char* funcName) const;
-    template<typename OnEmitFn>
-    uint32_t annotateTile3DPlainShared(TileReader& reader, const TileKey& tile,
-        std::ifstream& tileStream,
-        uint32_t ntok, int32_t icol_x, int32_t icol_y, int32_t icol_z,
-        float resXY, float resZ,
-        bool annoKeepAll, uint32_t placeholderK,
-        OnEmitFn&& onEmit, const char* funcName) const;
-    template<typename OnEmitFn>
-    MergedAnnotate2DCounts annotateMergedTile2DPlainShared(TileReader& reader,
-        const TileKey& tile, std::vector<std::ifstream>& streams,
-        const std::vector<MergeSourcePlan>& mergePlans,
-        uint32_t ntok, int32_t icol_x, int32_t icol_y, float resXY,
-        bool keepAllMain, bool keepAll, bool annoKeepAll,
-        size_t totalK, OnEmitFn&& onEmit, const char* funcName) const;
-    template<typename OnEmitFn>
-    MergedAnnotate2DCounts annotateMergedTile3DPlainShared(TileReader& reader,
-        const TileKey& tile, std::vector<std::ifstream>& streams,
-        const std::vector<MergeSourcePlan>& mergePlans,
-        uint32_t ntok, int32_t icol_x, int32_t icol_y, int32_t icol_z,
-        float resXY, float resZ,
-        bool keepAllMain, bool keepAll, bool annoKeepAll,
-        size_t totalK, OnEmitFn&& onEmit, const char* funcName) const;
-    template<typename OnEmitFn>
-    uint32_t annotateSingleTile2DShared(TileReader& reader,
-        const TileKey& tile, std::ifstream& tileStream,
-        const std::unordered_map<std::string, uint32_t>& featureIndex,
-        uint32_t ntok, int32_t icol_x, int32_t icol_y, int32_t icol_f,
-        float resXY, bool annoKeepAll, uint32_t placeholderK,
-        OnEmitFn&& onEmit, const char* funcName) const;
-    template<typename OnEmitFn>
-    uint32_t annotateSingleTile3DShared(TileReader& reader,
-        const TileKey& tile, std::ifstream& tileStream,
-        const std::unordered_map<std::string, uint32_t>& featureIndex,
-        uint32_t ntok, int32_t icol_x, int32_t icol_y, int32_t icol_z,
-        int32_t icol_f, float resXY, float resZ,
-        bool annoKeepAll, uint32_t placeholderK,
-        OnEmitFn&& onEmit, const char* funcName) const;
-    template<typename OnEmitFn>
-    MergedAnnotate2DCounts annotateMergedTile2DShared(TileReader& reader,
-        const TileKey& tile, std::vector<std::ifstream>& streams,
-        const std::vector<MergeSourcePlan>& mergePlans,
-        const tileoperator_detail::feature::FeatureRemapPlan& featureRemap,
-        const std::unordered_map<std::string, uint32_t>& featureIndex,
-        uint32_t ntok, int32_t icol_x, int32_t icol_y, int32_t icol_f,
-        float resXY, bool keepAllMain, bool keepAll, bool annoKeepAll,
-        size_t totalK, OnEmitFn&& onEmit, const char* funcName) const;
-    template<typename OnEmitFn>
-    MergedAnnotate2DCounts annotateMergedTile3DShared(TileReader& reader,
-        const TileKey& tile, std::vector<std::ifstream>& streams,
-        const std::vector<MergeSourcePlan>& mergePlans,
-        const tileoperator_detail::feature::FeatureRemapPlan& featureRemap,
-        const std::unordered_map<std::string, uint32_t>& featureIndex,
-        uint32_t ntok, int32_t icol_x, int32_t icol_y, int32_t icol_z,
-        int32_t icol_f, float resXY, float resZ,
-        bool keepAllMain, bool keepAll, bool annoKeepAll,
-        size_t totalK, OnEmitFn&& onEmit, const char* funcName) const;
 };

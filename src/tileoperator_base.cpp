@@ -1,4 +1,5 @@
 #include "tileoperator.hpp"
+#include "tile_work.hpp"
 #include "tileoperator_common.hpp"
 #include "region_query.hpp"
 #include <cinttypes>
@@ -14,15 +15,6 @@
 
 namespace {
 
-struct RegionTileResult {
-    RegionTileState state = RegionTileState::Outside;
-    uint32_t nOut = 0;
-    bool useCopyRange = false;
-    uint64_t copySt = 0;
-    uint64_t copyEd = 0;
-    std::vector<char> binaryData;
-    std::string textData;
-};
 
 template<typename Rec, typename ReadTextLineFn, typename DecodeTextFn>
 int32_t nextTextRecordImpl(bool& done,
@@ -433,200 +425,107 @@ void TileOperator::extractRegionPrepared(const std::string& outPrefix, const Pre
         outputOpen = true;
     };
 
-    auto processTile = [&](size_t activeIdx, std::ifstream& workerIn, RegionTileResult& result) {
-        const size_t blkIdx = activeOrder[activeIdx];
-        const TileInfo& blk = blocks_[blkIdx];
-        const TileKey tile{blk.row, blk.col};
-        const RegionTileState state = static_cast<RegionTileState>(activeStates[activeIdx]);
-        result.state = state;
-        if (state == RegionTileState::Inside && !hasZRange) {
-            result.useCopyRange = true;
-            result.copySt = blk.idx.st;
-            result.copyEd = blk.idx.ed;
-            result.nOut = blk.idx.n;
-            return;
-        }
-        if (binaryInput) {
-            const size_t recSize = formatInfo_.recordSize;
-            if (recSize == 0) {
-                error("%s: Binary input requires a positive record size", __func__);
-            }
-            std::vector<char> recBuf(recSize);
-            workerIn.clear();
-            workerIn.seekg(static_cast<std::streamoff>(blk.idx.st));
-            if (!workerIn.good()) {
-                error("%s: Error seeking input stream to %" PRIu64, __func__, blk.idx.st);
-            }
-            uint64_t pos = blk.idx.st;
-            while (pos < blk.idx.ed) {
-                workerIn.read(recBuf.data(), static_cast<std::streamsize>(recSize));
-                if (workerIn.gcount() != static_cast<std::streamsize>(recSize)) {
-                    error("%s: Corrupted data or invalid index", __func__);
-                }
-                pos += recSize;
-                float x = 0.0f;
-                float y = 0.0f;
-                float z = 0.0f;
-                if (hasZRange) {
-                    decodeBinaryXYZ(recBuf.data(), x, y, z);
-                } else {
-                    decodeBinaryXY(recBuf.data(), x, y);
-                }
-                if (hasZRange && (z < qzmin || z >= qzmax)) {
-                    continue;
-                }
-                if (state == RegionTileState::Partial && !region.containsPoint(x, y, &tile)) {
-                    continue;
-                }
-                const size_t off = result.binaryData.size();
-                result.binaryData.resize(off + recSize);
-                std::memcpy(result.binaryData.data() + off, recBuf.data(), recSize);
-                ++result.nOut;
-            }
-            return;
-        }
-
-        workerIn.clear();
-        workerIn.seekg(static_cast<std::streamoff>(blk.idx.st));
-        if (!workerIn.good()) {
-            error("%s: Error seeking input stream to %" PRIu64, __func__, blk.idx.st);
-        }
-        std::string line;
-        uint64_t pos = blk.idx.st;
-        while (pos < blk.idx.ed) {
-            if (!std::getline(workerIn, line)) {
-                error("%s: Corrupted data or invalid index", __func__);
-            }
-            pos += static_cast<uint64_t>(line.size()) + 1;
-            if (line.empty() || line[0] == '#') {
-                continue;
-            }
-            if (hasZRange) {
-                PixTopProbs3D<float> rec;
-                if (!decodeTextRecord3D(line, rec, false)) {
-                    error("%s: Invalid text record", __func__);
-                }
-                if (rec.z < qzmin || rec.z >= qzmax) {
-                    continue;
-                }
-                if (state == RegionTileState::Partial && !region.containsPoint(rec.x, rec.y, &tile)) {
-                    continue;
-                }
-                result.textData += line;
-                result.textData.push_back('\n');
-                ++result.nOut;
-                continue;
-            }
-
-            PixTopProbs<float> rec;
-            if (!decodeTextRecord2D(line, rec, false)) {
-                error("%s: Invalid text record", __func__);
-            }
-
-            if (!region.containsPoint(rec.x, rec.y, &tile)) {
-                continue;
-            }
-            result.textData += line;
-            result.textData.push_back('\n');
-            ++result.nOut;
-        }
+    TileWorkScheduler scheduler(threads_, maxRamBytes_);
+    TileOutputScratch scratch(tempDir_, maxRamBytes_, scheduler.slots());
+    struct RegionOutput {
+        bool direct = false;
+        uint64_t rows = 0;
+        std::vector<TileOutputChunk> chunks;
     };
-
-    const bool useParallel = (threads_ > 1 && activeOrder.size() > 1);
-    const size_t chunkTileCount = useParallel
-        ? std::max<size_t>(static_cast<size_t>(threads_) * 4, 1)
-        : static_cast<size_t>(1);
-    std::unique_ptr<tbb::global_control> globalLimit;
-    if (useParallel) {
-        globalLimit = std::make_unique<tbb::global_control>(
-            tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-    }
-
-    for (size_t chunkBegin = 0; chunkBegin < activeOrder.size(); chunkBegin += chunkTileCount) {
-        const size_t chunkEnd = std::min(activeOrder.size(), chunkBegin + chunkTileCount);
-        std::vector<RegionTileResult> chunkResults(chunkEnd - chunkBegin);
-
-        if (useParallel && (chunkEnd - chunkBegin) > 1) {
-            tbb::parallel_for(tbb::blocked_range<size_t>(chunkBegin, chunkEnd),
-                [&](const tbb::blocked_range<size_t>& range) {
-                    std::ifstream workerIn;
-                    if (binaryInput) {
-                        workerIn.open(dataFile_, std::ios::binary);
-                    } else {
-                        workerIn.open(dataFile_);
+    const uint64_t recordSize = binaryInput ? formatInfo_.recordSize : 0;
+    if (binaryInput && recordSize == 0) error("%s: binary input requires a record size", __func__);
+    for (size_t begin = 0; begin < activeOrder.size(); begin += scheduler.slots()) {
+        const size_t count = std::min(scheduler.slots(), activeOrder.size() - begin);
+        std::vector<RegionOutput> results(count);
+        scheduler.run(count, "Region extraction", [&](size_t) {
+            return 2 * scratch.limit() * scheduler.slots();
+        }, [&](size_t index, size_t) {
+            const size_t ai = begin + index;
+            const auto& block = blocks_[activeOrder[ai]];
+            const TileKey tile{block.row, block.col};
+            const auto state = static_cast<RegionTileState>(activeStates[ai]);
+            auto& result = results[index];
+            if (state == RegionTileState::Inside && !hasZRange) {
+                result.direct = true;
+                result.rows = block.idx.n;
+                return;
+            }
+            const auto cuts = indexed_range_cuts(dataFile_, block.idx.st, block.idx.ed,
+                scheduler.slots(), recordSize);
+            result.chunks.resize(cuts.size() - 1);
+            const auto filter = [&](size_t chunk) {
+                auto& output = result.chunks[chunk];
+                const auto retain = [&](float x, float y, float z) {
+                    return (!hasZRange || (z >= qzmin && z < qzmax)) &&
+                        (state == RegionTileState::Inside || region.containsPoint(x, y, &tile));
+                };
+                if (binaryInput) {
+                    std::ifstream in(dataFile_, std::ios::binary);
+                    in.seekg(static_cast<std::streamoff>(cuts[chunk]));
+                    if (!in) error("Region extraction: cannot seek binary input");
+                    std::vector<char> record(recordSize);
+                    for (uint64_t pos = cuts[chunk]; pos < cuts[chunk + 1]; pos += recordSize) {
+                        if (!in.read(record.data(), record.size())) error("Region extraction: truncated binary record");
+                        float x = 0, y = 0, z = 0;
+                        if (hasZRange) decodeBinaryXYZ(record.data(), x, y, z);
+                        else decodeBinaryXY(record.data(), x, y);
+                        if (!retain(x, y, z)) continue;
+                        output.append(record.data(), record.size(), scratch, ai, chunk);
+                        ++output.rows;
                     }
-                    if (!workerIn.is_open()) {
-                        error("%s: Error opening input data file: %s", __func__, dataFile_.c_str());
+                } else {
+                    BoundedReadline in(dataFile_, cuts[chunk], cuts[chunk + 1], true);
+                    std::string line;
+                    PixTopProbs<float> point2;
+                    PixTopProbs3D<float> point3;
+                    while (in.next(line)) {
+                        if (line.empty() || line[0] == '#') continue;
+                        if (hasZRange) {
+                            if (!decodeTextRecord3D(line, point3, false)) error("Region extraction: invalid 3D row");
+                            if (!retain(point3.x, point3.y, point3.z)) continue;
+                        } else {
+                            if (!decodeTextRecord2D(line, point2, false)) error("Region extraction: invalid row");
+                            if (!retain(point2.x, point2.y, 0)) continue;
+                        }
+                        line.push_back('\n');
+                        output.append(line.data(), line.size(), scratch, ai, chunk);
+                        ++output.rows;
                     }
-                    for (size_t ai = range.begin(); ai < range.end(); ++ai) {
-                        processTile(ai, workerIn, chunkResults[ai - chunkBegin]);
-                    }
-                });
-        } else {
-            std::ifstream workerIn;
-            if (binaryInput) {
-                workerIn.open(dataFile_, std::ios::binary);
-            } else {
-                workerIn.open(dataFile_);
-            }
-            if (!workerIn.is_open()) {
-                error("%s: Error opening input data file: %s", __func__, dataFile_.c_str());
-            }
-            for (size_t ai = chunkBegin; ai < chunkEnd; ++ai) {
-                processTile(ai, workerIn, chunkResults[ai - chunkBegin]);
-            }
-        }
+                }
+                output.seal();
+            };
+            if (result.chunks.size() > 1) tbb::parallel_for(size_t{0}, result.chunks.size(), filter);
+            else filter(0);
+            for (const auto& chunk : result.chunks) result.rows += chunk.rows;
+        });
 
-        for (size_t ai = chunkBegin; ai < chunkEnd; ++ai) {
-            const size_t blkIdx = activeOrder[ai];
-            const TileKey tile{blocks_[blkIdx].row, blocks_[blkIdx].col};
-            const RegionTileResult& result = chunkResults[ai - chunkBegin];
-            if (result.nOut == 0) {
-                continue;
-            }
-
-            IndexEntryF outEntry(tile.row, tile.col);
-            tile2bound(tile, outEntry.xmin, outEntry.xmax, outEntry.ymin, outEntry.ymax, formatInfo_.tileSize);
+        for (size_t i = 0; i < count; ++i) {
+            auto& result = results[i];
+            if (result.rows == 0) continue;
+            if (result.rows > UINT32_MAX) error("Region extraction: too many records for the output index");
+            const auto& block = blocks_[activeOrder[begin + i]];
+            const TileKey tile{block.row, block.col};
+            IndexEntryF entry(tile.row, tile.col);
+            tile2bound(tile, entry.xmin, entry.xmax, entry.ymin, entry.ymax, formatInfo_.tileSize);
             ensureOutputReady();
-            outEntry.st = currentOffset;
-            outEntry.n = result.nOut;
-
-            if (result.useCopyRange) {
-                if (!copy_stream_range(copyIn, out, result.copySt, result.copyEd)) {
-                    error("%s: Error copying input bytes from %" PRIu64 " to %" PRIu64,
-                        __func__, result.copySt, result.copyEd);
+            entry.st = currentOffset;
+            entry.n = static_cast<uint32_t>(result.rows);
+            if (result.direct) {
+                if (!copy_stream_range(copyIn, out, block.idx.st, block.idx.ed)) {
+                    error("Region extraction: cannot copy input byte range");
                 }
-                currentOffset += result.copyEd - result.copySt;
-            } else if (binaryInput) {
-                if (!result.binaryData.empty()) {
-                    out.write(result.binaryData.data(),
-                        static_cast<std::streamsize>(result.binaryData.size()));
-                    if (!out) {
-                        error("%s: Error writing binary record buffer to %s", __func__, outData.c_str());
-                    }
-                    currentOffset += static_cast<uint64_t>(result.binaryData.size());
-                }
+                currentOffset += block.idx.ed - block.idx.st;
             } else {
-                if (!result.textData.empty()) {
-                    out.write(result.textData.data(),
-                        static_cast<std::streamsize>(result.textData.size()));
-                    if (!out) {
-                        error("%s: Error writing text record buffer to %s", __func__, outData.c_str());
-                    }
-                    currentOffset += static_cast<uint64_t>(result.textData.size());
+                for (auto& chunk : result.chunks) {
+                    chunk.write(out);
+                    currentOffset += chunk.size();
                 }
             }
-
-            outEntry.ed = currentOffset;
-            if (!write_all(fdIndex, &outEntry, sizeof(outEntry))) {
-                error("%s: Error writing index entry", __func__);
-            }
-            outBox.extendToInclude(Rectangle<float>(
-                static_cast<float>(outEntry.xmin), static_cast<float>(outEntry.ymin),
-                static_cast<float>(outEntry.xmax), static_cast<float>(outEntry.ymax)));
+            entry.ed = currentOffset;
+            if (!write_all(fdIndex, &entry, sizeof(entry))) error("Region extraction: cannot write tile index");
+            outBox.extendToInclude(Rectangle<float>(entry.xmin, entry.ymin, entry.xmax, entry.ymax));
             ++nEntries;
-            ++nProcessed;
-            if (nProcessed % 10 == 0) {
+            if (++nProcessed % 10 == 0) {
                 notice("%s: Processed %zu/%zu region tiles", __func__, nProcessed, activeOrder.size());
             }
         }

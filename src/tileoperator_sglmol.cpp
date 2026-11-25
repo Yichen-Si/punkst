@@ -1,4 +1,5 @@
 #include "tileoperator.hpp"
+#include "tile_probability.hpp"
 #include "tileoperator_common.hpp"
 #include "numerical_utils.hpp"
 #include "region_query.hpp"
@@ -21,26 +22,18 @@ namespace {
 
 using tileoperator_detail::cellagg::CellAgg;
 using tileoperator_detail::cellagg::FactorSums;
-using tileoperator_detail::cellagg::add_nested_map;
-using tileoperator_detail::cellagg::add_numeric_map;
 using tileoperator_detail::cellagg::write_cell_row;
 using tileoperator_detail::feature::build_feature_index_map;
 using tileoperator_detail::feature::build_feature_remap_plan;
 using tileoperator_detail::feature::FeatureRemapPlan;
-using tileoperator_detail::feature::remap_feature_map_to_canonical;
 using tileoperator_detail::fmt::append_format;
-using tileoperator_detail::io::append_pix_top_probs_feature3d_binary;
-using tileoperator_detail::io::append_pix_top_probs_feature_binary;
 using tileoperator_detail::io::close_text_output;
 using tileoperator_detail::io::open_text_output;
 using tileoperator_detail::io::TextOutputHandle;
-using tileoperator_detail::io::TileWriteResult;
-using tileoperator_detail::io::write_tile_result;
 using tileoperator_detail::merge::append_placeholder_pairs;
 using tileoperator_detail::merge::append_top_probs_prefix;
 using tileoperator_detail::merge::build_merge_column_names;
 using tileoperator_detail::merge::tile_key_from_source_xy;
-using tileoperator_detail::parallel::process_tile_results_parallel;
 
 int32_t require_feature_idx(const std::unordered_map<std::string, uint32_t>& featureIndex,
     const std::string& featureName, const char* funcName) {
@@ -49,47 +42,6 @@ int32_t require_feature_idx(const std::unordered_map<std::string, uint32_t>& fea
         return -1;
     }
     return it->second;
-}
-
-template<typename Key>
-void accumulate_probdot_maps(const std::map<Key, TopProbs>& mergedMap,
-    const std::vector<uint32_t>& k2keep, const std::vector<uint32_t>& offsets,
-    std::vector<std::map<int32_t, double>>& marginals,
-    std::vector<std::map<std::pair<int32_t, int32_t>, double>>& internalDots,
-    std::map<std::pair<size_t, size_t>, std::map<std::pair<int32_t, int32_t>, double>>& crossDots,
-    size_t& count) {
-    const size_t nSets = k2keep.size();
-    count += mergedMap.size();
-    for (const auto& kv : mergedMap) {
-        const auto& ks = kv.second.ks;
-        const auto& ps = kv.second.ps;
-        for (size_t s1 = 0; s1 < nSets; ++s1) {
-            const uint32_t off1 = offsets[s1];
-            for (uint32_t i = 0; i < k2keep[s1]; ++i) {
-                const int32_t k1 = ks[off1 + i];
-                const float p1 = ps[off1 + i];
-                if (k1 < 0 || p1 <= 0.0f) { continue; }
-                marginals[s1][k1] += p1;
-                for (uint32_t j = i; j < k2keep[s1]; ++j) {
-                    const int32_t k2 = ks[off1 + j];
-                    const float p2 = ps[off1 + j];
-                    if (k2 < 0 || p2 <= 0.0f) { continue; }
-                    const auto k12 = (k1 <= k2) ? std::make_pair(k1, k2) : std::make_pair(k2, k1);
-                    internalDots[s1][k12] += static_cast<double>(p1) * p2;
-                }
-                for (size_t s2 = s1 + 1; s2 < nSets; ++s2) {
-                    const uint32_t off2 = offsets[s2];
-                    auto& cross = crossDots[std::make_pair(s1, s2)];
-                    for (uint32_t j = 0; j < k2keep[s2]; ++j) {
-                        const int32_t k2 = ks[off2 + j];
-                        const float p2 = ps[off2 + j];
-                        if (k2 < 0 || p2 <= 0.0f) { continue; }
-                        cross[std::make_pair(k1, k2)] += static_cast<double>(p1) * p2;
-                    }
-                }
-            }
-        }
-    }
 }
 
 } // namespace
@@ -483,52 +435,12 @@ void TileOperator::annotateSingleMolecule(const std::string& ptPrefix,
         error("%s: Index header write error", __func__);
     }
 
-    std::vector<TileKey> tiles;
-    reader.getTileList(tiles);
-    notice("%s: Start annotating query with %lu tiles", __func__, tiles.size());
-    const char* funcName = __func__;
-    auto buildTileResult = [&](const TileKey& tile, std::ifstream& tileStream) {
-        TileWriteResult result;
-        result.tile = tile;
-        if (use3d) {
-            result.n = annotateSingleTile3DShared(reader, tile, tileStream,
-                featureIndex, ntok, icol_x, icol_y, icol_z, icol_f, resXY, resZ,
-                annoKeepAll, static_cast<uint32_t>(k_),
-                [&](const std::string& line, const std::vector<std::string>&,
-                    const std::string&, bool, uint32_t, float, float, float,
-                    int32_t, int32_t, int32_t, const TopProbs& probs) {
-                    result.textData += line;
-                    appendTopProbsText(result.textData, probs);
-                    result.textData.push_back('\n');
-                    return true;
-                },
-                funcName);
-            return result;
-        }
-
-        result.n = annotateSingleTile2DShared(reader, tile, tileStream,
-            featureIndex, ntok, icol_x, icol_y, icol_f, resXY,
-            annoKeepAll, static_cast<uint32_t>(k_),
-            [&](const std::string& line, const std::vector<std::string>&,
-                const std::string&, bool, uint32_t, float, float, int32_t, int32_t,
-                const TopProbs& probs) {
-                result.textData += line;
-                appendTopProbsText(result.textData, probs);
-                result.textData.push_back('\n');
-                return true;
-            },
-            funcName);
-        return result;
-    };
-
-    auto writeTileResult = [&](const TileWriteResult& result) {
-        write_tile_result(result, false, fp, -1, fdIndex, currentOffset, formatInfo_.tileSize);
-        notice("%s: Annotated tile (%d, %d) with %u points",
-            funcName, result.tile.row, result.tile.col, result.n);
-    };
-    process_tile_results_parallel(tiles, threads_,
-        [&]() { return std::ifstream(); },
-        buildTileResult, writeTileResult);
+    std::vector<MergeSourcePlan> mergePlans(1);
+    mergePlans[0].op = this;
+    mergePlans[0].keepK = static_cast<uint32_t>(k_);
+    mergePlans[0].srcDim = coord_dim_;
+    writeAnnotationTiles(reader, mergePlans, nullptr, &featureIndex, ntok,
+        icol_x, icol_y, icol_z, icol_f, resXY, resZ, false, false, annoKeepAll, fp, fdIndex, currentOffset);
 
     close_text_output(textOut);
 }
@@ -601,7 +513,6 @@ void TileOperator::annotateMergedSingleMolecule(
     const FeatureRemapPlan featureRemap = build_feature_remap_plan(opPtrs, __func__);
     const auto featureIndex = build_feature_index_map(featureRemap.canonicalNames);
     const bool use3d = (coord_dim_ == 3);
-    const size_t totalK = std::accumulate(k2keep.begin(), k2keep.end(), size_t(0));
 
     const std::string ptData = ptPrefix + ".tsv";
     const std::string ptIndex = ptPrefix + ".index";
@@ -637,58 +548,8 @@ void TileOperator::annotateMergedSingleMolecule(
         error("%s: Index header write error", __func__);
     }
 
-    std::vector<TileKey> tiles;
-    reader.getTileList(tiles);
-    const char* funcName = __func__;
-    notice("%s: Start annotating merged query with %lu tiles", funcName, tiles.size());
-    auto buildTileResult = [&](const TileKey& tile, std::vector<std::ifstream>& streams) {
-        TileWriteResult result;
-        result.tile = tile;
-        if (use3d) {
-            const auto counts = annotateMergedTile3DShared(reader, tile, streams,
-                mergePlans, featureRemap, featureIndex,
-                ntok, icol_x, icol_y, icol_z, icol_f, resXY, resZ,
-                keepAllMain, keepAll, annoKeepAll, totalK,
-                [&](const std::string& line, const std::vector<std::string>&,
-                    const std::string&, bool, uint32_t, float, float, float,
-                    int32_t, int32_t, int32_t, const TopProbs& merged) {
-                    result.textData += line;
-                    appendTopProbsText(result.textData, merged);
-                    result.textData.push_back('\n');
-                    return true;
-                },
-                funcName);
-            result.nMain = counts.nMain;
-            result.n = counts.nEmit;
-            return result;
-        }
-
-        const auto counts = annotateMergedTile2DShared(reader, tile, streams,
-            mergePlans, featureRemap, featureIndex,
-            ntok, icol_x, icol_y, icol_f, resXY,
-            keepAllMain, keepAll, annoKeepAll, totalK,
-            [&](const std::string& line, const std::vector<std::string>&,
-                const std::string&, bool, uint32_t, float, float, int32_t, int32_t,
-                const TopProbs& merged) {
-                result.textData += line;
-                appendTopProbsText(result.textData, merged);
-                result.textData.push_back('\n');
-                return true;
-            },
-            funcName);
-        result.nMain = counts.nMain;
-        result.n = counts.nEmit;
-        return result;
-    };
-
-    auto writeTileResult = [&](const TileWriteResult& result) {
-        write_tile_result(result, false, fp, -1, fdIndex, currentOffset, formatInfo_.tileSize);
-        notice("%s: Annotated merged tile (%d, %d) with %u points",
-            funcName, result.tile.row, result.tile.col, result.n);
-    };
-    process_tile_results_parallel(tiles, threads_,
-        [&]() { return std::vector<std::ifstream>(nSources); },
-        buildTileResult, writeTileResult);
+    writeAnnotationTiles(reader, mergePlans, &featureRemap, &featureIndex, ntok,
+        icol_x, icol_y, icol_z, icol_f, resXY, resZ, keepAllMain, keepAll, annoKeepAll, fp, fdIndex, currentOffset);
 
     close_text_output(textOut);
 }
@@ -947,9 +808,6 @@ void TileOperator::probDotMultiSingleMolecule(const std::vector<std::string>& ot
     }
 
     const size_t nSets = k2keep.size();
-    std::vector<std::map<int32_t, double>> marginals(nSets);
-    std::vector<std::map<std::pair<int32_t, int32_t>, double>> internalDots(nSets);
-    std::map<std::pair<size_t, size_t>, std::map<std::pair<int32_t, int32_t>, double>> crossDots;
     std::vector<uint32_t> offsets(nSets + 1, 0);
     for (size_t s = 0; s < nSets; ++s) offsets[s + 1] = offsets[s] + k2keep[s];
 
@@ -972,194 +830,10 @@ void TileOperator::probDotMultiSingleMolecule(const std::vector<std::string>& ot
     }
 
     notice("%s: Start computing on %u files (%lu shared tiles)", __func__, nSources, commonTiles.size());
-    const std::vector<TileKey> tileVec(commonTiles.begin(), commonTiles.end());
-    struct LocalAccum {
-        std::vector<std::map<int32_t, double>> marginals;
-        std::vector<std::map<std::pair<int32_t, int32_t>, double>> internalDots;
-        std::map<std::pair<size_t, size_t>, std::map<std::pair<int32_t, int32_t>, double>> crossDots;
-        size_t count = 0;
-
-        explicit LocalAccum(size_t nSets_)
-            : marginals(nSets_), internalDots(nSets_) {}
-    };
-    const bool useParallel = (threads_ > 1 && tileVec.size() > 1);
-    const size_t chunkTileCount = useParallel
-        ? std::max<size_t>((tileVec.size() + static_cast<size_t>(threads_) - 1) / static_cast<size_t>(threads_), 1)
-        : tileVec.size();
-    const size_t nChunks = (tileVec.size() + chunkTileCount - 1) / chunkTileCount;
-    std::vector<LocalAccum> partials;
-    partials.reserve(nChunks);
-    for (size_t i = 0; i < nChunks; ++i) {
-        partials.emplace_back(nSets);
-    }
-
-    auto processChunk = [&](size_t chunkIdx) {
-        const size_t begin = chunkIdx * chunkTileCount;
-        const size_t end = std::min(tileVec.size(), begin + chunkTileCount);
-        LocalAccum& local = partials[chunkIdx];
-        std::vector<std::ifstream> streams(nSources);
-        for (size_t ti = begin; ti < end; ++ti) {
-            const TileKey& tile = tileVec[ti];
-            if (coord_dim_ == 3) {
-                std::map<PixelFeatureKey3, TopProbs> mergedMap;
-                bool first = true;
-                for (uint32_t i = 0; i < nSources; ++i) {
-                    std::map<PixelFeatureKey3, TopProbs> currentMap;
-                    if (opPtrs[i]->loadTileToMapFeature3D(tile, currentMap, &streams[i]) == 0) {
-                        mergedMap.clear();
-                        break;
-                    }
-                    remap_feature_map_to_canonical<3>(currentMap, featureRemap.localToCanonical[i], __func__);
-                    if (first) {
-                        if (opPtrs[i]->getK() > static_cast<int32_t>(k2keep[i])) {
-                            for (auto& kv : currentMap) {
-                                kv.second.ks.resize(k2keep[i]);
-                                kv.second.ps.resize(k2keep[i]);
-                            }
-                        }
-                        mergedMap = std::move(currentMap);
-                        first = false;
-                        continue;
-                    }
-                    auto it = mergedMap.begin();
-                    while (it != mergedMap.end()) {
-                        auto it2 = currentMap.find(it->first);
-                        if (it2 == currentMap.end()) {
-                            it = mergedMap.erase(it);
-                            continue;
-                        }
-                        it->second.ks.insert(it->second.ks.end(),
-                            it2->second.ks.begin(), it2->second.ks.begin() + k2keep[i]);
-                        it->second.ps.insert(it->second.ps.end(),
-                            it2->second.ps.begin(), it2->second.ps.begin() + k2keep[i]);
-                        ++it;
-                    }
-                }
-                accumulate_probdot_maps(mergedMap, k2keep, offsets,
-                    local.marginals, local.internalDots, local.crossDots, local.count);
-                notice("%s: Processed tile (%d, %d) with %lu feature-matched records",
-                    funcName, tile.row, tile.col, mergedMap.size());
-            } else {
-                std::map<PixelFeatureKey2, TopProbs> mergedMap;
-                bool first = true;
-                for (uint32_t i = 0; i < nSources; ++i) {
-                    std::map<PixelFeatureKey2, TopProbs> currentMap;
-                    if (opPtrs[i]->loadTileToMapFeature(tile, currentMap, &streams[i]) == 0) {
-                        mergedMap.clear();
-                        break;
-                    }
-                    remap_feature_map_to_canonical<2>(currentMap, featureRemap.localToCanonical[i], __func__);
-                    if (first) {
-                        if (opPtrs[i]->getK() > static_cast<int32_t>(k2keep[i])) {
-                            for (auto& kv : currentMap) {
-                                kv.second.ks.resize(k2keep[i]);
-                                kv.second.ps.resize(k2keep[i]);
-                            }
-                        }
-                        mergedMap = std::move(currentMap);
-                        first = false;
-                        continue;
-                    }
-                    auto it = mergedMap.begin();
-                    while (it != mergedMap.end()) {
-                        auto it2 = currentMap.find(it->first);
-                        if (it2 == currentMap.end()) {
-                            it = mergedMap.erase(it);
-                            continue;
-                        }
-                        it->second.ks.insert(it->second.ks.end(),
-                            it2->second.ks.begin(), it2->second.ks.begin() + k2keep[i]);
-                        it->second.ps.insert(it->second.ps.end(),
-                            it2->second.ps.begin(), it2->second.ps.begin() + k2keep[i]);
-                        ++it;
-                    }
-                }
-                accumulate_probdot_maps(mergedMap, k2keep, offsets,
-                    local.marginals, local.internalDots, local.crossDots, local.count);
-                notice("%s: Processed tile (%d, %d) with %lu feature-matched records",
-                    funcName, tile.row, tile.col, mergedMap.size());
-            }
-        }
-    };
-
-    if (useParallel) {
-        tbb::global_control globalLimit(
-            tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, nChunks),
-            [&](const tbb::blocked_range<size_t>& range) {
-                for (size_t chunkIdx = range.begin(); chunkIdx < range.end(); ++chunkIdx) {
-                    processChunk(chunkIdx);
-                }
-            });
-    } else {
-        processChunk(0);
-    }
-
-    size_t count = 0;
-    for (const LocalAccum& local : partials) {
-        count += local.count;
-        for (size_t s = 0; s < nSets; ++s) {
-            add_numeric_map(marginals[s], local.marginals[s]);
-            add_numeric_map(internalDots[s], local.internalDots[s]);
-        }
-        add_nested_map(crossDots, local.crossDots);
-    }
-
+    TileProbabilitySums sums(offsets, threads_, maxRamBytes_, tempDir_);
+    const size_t count = probDotJoinedTiles(commonTiles, opPtrs, k2keep, &featureRemap, sums);
     notice("%s: Processed %lu shared records", __func__, count);
-    for (size_t s = 0; s < nSets; ++s) {
-        std::string fn = outPrefix + "." + std::to_string(s) + ".marginal.tsv";
-        FILE* fp = std::fopen(fn.c_str(), "w");
-        if (!fp) error("Cannot open output file %s", fn.c_str());
-        std::fprintf(fp, "#K\tSum\n");
-        for (const auto& kv : marginals[s]) {
-            std::fprintf(fp, "%d\t%.*e\n", kv.first, probDigits, kv.second);
-        }
-        std::fclose(fp);
-    }
-    for (size_t s = 0; s < nSets; ++s) {
-        std::string fn = outPrefix + "." + std::to_string(s) + ".joint.tsv";
-        FILE* fp = std::fopen(fn.c_str(), "w");
-        if (!fp) error("Cannot open output file %s", fn.c_str());
-        std::fprintf(fp, "#K1\tK2\tJoint\n");
-        for (const auto& kv : internalDots[s]) {
-            std::fprintf(fp, "%d\t%d\t%.*e\n", kv.first.first, kv.first.second, probDigits, kv.second);
-        }
-        std::fclose(fp);
-    }
-    for (const auto& [setPair, mapVal] : crossDots) {
-        std::string fn = outPrefix + "." + std::to_string(setPair.first) + "v" + std::to_string(setPair.second) + ".cross.tsv";
-        FILE* fp = std::fopen(fn.c_str(), "w");
-        if (!fp) error("Cannot open output file %s", fn.c_str());
-        std::map<int32_t, double> rowSums;
-        std::map<int32_t, double> colSums;
-        double total = 0.0;
-        double pseudo = 0.5;
-        for (const auto& kv : mapVal) {
-            rowSums[kv.first.first] += kv.second;
-            colSums[kv.first.second] += kv.second;
-            total += kv.second;
-            if (kv.second > 0 && kv.second < pseudo) {
-                pseudo = kv.second;
-            }
-        }
-        std::map<int32_t, double> colFreq = colSums;
-        for (auto& kv : colFreq) {kv.second /= total;}
-        pseudo *= 0.5;
-        std::fprintf(fp, "#K1\tK2\tJoint\tlog10pval\tlog2OR\n");
-        for (const auto& kv : mapVal) {
-            const double a = kv.second;
-            const double rowSum = rowSums[kv.first.first];
-            const double colSum = colSums[kv.first.second];
-            const double b = std::max(0.0, rowSum - a);
-            const double c = std::max(0.0, colSum - a);
-            const double d = std::max(0.0, total - rowSum - colSum + a);
-            const double log2OR = std::log2(a + pseudo) - std::log2(rowSums[kv.first.first] * colFreq[kv.first.second] + pseudo);
-            auto stats = chisq2x2_log10p(a, b, c, d, pseudo);
-            std::fprintf(fp, "%d\t%d\t%.*e\t%.4e\t%.4e\n",
-                kv.first.first, kv.first.second, probDigits, kv.second, stats.second, log2OR);
-        }
-        std::fclose(fp);
-    }
+    sums.write(outPrefix, probDigits);
 }
 
 void TileOperator::mergeSingleMolecule(
@@ -1298,311 +972,8 @@ void TileOperator::mergeSingleMolecule(
 
     const char* funcName = __func__;
     notice("%s: Start merging %u files across %lu main tiles", funcName, nSources, mainTiles.size());
-    auto buildTileResult = [&](const TileKey& tile, std::vector<std::ifstream>& streams) {
-        TileWriteResult result;
-        result.tile = tile;
-        if (use3d) {
-            std::map<PixelFeatureKey3, TopProbs> mainMap;
-            if (loadTileToMapFeature3D(tile, mainMap, &streams[0]) <= 0) {
-                return result;
-            }
-            remap_feature_map_to_canonical<3>(mainMap, featureRemap.localToCanonical[0], funcName);
-            result.nMain = static_cast<uint32_t>(mainMap.size());
-            std::vector<std::map<TileKey, std::map<PixelFeatureKey2, TopProbs>>> auxFeature2D(nSources);
-            std::vector<std::map<TileKey, std::map<PixelFeatureKey3, TopProbs>>> auxFeature3D(nSources);
-            std::vector<std::map<TileKey, std::map<std::pair<int32_t, int32_t>, TopProbs>>> auxPlain2D(nSources);
-            std::vector<std::map<TileKey, std::map<PixelKey3, TopProbs>>> auxPlain3D(nSources);
-            std::vector<std::set<TileKey>> missing(nSources);
-            std::vector<std::map<PixelFeatureKey3, TopProbs>> sourceTileMaps(nSources);
-            sourceTileMaps[0] = mainMap;
-            if (keepAll) {
-                for (size_t srcIdx = 1; srcIdx < nSources; ++srcIdx) {
-                    const MergeSourcePlan& plan = mergePlans[srcIdx];
-                    if (!plan.op->hasFeatureIndex()) {
-                        continue;
-                    }
-                    plan.op->loadTileToMapFeature3D(tile, sourceTileMaps[srcIdx], &streams[srcIdx]);
-                    remap_feature_map_to_canonical<3>(sourceTileMaps[srcIdx],
-                        featureRemap.localToCanonical[srcIdx], funcName);
-                }
-            }
-            std::set<PixelFeatureKey3> outputKeys;
-            for (const auto& kv : mainMap) {
-                outputKeys.insert(kv.first);
-            }
-            if (keepAll) {
-                for (size_t srcIdx = 1; srcIdx < nSources; ++srcIdx) {
-                    const MergeSourcePlan& plan = mergePlans[srcIdx];
-                    for (const auto& kv : sourceTileMaps[srcIdx]) {
-                        outputKeys.insert(std::make_tuple(
-                            std::get<0>(kv.first) * plan.ratioXY,
-                            std::get<1>(kv.first) * plan.ratioXY,
-                            std::get<2>(kv.first) * plan.ratioZ,
-                            std::get<3>(kv.first)));
-                    }
-                }
-            }
-            for (const auto& key : outputKeys) {
-                const int32_t mainX = std::get<0>(key);
-                const int32_t mainY = std::get<1>(key);
-                const int32_t mainZ = std::get<2>(key);
-                const uint32_t featureIdx = std::get<3>(key);
-                TopProbs merged;
-                merged.ks.reserve(totalK);
-                merged.ps.reserve(totalK);
-                bool anyFound = false;
-                bool allFound = true;
-                bool mainFound = false;
-                for (size_t i = 0; i < nSources; ++i) {
-                    const uint32_t keepK = mergePlans[i].keepK;
-                    const TopProbs* aux = nullptr;
-                    if (i == 0) {
-                        auto it0 = mainMap.find(key);
-                        if (it0 != mainMap.end()) {
-                            aux = &it0->second;
-                        }
-                    } else {
-                    const MergeSourcePlan& plan = mergePlans[i];
-                    const int32_t auxX = floorDivInt32(mainX, plan.ratioXY);
-                    const int32_t auxY = floorDivInt32(mainY, plan.ratioXY);
-                    const TileKey auxTile = tile_key_from_source_xy(auxX, auxY, plan.srcResXY, plan.tileSize);
-                    if (missing[i].count(auxTile) > 0) {
-                        } else if (plan.relation == MergeSourceRelation::Broadcast2DTo3D) {
-                            if (!plan.op->hasFeatureIndex()) {
-                                auto tileIt = auxPlain2D[i].find(auxTile);
-                                if (tileIt == auxPlain2D[i].end()) {
-                                    std::map<std::pair<int32_t, int32_t>, TopProbs> auxMap;
-                                    if (plan.op->loadTileToMap(auxTile, auxMap, nullptr, &streams[i]) == 0) {
-                                        missing[i].insert(auxTile);
-                                    } else {
-                                        tileIt = auxPlain2D[i].emplace(auxTile, std::move(auxMap)).first;
-                                    }
-                                }
-                                if (tileIt != auxPlain2D[i].end()) {
-                                    auto recIt = tileIt->second.find(std::make_pair(auxX, auxY));
-                                    if (recIt != tileIt->second.end()) {
-                                        aux = &recIt->second;
-                                    }
-                                }
-                            } else {
-                                auto tileIt = auxFeature2D[i].find(auxTile);
-                                if (tileIt == auxFeature2D[i].end()) {
-                                    std::map<PixelFeatureKey2, TopProbs> auxMap;
-                                    if (plan.op->loadTileToMapFeature(auxTile, auxMap, &streams[i]) == 0) {
-                                        missing[i].insert(auxTile);
-                                    } else {
-                                        remap_feature_map_to_canonical<2>(auxMap, featureRemap.localToCanonical[i], funcName);
-                                        tileIt = auxFeature2D[i].emplace(auxTile, std::move(auxMap)).first;
-                                    }
-                                }
-                                if (tileIt != auxFeature2D[i].end()) {
-                                    auto recIt = tileIt->second.find(std::make_tuple(auxX, auxY, featureIdx));
-                                    if (recIt != tileIt->second.end()) aux = &recIt->second;
-                                }
-                            }
-                        } else {
-                            const int32_t auxZ = floorDivInt32(mainZ, plan.ratioZ);
-                            if (!plan.op->hasFeatureIndex()) {
-                                auto tileIt = auxPlain3D[i].find(auxTile);
-                                if (tileIt == auxPlain3D[i].end()) {
-                                    std::map<PixelKey3, TopProbs> auxMap;
-                                    if (plan.op->loadTileToMap3D(auxTile, auxMap, &streams[i]) == 0) {
-                                        missing[i].insert(auxTile);
-                                    } else {
-                                        tileIt = auxPlain3D[i].emplace(auxTile, std::move(auxMap)).first;
-                                    }
-                                }
-                                if (tileIt != auxPlain3D[i].end()) {
-                                    auto recIt = tileIt->second.find(std::make_tuple(auxX, auxY, auxZ));
-                                    if (recIt != tileIt->second.end()) {
-                                        aux = &recIt->second;
-                                    }
-                                }
-                            } else {
-                                auto tileIt = auxFeature3D[i].find(auxTile);
-                                if (tileIt == auxFeature3D[i].end()) {
-                                    std::map<PixelFeatureKey3, TopProbs> auxMap;
-                                    if (plan.op->loadTileToMapFeature3D(auxTile, auxMap, &streams[i]) == 0) {
-                                        missing[i].insert(auxTile);
-                                    } else {
-                                        remap_feature_map_to_canonical<3>(auxMap, featureRemap.localToCanonical[i], funcName);
-                                        tileIt = auxFeature3D[i].emplace(auxTile, std::move(auxMap)).first;
-                                    }
-                                }
-                                if (tileIt != auxFeature3D[i].end()) {
-                                    auto recIt = tileIt->second.find(std::make_tuple(auxX, auxY, auxZ, featureIdx));
-                                    if (recIt != tileIt->second.end()) aux = &recIt->second;
-                                }
-                            }
-                        }
-                    }
-                    if (aux == nullptr) {
-                        allFound = false;
-                        append_placeholder_pairs(merged, keepK);
-                    } else {
-                        anyFound = true;
-                        if (i == 0) {
-                            mainFound = true;
-                        }
-                        append_top_probs_prefix(merged, *aux, keepK);
-                    }
-                }
-                const bool emit = keepAll ? anyFound : (keepAllMain ? mainFound : (mainFound && allFound));
-                if (!emit) continue;
-                ++result.n;
-                if (binaryOutput) {
-                    append_pix_top_probs_feature3d_binary(result.binaryData, mainX, mainY, mainZ, featureIdx, merged);
-                } else {
-                    if (featureIdx >= featureNames.size()) {
-                        error("%s: feature index %u out of range for dictionary of size %zu", funcName, featureIdx, featureNames.size());
-                    }
-                    append_format(result.textData, "%.2f\t%.2f\t%.2f\t%s",
-                        static_cast<double>(mainX) * resXY,
-                        static_cast<double>(mainY) * resXY,
-                        static_cast<double>(mainZ) * resZ,
-                        featureNames[featureIdx].c_str());
-                    appendTopProbsText(result.textData, merged);
-                    result.textData.push_back('\n');
-                }
-            }
-            return result;
-        }
-
-        std::map<PixelFeatureKey2, TopProbs> mainMap;
-        if (loadTileToMapFeature(tile, mainMap, &streams[0]) <= 0) {
-            return result;
-        }
-        remap_feature_map_to_canonical<2>(mainMap, featureRemap.localToCanonical[0], funcName);
-        result.nMain = static_cast<uint32_t>(mainMap.size());
-        std::vector<std::map<PixelFeatureKey2, TopProbs>> sourceTileMaps(nSources);
-        sourceTileMaps[0] = mainMap;
-        if (keepAll) {
-            for (size_t srcIdx = 1; srcIdx < nSources; ++srcIdx) {
-                const MergeSourcePlan& plan = mergePlans[srcIdx];
-                if (!plan.op->hasFeatureIndex()) {
-                    continue;
-                }
-                plan.op->loadTileToMapFeature(tile, sourceTileMaps[srcIdx], &streams[srcIdx]);
-                remap_feature_map_to_canonical<2>(sourceTileMaps[srcIdx],
-                    featureRemap.localToCanonical[srcIdx], funcName);
-            }
-        }
-        std::vector<std::map<TileKey, std::map<PixelFeatureKey2, TopProbs>>> auxFeature2D(nSources);
-        std::vector<std::map<TileKey, std::map<std::pair<int32_t, int32_t>, TopProbs>>> auxPlain2D(nSources);
-        std::vector<std::set<TileKey>> missing(nSources);
-        std::set<PixelFeatureKey2> outputKeys;
-        for (const auto& kv : mainMap) {
-            outputKeys.insert(kv.first);
-        }
-        if (keepAll) {
-            for (size_t srcIdx = 1; srcIdx < nSources; ++srcIdx) {
-                const MergeSourcePlan& plan = mergePlans[srcIdx];
-                for (const auto& kv : sourceTileMaps[srcIdx]) {
-                    outputKeys.insert(std::make_tuple(
-                        std::get<0>(kv.first) * plan.ratioXY,
-                        std::get<1>(kv.first) * plan.ratioXY,
-                        std::get<2>(kv.first)));
-                }
-            }
-        }
-        for (const auto& key : outputKeys) {
-            const int32_t mainX = std::get<0>(key);
-            const int32_t mainY = std::get<1>(key);
-            const uint32_t featureIdx = std::get<2>(key);
-            TopProbs merged;
-            merged.ks.reserve(totalK);
-            merged.ps.reserve(totalK);
-            bool anyFound = false;
-            bool allFound = true;
-            bool mainFound = false;
-            for (size_t i = 0; i < nSources; ++i) {
-                const uint32_t keepK = mergePlans[i].keepK;
-                const TopProbs* aux = nullptr;
-                if (i == 0) {
-                    auto it0 = mainMap.find(key);
-                    if (it0 != mainMap.end()) {
-                        aux = &it0->second;
-                    }
-                } else {
-                const MergeSourcePlan& plan = mergePlans[i];
-                const int32_t auxX = floorDivInt32(mainX, plan.ratioXY);
-                const int32_t auxY = floorDivInt32(mainY, plan.ratioXY);
-                const TileKey auxTile = tile_key_from_source_xy(auxX, auxY, plan.srcResXY, plan.tileSize);
-                if (missing[i].count(auxTile) > 0) {
-                } else {
-                    if (!plan.op->hasFeatureIndex()) {
-                        auto tileIt = auxPlain2D[i].find(auxTile);
-                        if (tileIt == auxPlain2D[i].end()) {
-                            std::map<std::pair<int32_t, int32_t>, TopProbs> auxMap;
-                            if (plan.op->loadTileToMap(auxTile, auxMap, nullptr, &streams[i]) == 0) {
-                                missing[i].insert(auxTile);
-                            } else {
-                                tileIt = auxPlain2D[i].emplace(auxTile, std::move(auxMap)).first;
-                            }
-                        }
-                        if (tileIt != auxPlain2D[i].end()) {
-                            auto recIt = tileIt->second.find(std::make_pair(auxX, auxY));
-                            if (recIt != tileIt->second.end()) {
-                                aux = &recIt->second;
-                            }
-                        }
-                    } else {
-                        auto tileIt = auxFeature2D[i].find(auxTile);
-                        if (tileIt == auxFeature2D[i].end()) {
-                            std::map<PixelFeatureKey2, TopProbs> auxMap;
-                            if (plan.op->loadTileToMapFeature(auxTile, auxMap, &streams[i]) == 0) {
-                                missing[i].insert(auxTile);
-                            } else {
-                                remap_feature_map_to_canonical<2>(auxMap, featureRemap.localToCanonical[i], funcName);
-                                tileIt = auxFeature2D[i].emplace(auxTile, std::move(auxMap)).first;
-                            }
-                        }
-                        if (tileIt != auxFeature2D[i].end()) {
-                            auto recIt = tileIt->second.find(std::make_tuple(auxX, auxY, featureIdx));
-                            if (recIt != tileIt->second.end()) aux = &recIt->second;
-                        }
-                    }
-                }
-                }
-                if (aux == nullptr) {
-                    allFound = false;
-                    append_placeholder_pairs(merged, keepK);
-                } else {
-                    anyFound = true;
-                    if (i == 0) {
-                        mainFound = true;
-                    }
-                    append_top_probs_prefix(merged, *aux, keepK);
-                }
-            }
-            const bool emit = keepAll ? anyFound : (keepAllMain ? mainFound : (mainFound && allFound));
-            if (!emit) continue;
-            ++result.n;
-            if (binaryOutput) {
-                append_pix_top_probs_feature_binary(result.binaryData, mainX, mainY, featureIdx, merged);
-            } else {
-                if (featureIdx >= featureNames.size()) {
-                    error("%s: feature index %u out of range for dictionary of size %zu", funcName, featureIdx, featureNames.size());
-                }
-                append_format(result.textData, "%.2f\t%.2f\t%s",
-                    static_cast<double>(mainX) * resXY,
-                    static_cast<double>(mainY) * resXY,
-                    featureNames[featureIdx].c_str());
-                appendTopProbsText(result.textData, merged);
-                result.textData.push_back('\n');
-            }
-        }
-        return result;
-    };
-
-    auto writeResult = [&](const TileWriteResult& result) {
-        write_tile_result(result, binaryOutput, fp, fdMain, fdIndex, currentOffset, formatInfo_.tileSize);
-        notice("%s: Merged tile (%d, %d) with %u output records from %u main records",
-            funcName, result.tile.row, result.tile.col, result.n, result.nMain);
-    };
-    process_tile_results_parallel(mainTiles, threads_,
-        [&]() { return std::vector<std::ifstream>(nSources); },
-        buildTileResult, writeResult);
+    writeMergedTiles(mainTiles, mergePlans, &featureRemap, keepAllMain, keepAll,
+        binaryOutput, fp, fdMain, fdIndex, currentOffset);
 
     if (binaryOutput) {
         close(fdMain);
@@ -1611,111 +982,4 @@ void TileOperator::mergeSingleMolecule(
         close_text_output(textOut);
     }
     notice("Merged %u files across %lu main tiles to %s", nSources, mainTiles.size(), outFile.c_str());
-}
-
-Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>
-TileOperator::computeConfusionMatrixSingleMolecule(double resolution) const {
-    if (coord_dim_ != 2) {
-        error("%s: only 2D data are supported", __func__);
-    }
-    if (K_ <= 0) {
-        error("%s: K is 0 or unknown", __func__);
-    }
-    const int32_t K = K_;
-    float res = formatInfo_.pixelResolution;
-    if (res <= 0) res = 1.0f;
-    if (resolution > 0) res /= resolution;
-    using ConfusionMat = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
-    ConfusionMat confusion;
-    confusion.setZero(K, K);
-
-    auto accumulateTileConfusion = [&](const std::map<PixelFeatureKey2, TopProbs>& pixelMap, ConfusionMat& out) {
-        if (resolution > 0) {
-            std::unordered_map<std::pair<int32_t, int32_t>, Eigen::VectorXd, PairHash> squareSums;
-            for (const auto& kv : pixelMap) {
-                const int32_t x = std::get<0>(kv.first);
-                const int32_t y = std::get<1>(kv.first);
-                const int32_t sx = static_cast<int32_t>(std::floor(x * res));
-                const int32_t sy = static_cast<int32_t>(std::floor(y * res));
-                auto& merged = squareSums[std::make_pair(sx, sy)];
-                if (merged.size() == 0) {
-                    merged = Eigen::VectorXd::Zero(K);
-                }
-                const TopProbs& tp = kv.second;
-                for (size_t i = 0; i < tp.ks.size(); ++i) {
-                    const int32_t k = tp.ks[i];
-                    if (k < 0 || k >= K) continue;
-                    merged[k] += tp.ps[i];
-                }
-            }
-            for (auto& kv : squareSums) {
-                auto& merged = kv.second;
-                const double w = merged.sum();
-                if (w == 0.0) continue;
-                merged = merged.array() / w;
-                out += merged * merged.transpose() * w;
-            }
-            return;
-        }
-        for (const auto& kv : pixelMap) {
-            const TopProbs& tp = kv.second;
-            for (size_t i = 0; i < tp.ks.size(); ++i) {
-                const int32_t k1 = tp.ks[i];
-                const float p1 = tp.ps[i];
-                if (k1 < 0 || k1 >= K) continue;
-                for (size_t j = 0; j < tp.ks.size(); ++j) {
-                    const int32_t k2 = tp.ks[j];
-                    const float p2 = tp.ps[j];
-                    if (k2 < 0 || k2 >= K) continue;
-                    out(k1, k2) += static_cast<double>(p1) * p2;
-                }
-            }
-        }
-    };
-
-    if (threads_ > 1 && blocks_.size() > 1) {
-        tbb::global_control globalLimit(
-            tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-        tbb::combinable<ConfusionMat> tls([&] {
-            ConfusionMat local;
-            local.setZero(K, K);
-            return local;
-        });
-        std::atomic<int32_t> processed{0};
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, blocks_.size()),
-            [&](const tbb::blocked_range<size_t>& range) {
-                std::ifstream tileStream;
-                std::map<PixelFeatureKey2, TopProbs> pixelMap;
-                auto& localConfusion = tls.local();
-                for (size_t bi = range.begin(); bi < range.end(); ++bi) {
-                    const auto& tileInfo = blocks_[bi];
-                    TileKey tile{tileInfo.row, tileInfo.col};
-                    if (loadTileToMapFeature(tile, pixelMap, &tileStream) > 0) {
-                        accumulateTileConfusion(pixelMap, localConfusion);
-                    }
-                    const int32_t done = processed.fetch_add(1) + 1;
-                    if (done % 10 == 0) {
-                        notice("%s: Processed %d tiles...", __func__, done);
-                    }
-                }
-            });
-        tls.combine_each([&](const ConfusionMat& local) {
-            confusion += local;
-        });
-    } else {
-        std::ifstream tileStream;
-        int32_t nTiles = 0;
-        for (const auto& tileInfo : blocks_) {
-            ++nTiles;
-            TileKey tile{tileInfo.row, tileInfo.col};
-            std::map<PixelFeatureKey2, TopProbs> pixelMap;
-            if (loadTileToMapFeature(tile, pixelMap, &tileStream) > 0) {
-                accumulateTileConfusion(pixelMap, confusion);
-            }
-            if (nTiles % 10 == 0) {
-                notice("%s: Processed %d tiles...", __func__, nTiles);
-            }
-        }
-    }
-    return confusion;
 }

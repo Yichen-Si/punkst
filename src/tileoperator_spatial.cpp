@@ -1,4 +1,5 @@
 #include "tileoperator.hpp"
+#include "tile_work.hpp"
 #include "geometry_utils.hpp"
 #include <cstdio>
 #include <cstring>
@@ -11,6 +12,63 @@
 #include <tbb/parallel_for.h>
 
 namespace {
+
+template<class T>
+class RasterFrontier {
+public:
+    void setFile(std::filesystem::path path) { path_ = std::move(path); }
+    bool empty() const { return size_ == 0; }
+    void clear() {
+        stream_.close();
+        stream_.clear();
+        memory_.clear();
+        size_ = 0;
+    }
+    void append(const T* records, size_t count) {
+        if (!count) return;
+        if (path_.empty()) {
+            memory_.insert(memory_.end(), records, records + count);
+        } else {
+            if (!stream_.is_open()) {
+                stream_.open(path_, std::ios::binary | (size_ ? std::ios::app : std::ios::trunc));
+            }
+            stream_.write(reinterpret_cast<const char*>(records), sizeof(T) * count);
+            if (!stream_) error("Shell surface: cannot write frontier %s", path_.c_str());
+        }
+        size_ += count;
+    }
+    void push_back(const T& record) { append(&record, 1); }
+
+    template<class Visit>
+    void visit(size_t batch, Visit visit) {
+        if (empty()) return;
+        if (path_.empty()) {
+            for (size_t i = 0; i < size_; i += batch) {
+                visit(memory_.data() + i, std::min(batch, size_ - i));
+            }
+            return;
+        }
+        if (stream_.is_open()) {
+            stream_.close();
+            if (!stream_) error("Shell surface: cannot close frontier %s", path_.c_str());
+        }
+        std::ifstream in(path_, std::ios::binary);
+        std::vector<T> buffer(std::min(batch, size_));
+        for (size_t i = 0; i < size_; i += batch) {
+            size_t n = std::min(batch, size_ - i);
+            if (!in.read(reinterpret_cast<char*>(buffer.data()), sizeof(T) * n)) {
+                error("Shell surface: cannot read frontier %s", path_.c_str());
+            }
+            visit(buffer.data(), n);
+        }
+    }
+
+private:
+    std::filesystem::path path_;
+    std::ofstream stream_;
+    std::vector<T> memory_;
+    size_t size_ = 0;
+};
 
 struct SpatialMetricsAccum {
     int32_t K = 0;
@@ -86,7 +144,7 @@ void TileOperator::smoothTopLabels2D(const std::string& outPrefix, int32_t islan
     }
 
     struct SmoothTileResult {
-        std::vector<char> data;
+        TileOutputChunk data;
         uint32_t nOut = 0;
         size_t nCollisionIgnored = 0;
         size_t nOutOfRangeIgnored = 0;
@@ -94,11 +152,10 @@ void TileOperator::smoothTopLabels2D(const std::string& outPrefix, int32_t islan
         int32_t col = 0;
     };
 
-    const bool useParallel = (threads_ > 1 && blocks_.size() > 1);
+    TileWorkScheduler scheduler(threads_, maxRamBytes_);
+    TileOutputScratch scratch(tempDir_, maxRamBytes_, scheduler.slots());
     const size_t recSize = static_cast<size_t>(idxHeader.recordSize);
-    const size_t chunkTileCount = useParallel
-        ? std::max<size_t>(static_cast<size_t>(threads_) * 4, 1)
-        : static_cast<size_t>(1);
+    const size_t chunkTileCount = scheduler.slots();
 
     auto processTile = [&](size_t bi, std::ifstream& in, SmoothTileResult& out) {
         const TileInfo& blk = blocks_[bi];
@@ -172,7 +229,7 @@ void TileOperator::smoothTopLabels2D(const std::string& outPrefix, int32_t islan
         smoothOpts.fillEmpty = fillEmptyIslands;
         smoothOpts.updateProbFromWinnerMin = true;
         island_smoothing::Result ret = island_smoothing::smoothLabels8Neighborhood(
-            labels, &probs, width, height, islandSmoothRounds, smoothOpts);
+            labels, &probs, width, height, islandSmoothRounds, smoothOpts, threads_ > 1);
         (void)ret;
 
         size_t nOutLocal = 0;
@@ -185,8 +242,7 @@ void TileOperator::smoothTopLabels2D(const std::string& outPrefix, int32_t islan
             error("%s: Too many output records in tile (%d, %d)", __func__, geom.key.row, geom.key.col);
         }
         out.nOut = static_cast<uint32_t>(nOutLocal);
-        out.data.resize(nOutLocal * recSize);
-        size_t off = 0;
+        std::array<char, 3 * sizeof(int32_t) + sizeof(float)> record;
         for (size_t y = 0; y < height; ++y) {
             for (size_t x = 0; x < width; ++x) {
                 const size_t idx = y * width + x;
@@ -197,11 +253,11 @@ void TileOperator::smoothTopLabels2D(const std::string& outPrefix, int32_t islan
                 const int32_t outX = static_cast<int32_t>(x) + geom.pixX0;
                 const int32_t outY = static_cast<int32_t>(y) + geom.pixY0;
                 const float outP = probs[idx];
-                std::memcpy(out.data.data() + off, &outX, sizeof(int32_t));
-                std::memcpy(out.data.data() + off + sizeof(int32_t), &outY, sizeof(int32_t));
-                std::memcpy(out.data.data() + off + sizeof(int32_t) * 2, &label, sizeof(int32_t));
-                std::memcpy(out.data.data() + off + sizeof(int32_t) * 3, &outP, sizeof(float));
-                off += recSize;
+                std::memcpy(record.data(), &outX, sizeof(int32_t));
+                std::memcpy(record.data() + sizeof(int32_t), &outY, sizeof(int32_t));
+                std::memcpy(record.data() + 2 * sizeof(int32_t), &label, sizeof(int32_t));
+                std::memcpy(record.data() + 3 * sizeof(int32_t), &outP, sizeof(float));
+                out.data.append(record.data(), recSize, scratch, bi, 0);
             }
         }
     };
@@ -209,58 +265,26 @@ void TileOperator::smoothTopLabels2D(const std::string& outPrefix, int32_t islan
     size_t currentOffset = 0;
     const size_t nTiles = blocks_.size();
     size_t nProcessed = 0;
-    std::unique_ptr<tbb::global_control> globalLimit;
-    if (useParallel) {
-        globalLimit = std::make_unique<tbb::global_control>(
-            tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-    }
     for (size_t chunkBegin = 0; chunkBegin < nTiles; chunkBegin += chunkTileCount) {
         const size_t chunkEnd = std::min(nTiles, chunkBegin + chunkTileCount);
         std::vector<SmoothTileResult> chunkResults(chunkEnd - chunkBegin);
-        if (useParallel && (chunkEnd - chunkBegin) > 1) {
-            tbb::parallel_for(tbb::blocked_range<size_t>(chunkBegin, chunkEnd),
-                [&](const tbb::blocked_range<size_t>& range) {
-                    std::ifstream in;
-                    if (mode_ & 0x1) {
-                        in.open(dataFile_, std::ios::binary);
-                    } else {
-                        in.open(dataFile_);
-                    }
-                    if (!in.is_open()) {
-                        error("%s: Error opening input data file: %s", __func__, dataFile_.c_str());
-                    }
-                    for (size_t bi = range.begin(); bi < range.end(); ++bi) {
-                        processTile(bi, in, chunkResults[bi - chunkBegin]);
-                    }
-                });
-        } else {
-            std::ifstream in;
-            if (mode_ & 0x1) {
-                in.open(dataFile_, std::ios::binary);
-            } else {
-                in.open(dataFile_);
-            }
-            if (!in.is_open()) {
-                error("%s: Error opening input data file: %s", __func__, dataFile_.c_str());
-            }
-            for (size_t bi = chunkBegin; bi < chunkEnd; ++bi) {
-                processTile(bi, in, chunkResults[bi - chunkBegin]);
-            }
-        }
+        scheduler.run(chunkResults.size(), "Label smoothing", [&](size_t i) {
+            return tile_memory_add(2 * scratch.limit(), estimateRasterBytes(blocks_[chunkBegin+i], 20,
+                usesRasterResolutionOverride() ? 192 : 0));
+        }, [&](size_t i, size_t) {
+            std::ifstream in(dataFile_, std::ios::binary);
+            if (!in) error("Label smoothing: cannot open %s", dataFile_.c_str());
+            processTile(chunkBegin + i, in, chunkResults[i]);
+            chunkResults[i].data.seal();
+        });
 
         for (size_t bi = chunkBegin; bi < chunkEnd; ++bi) {
-            const auto& res = chunkResults[bi - chunkBegin];
+            auto& res = chunkResults[bi - chunkBegin];
             const TileInfo& blk = blocks_[bi];
             IndexEntryF outEntry = blk.idx;
             outEntry.st = currentOffset;
             outEntry.n = res.nOut;
-            if (!res.data.empty()) {
-                if (!write_all(fdMain, res.data.data(), res.data.size())) {
-                    close(fdMain);
-                    close(fdIndex);
-                    error("%s: Failed writing output data", __func__);
-                }
-            }
+            res.data.write(nullptr, fdMain);
             outEntry.ed = currentOffset + res.data.size();
             currentOffset = outEntry.ed;
             if (!write_all(fdIndex, &outEntry, sizeof(outEntry))) {
@@ -310,78 +334,57 @@ void TileOperator::spatialMetricsBasic(const std::string& outPrefix) {
         const size_t width = dense.geom.W;
         const size_t height = dense.geom.H;
         const size_t nPixels = width * height;
-        const std::vector<uint8_t>& labels = dense.lab;
+        const auto& labels = dense.lab;
 
-        for (size_t i = 0; i < nPixels; ++i) {
-            uint8_t a = labels[i];
-            if (a < BG) out.area[a]++;
-        }
-
-        if (width > 1) {
-            for (size_t y = 0; y < height; ++y) {
+        const size_t groups = std::min<size_t>(std::max(1, threads_),
+            std::min(height, nPixels ? 1 + (nPixels - 1) / 65536 : 0));
+        const auto processRows = [&](size_t group) {
+            SpatialMetricsAccum local(K);
+            const size_t begin = height * group / groups;
+            const size_t end = height * (group + 1) / groups;
+            for (size_t y = begin; y < end; ++y) {
                 const size_t row = y * width;
-                for (size_t x = 0; x + 1 < width; ++x) {
-                    spatialAccumulateEdge(out, labels[row + x], labels[row + x + 1]);
-                }
-            }
-        }
-        if (height > 1) {
-            for (size_t y = 0; y + 1 < height; ++y) {
-                const size_t row = y * width;
-                const size_t rowDown = row + width;
                 for (size_t x = 0; x < width; ++x) {
-                    spatialAccumulateEdge(out, labels[row + x], labels[rowDown + x]);
+                    const uint8_t label = labels[row+x];
+                    if (label < BG) ++local.area[label];
+                    if (x + 1 < width) spatialAccumulateEdge(local, label, labels[row+x+1]);
+                    if (y + 1 < height) spatialAccumulateEdge(local, label, labels[row+width+x]);
                 }
             }
+            return local;
+        };
+        if (groups > 1) {
+            std::mutex combine;
+            tbb::parallel_for(size_t{0}, groups, [&](size_t group) {
+                auto local = processRows(group);
+                const std::lock_guard<std::mutex> lock(combine);
+                out.add(local);
+            });
+        } else if (groups == 1) {
+            out.add(processRows(0));
         }
     };
 
     SpatialMetricsAccum total(K);
     uint64_t totalOutOfRangeIgnored = 0;
     uint64_t totalBadLabelIgnored = 0;
-    if (threads_ > 1 && blocks_.size() > 1) {
-        tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-        tbb::combinable<SpatialMetricsAccum> tls([&] { return SpatialMetricsAccum(K); });
-        tbb::combinable<std::pair<uint64_t, uint64_t>> tlsIgnored(
-            [] { return std::make_pair(0ULL, 0ULL); });
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, blocks_.size()),
-            [&](const tbb::blocked_range<size_t>& range) {
-                std::ifstream in;
-                if (mode_ & 0x1) {
-                    in.open(dataFile_, std::ios::binary);
-                } else {
-                    in.open(dataFile_);
-                }
-                if (!in.is_open()) {
-                    error("%s: Error opening input data file: %s", __func__, dataFile_.c_str());
-                }
-                auto& local = tls.local();
-                auto& localIgnored = tlsIgnored.local();
-                for (size_t bi = range.begin(); bi < range.end(); ++bi) {
-                    processTile(blocks_[bi], in, local, localIgnored.first, localIgnored.second);
-                }
-            });
-        tls.combine_each([&](const SpatialMetricsAccum& local) {
-            total.add(local);
-        });
-        tlsIgnored.combine_each([&](const std::pair<uint64_t, uint64_t>& localIgnored) {
-            totalOutOfRangeIgnored += localIgnored.first;
-            totalBadLabelIgnored += localIgnored.second;
-        });
-    } else {
-        std::ifstream in;
-        if (mode_ & 0x1) {
-            in.open(dataFile_, std::ios::binary);
-        } else {
-            in.open(dataFile_);
-        }
-        if (!in.is_open()) {
-            error("%s: Error opening input data file: %s", __func__, dataFile_.c_str());
-        }
-        for (const auto& blk : blocks_) {
-            processTile(blk, in, total, totalOutOfRangeIgnored, totalBadLabelIgnored);
-        }
-    }
+    TileWorkScheduler scheduler(threads_, maxRamBytes_);
+    std::mutex combine;
+    scheduler.run(blocks_.size(), "Spatial metrics", [&](size_t i) {
+        return tile_memory_add(estimateRasterBytes(blocks_[i], 1,
+            usesRasterResolutionOverride() ? 192 : 0),
+            tile_memory_bytes(8.L * K * K * (scheduler.slots() + 1)));
+    }, [&](size_t i, size_t) {
+        std::ifstream in(dataFile_, std::ios::binary);
+        if (!in) error("Spatial metrics: cannot open %s", dataFile_.c_str());
+        SpatialMetricsAccum local(K);
+        uint64_t outside = 0, badLabels = 0;
+        processTile(blocks_[i], in, local, outside, badLabels);
+        const std::lock_guard<std::mutex> lock(combine);
+        total.add(local);
+        totalOutOfRangeIgnored += outside;
+        totalBadLabelIgnored += badLabels;
+    });
 
     std::string outSingle = outPrefix + ".stats.single.tsv";
     FILE* fpSingle = fopen(outSingle.c_str(), "w");
@@ -468,11 +471,18 @@ void TileOperator::profileShellAndSurface(const std::string& outPrefix,
     const uint8_t BG = static_cast<uint8_t>(K);
     const uint32_t INVALID = std::numeric_limits<uint32_t>::max();
 
+    TileWorkScheduler scheduler(threads_, maxRamBytes_);
+    TileOutputScratch scratch(tempDir_, maxRamBytes_, scheduler.slots());
     std::vector<DenseTile> tiles(blocks_.size());
     std::vector<uint64_t> areaTot(static_cast<size_t>(K + 1), 0);
     uint64_t totalOutOfRangeIgnored = 0;
     uint64_t totalBadLabelIgnored = 0;
-    std::vector<std::vector<PixelRef>> seedsBoundaryBig(static_cast<size_t>(K));
+    std::vector<RasterFrontier<PixelRef>> seedsBoundaryBig(static_cast<size_t>(K));
+    if (maxRamBytes_) {
+        for (size_t i = 0; i < seedsBoundaryBig.size(); ++i) {
+            seedsBoundaryBig[i].setFile(scratch.path(i, 3));
+        }
+    }
     {
         const bool needTileLabelCount = (minPixPerTilePerLabel > 0);
         std::vector<std::vector<uint32_t>> tileLabelCount;
@@ -481,87 +491,41 @@ void TileOperator::profileShellAndSurface(const std::string& outPrefix,
                 blocks_.size(), std::vector<uint32_t>(static_cast<size_t>(K), 0));
         }
 
-        if (threads_ > 1 && blocks_.size() > 1) {
-            tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-            tbb::combinable<std::vector<uint64_t>> tlsArea([&] {
-                return std::vector<uint64_t>(static_cast<size_t>(K + 1), 0);
-            });
-            tbb::combinable<std::pair<uint64_t, uint64_t>> tlsIgnored(
-                [] { return std::make_pair(0ULL, 0ULL); });
-            tbb::parallel_for(tbb::blocked_range<size_t>(0, blocks_.size()),
-                [&](const tbb::blocked_range<size_t>& range) {
-                    std::ifstream in;
-                    if (mode_ & 0x1) {
-                        in.open(dataFile_, std::ios::binary);
-                    } else {
-                        in.open(dataFile_);
-                    }
-                    if (!in.is_open()) {
-                        error("%s: Error opening input data file: %s", __func__, dataFile_.c_str());
-                    }
-                    auto& localArea = tlsArea.local();
-                    auto& localIgnored = tlsIgnored.local();
-                    for (size_t bi = range.begin(); bi < range.end(); ++bi) {
-                        loadDenseTile(blocks_[bi], in, tiles[bi], BG, localIgnored.first, localIgnored.second);
-                        if (tiles[bi].lab.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
-                            error("%s: Tile too large for local indexing", __func__);
-                        }
-                        for (size_t li = 0; li < tiles[bi].lab.size(); ++li) {
-                            const uint8_t lbl = tiles[bi].lab[li];
-                            localArea[lbl] += 1;
-                            if (needTileLabelCount && lbl < BG) {
-                                tileLabelCount[bi][static_cast<size_t>(lbl)] += 1;
-                            }
-                        }
-                    }
-                });
-            tlsArea.combine_each([&](const std::vector<uint64_t>& localArea) {
-                for (size_t i = 0; i < areaTot.size(); ++i) areaTot[i] += localArea[i];
-            });
-            tlsIgnored.combine_each([&](const std::pair<uint64_t, uint64_t>& localIgnored) {
-                totalOutOfRangeIgnored += localIgnored.first;
-                totalBadLabelIgnored += localIgnored.second;
-            });
-        } else {
-            std::ifstream in;
-            if (mode_ & 0x1) {
-                in.open(dataFile_, std::ios::binary);
-            } else {
-                in.open(dataFile_);
+        std::mutex reduce;
+        scheduler.run(blocks_.size(), "Shell raster load", [&](size_t i) {
+            return estimateRasterBytes(blocks_[i], 2, usesRasterResolutionOverride() ? 192 : 0);
+        }, [&](size_t i, size_t) {
+            auto& tile = tiles[i];
+            if (maxRamBytes_) {
+                tile.lab.setFile(scratch.path(i, 0));
+                tile.boundary.setFile(scratch.path(i, 1));
             }
-            if (!in.is_open()) {
-                error("%s: Error opening input data file: %s", __func__, dataFile_.c_str());
+            std::ifstream in(dataFile_, std::ios::binary);
+            if (!in) error("Shell surface: cannot open %s", dataFile_.c_str());
+            uint64_t outside = 0, bad = 0;
+            loadDenseTile(blocks_[i], in, tile, BG, outside, bad);
+            if (tile.lab.size() > UINT32_MAX) error("Shell surface: tile exceeds local indexing limit");
+            std::array<uint64_t, 256> area{};
+            for (const uint8_t label : tile.lab) ++area[label];
+            if (needTileLabelCount) {
+                for (size_t k = 0; k < static_cast<size_t>(K); ++k) tileLabelCount[i][k] = area[k];
             }
-            for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-                loadDenseTile(blocks_[bi], in, tiles[bi], BG, totalOutOfRangeIgnored, totalBadLabelIgnored);
-                if (tiles[bi].lab.size() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
-                    error("%s: Tile too large for local indexing", __func__);
-                }
-                for (size_t li = 0; li < tiles[bi].lab.size(); ++li) {
-                    const uint8_t lbl = tiles[bi].lab[li];
-                    areaTot[lbl] += 1;
-                    if (needTileLabelCount && lbl < BG) {
-                        tileLabelCount[bi][static_cast<size_t>(lbl)] += 1;
-                    }
-                }
-            }
-        }
+            tile.lab.discardPages();
+            const std::lock_guard<std::mutex> lock(reduce);
+            totalOutOfRangeIgnored += outside;
+            totalBadLabelIgnored += bad;
+            for (size_t k = 0; k <= static_cast<size_t>(K); ++k) areaTot[k] += area[k];
+        });
 
         computeTileBoundaryMasks(tiles);
         std::vector<TileCCL> perTile(tiles.size());
-        if (threads_ > 1 && tiles.size() > 1) {
-            tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-            tbb::parallel_for(tbb::blocked_range<size_t>(0, tiles.size()),
-                [&](const tbb::blocked_range<size_t>& range) {
-                    for (size_t bi = range.begin(); bi < range.end(); ++bi) {
-                        perTile[bi] = tileLocalCCL(tiles[bi], BG, &tiles[bi].boundary, false);
-                    }
-                });
-        } else {
-            for (size_t bi = 0; bi < tiles.size(); ++bi) {
-                perTile[bi] = tileLocalCCL(tiles[bi], BG, &tiles[bi].boundary, false);
-            }
-        }
+        scheduler.run(tiles.size(), "Shell components", [&](size_t i) {
+            return estimateRasterBytes(blocks_[i], 48);
+        }, [&](size_t i, size_t) {
+            perTile[i] = tileLocalCCL(tiles[i], BG, &tiles[i].boundary, false);
+            tiles[i].lab.discardPages();
+            tiles[i].boundary.discardPages();
+        });
 
         std::vector<std::vector<uint8_t>> tileCompBig(tiles.size());
         for (size_t i = 0; i < perTile.size(); ++i) {
@@ -665,19 +629,14 @@ void TileOperator::profileShellAndSurface(const std::string& outPrefix,
         return static_cast<uint32_t>(ny * nt.geom.W + nx);
     };
 
-    const uint16_t INF = static_cast<uint16_t>(D + 1);
-    struct TileDistBuf {
-        std::vector<uint16_t> dist;
-        std::vector<uint32_t> touched;
-    };
-    std::vector<TileDistBuf> distBuf(tiles.size());
+    std::vector<TileArray<uint8_t>> visited(tiles.size());
     for (size_t i = 0; i < tiles.size(); ++i) {
-        distBuf[i].dist.assign(tiles[i].lab.size(), INF);
-        distBuf[i].touched.reserve(std::min<size_t>(tiles[i].lab.size(), 4096));
+        if (maxRamBytes_) visited[i].setFile(scratch.path(i, 2));
+        visited[i].assign(tiles[i].lab.size(), 0);
     }
-    std::vector<uint8_t> tileActiveMark(tiles.size(), 0);
-    std::vector<uint32_t> activeTiles;
-    activeTiles.reserve(std::min<size_t>(tiles.size(), 1024));
+    std::array<std::mutex, 256> visitLocks;
+    const size_t frontierBatch = maxRamBytes_
+        ? std::clamp<uint64_t>(maxRamBytes_ / 256, 256, 16384) : 16384;
 
     std::string outShell = outPrefix + ".shell.tsv";
     FILE* fpShell = fopen(outShell.c_str(), "w");
@@ -701,118 +660,98 @@ void TileOperator::profileShellAndSurface(const std::string& outPrefix,
         return static_cast<size_t>(b) * static_cast<size_t>(dMax + 1) + static_cast<size_t>(d);
     };
 
-    std::vector<PixelRef> frontier;
-    std::vector<PixelRef> nextFrontier;
+    RasterFrontier<PixelRef> frontiers[2];
+    if (maxRamBytes_) {
+        frontiers[0].setFile(scratch.path(0, 4));
+        frontiers[1].setFile(scratch.path(1, 4));
+    }
     for (int32_t A = 0; A < K; ++A) {
-        for (uint32_t ti : activeTiles) {
-            auto& db = distBuf[ti];
-            if (db.touched.size() > db.dist.size() / 2) {
-                std::fill(db.dist.begin(), db.dist.end(), INF);
-            } else {
-                for (uint32_t idx : db.touched) db.dist[idx] = INF;
+        auto* frontier = &frontiers[0];
+        auto* next = &frontiers[1];
+        frontier->clear();
+        next->clear();
+        const uint8_t epoch = static_cast<uint8_t>(A + 1);
+        seedsBoundaryBig[A].visit(frontierBatch, [&](const PixelRef* batch, size_t n) {
+            for (size_t i = 0; i < n; ++i) {
+                const auto& seed = batch[i];
+                auto& mark = visited[seed.tileIdx][seed.localIdx];
+                if (mark != epoch) {
+                    mark = epoch;
+                    frontier->push_back(seed);
+                }
             }
-            tileActiveMark[ti] = 0;
-        }
-        activeTiles.clear();
-
-        frontier.clear();
-        nextFrontier.clear();
-        const auto& seedsA = seedsBoundaryBig[static_cast<size_t>(A)];
-        frontier.reserve(seedsA.size());
-        for (const auto& ref : seedsA) {
-            auto& db = distBuf[ref.tileIdx];
-            if (db.dist[ref.localIdx] == 0) continue;
-            db.dist[ref.localIdx] = 0;
-            db.touched.push_back(ref.localIdx);
-            if (!tileActiveMark[ref.tileIdx]) {
-                tileActiveMark[ref.tileIdx] = 1;
-                activeTiles.push_back(ref.tileIdx);
-            }
-            frontier.push_back(ref);
-        }
-        if (frontier.empty()) continue;
+        });
+        if (frontier->empty()) continue;
 
         std::vector<uint64_t> shellCount(static_cast<size_t>(K + 1) * static_cast<size_t>(rMax + 1), 0);
         std::vector<uint64_t> surfHist(static_cast<size_t>(K + 1) * static_cast<size_t>(dMax + 1), 0);
-
-        for (int32_t d = 0; d <= D && !frontier.empty(); ++d) {
-            nextFrontier.clear();
-            auto tryPush = [&](uint32_t nti, uint32_t nli, uint16_t nd) {
-                if (tiles[nti].lab[nli] == static_cast<uint8_t>(A)) return;
-                auto& db = distBuf[nti];
-                if (db.dist[nli] != INF) return;
-                db.dist[nli] = nd;
-                db.touched.push_back(nli);
-                if (!tileActiveMark[nti]) {
-                    tileActiveMark[nti] = 1;
-                    activeTiles.push_back(nti);
-                }
-                nextFrontier.push_back(PixelRef{nti, nli});
-            };
-
-            for (const auto& ref : frontier) {
-                const DenseTile& tile = tiles[ref.tileIdx];
-                const size_t li = ref.localIdx;
-                const uint8_t B = tile.lab[li];
-                if (B != static_cast<uint8_t>(A)) {
-                    if (d <= rMax) {
-                        shellCount[shellIndex(B, d)] += 1;
-                    }
-                    if (tile.boundary[li]) {
-                        const int32_t dReport = (d > 0) ? (d - 1) : 0;
-                        if (dReport <= dMax) {
-                            surfHist[surfIndex(B, dReport)] += 1;
+        scheduler.run(1, "Shell frontier", [&](size_t) {
+            return tile_memory_bytes(4.L * frontierBatch * sizeof(PixelRef) +
+                8.L * (shellCount.size() + surfHist.size()));
+        }, [&](size_t, size_t) {
+            for (int32_t d = 0; d <= D && !frontier->empty(); ++d) {
+                next->clear();
+                frontier->visit(frontierBatch, [&](const PixelRef* batch, size_t n) {
+                    const size_t groups = std::min(scheduler.slots(), 1 + (n - 1) / 1024);
+                    std::mutex reduce;
+                    const auto process = [&](size_t group) {
+                        std::array<uint64_t, 256> counts{}, surface{};
+                        std::vector<PixelRef> candidates;
+                        const auto push = [&](uint32_t ti, uint32_t li) {
+                            if (tiles[ti].lab[li] == static_cast<uint8_t>(A)) return;
+                            const std::lock_guard<std::mutex> lock(visitLocks[(ti + li) % visitLocks.size()]);
+                            auto& mark = visited[ti][li];
+                            if (mark == epoch) return;
+                            mark = epoch;
+                            candidates.push_back(PixelRef{ti, li});
+                        };
+                        for (size_t i = n * group / groups; i < n * (group + 1) / groups; ++i) {
+                            const auto& ref = batch[i];
+                            const DenseTile& tile = tiles[ref.tileIdx];
+                            const size_t li = ref.localIdx;
+                            const uint8_t label = tile.lab[li];
+                            if (label != A) {
+                                ++counts[label];
+                                if (tile.boundary[li]) ++surface[label];
+                            }
+                            if (d == D) continue;
+                            const size_t x = li % tile.geom.W;
+                            const size_t y = li / tile.geom.W;
+                            const auto& neighbors = nbr[ref.tileIdx];
+                            const auto seam = [&](int32_t adjacent, int32_t nx, int32_t ny) {
+                                const uint32_t ni = seamNeighborIndex(ref.tileIdx, adjacent, nx, ny);
+                                if (ni != INVALID) push(static_cast<uint32_t>(adjacent), ni);
+                            };
+                            if (x > 0) push(ref.tileIdx, li - 1);
+                            else seam(neighbors.left, tile.geom.pixX0 - 1, tile.geom.pixY0 + static_cast<int32_t>(y));
+                            if (x + 1 < tile.geom.W) push(ref.tileIdx, li + 1);
+                            else seam(neighbors.right, tile.geom.pixX1, tile.geom.pixY0 + static_cast<int32_t>(y));
+                            if (y > 0) push(ref.tileIdx, li - tile.geom.W);
+                            else seam(neighbors.up, tile.geom.pixX0 + static_cast<int32_t>(x), tile.geom.pixY0 - 1);
+                            if (y + 1 < tile.geom.H) push(ref.tileIdx, li + tile.geom.W);
+                            else seam(neighbors.down, tile.geom.pixX0 + static_cast<int32_t>(x), tile.geom.pixY1);
                         }
-                    }
-                }
-                if (d == D) continue;
-
-                const size_t x = li % tile.geom.W;
-                const size_t y = li / tile.geom.W;
-                const uint16_t nd = static_cast<uint16_t>(d + 1);
-                if (x > 0) {
-                    tryPush(ref.tileIdx, static_cast<uint32_t>(li - 1), nd);
-                } else if (nbr[ref.tileIdx].left >= 0) {
-                    const int32_t ngx = tile.geom.pixX0 - 1;
-                    const int32_t ngy = tile.geom.pixY0 + static_cast<int32_t>(y);
-                    const uint32_t nli = seamNeighborIndex(ref.tileIdx, nbr[ref.tileIdx].left, ngx, ngy);
-                    if (nli != INVALID) {
-                        tryPush(static_cast<uint32_t>(nbr[ref.tileIdx].left), nli, nd);
-                    }
-                }
-                if (x + 1 < tile.geom.W) {
-                    tryPush(ref.tileIdx, static_cast<uint32_t>(li + 1), nd);
-                } else if (nbr[ref.tileIdx].right >= 0) {
-                    const int32_t ngx = tile.geom.pixX1;
-                    const int32_t ngy = tile.geom.pixY0 + static_cast<int32_t>(y);
-                    const uint32_t nli = seamNeighborIndex(ref.tileIdx, nbr[ref.tileIdx].right, ngx, ngy);
-                    if (nli != INVALID) {
-                        tryPush(static_cast<uint32_t>(nbr[ref.tileIdx].right), nli, nd);
-                    }
-                }
-                if (y > 0) {
-                    tryPush(ref.tileIdx, static_cast<uint32_t>(li - tile.geom.W), nd);
-                } else if (nbr[ref.tileIdx].up >= 0) {
-                    const int32_t ngx = tile.geom.pixX0 + static_cast<int32_t>(x);
-                    const int32_t ngy = tile.geom.pixY0 - 1;
-                    const uint32_t nli = seamNeighborIndex(ref.tileIdx, nbr[ref.tileIdx].up, ngx, ngy);
-                    if (nli != INVALID) {
-                        tryPush(static_cast<uint32_t>(nbr[ref.tileIdx].up), nli, nd);
-                    }
-                }
-                if (y + 1 < tile.geom.H) {
-                    tryPush(ref.tileIdx, static_cast<uint32_t>(li + tile.geom.W), nd);
-                } else if (nbr[ref.tileIdx].down >= 0) {
-                    const int32_t ngx = tile.geom.pixX0 + static_cast<int32_t>(x);
-                    const int32_t ngy = tile.geom.pixY1;
-                    const uint32_t nli = seamNeighborIndex(ref.tileIdx, nbr[ref.tileIdx].down, ngx, ngy);
-                    if (nli != INVALID) {
-                        tryPush(static_cast<uint32_t>(nbr[ref.tileIdx].down), nli, nd);
+                        const std::lock_guard<std::mutex> lock(reduce);
+                        next->append(candidates.data(), candidates.size());
+                        const int32_t dReport = std::max(0, d - 1);
+                        for (int32_t k = 0; k <= K; ++k) {
+                            if (d <= rMax) shellCount[shellIndex(k, d)] += counts[k];
+                            if (dReport <= dMax) surfHist[surfIndex(k, dReport)] += surface[k];
+                        }
+                    };
+                    if (groups > 1) tbb::parallel_for(size_t{0}, groups, process);
+                    else process(0);
+                });
+                std::swap(frontier, next);
+                if (maxRamBytes_ && process_rss_bytes().value_or(0) > maxRamBytes_ / 2) {
+                    for (size_t i = 0; i < tiles.size(); ++i) {
+                        tiles[i].lab.discardPages();
+                        tiles[i].boundary.discardPages();
+                        visited[i].discardPages();
                     }
                 }
             }
-            frontier.swap(nextFrontier);
-        }
+        });
 
         for (int32_t b = 0; b <= K; ++b) {
             for (int32_t d = 1; d <= rMax; ++d) {

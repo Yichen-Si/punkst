@@ -94,13 +94,13 @@ Feature-bearing binary indexes now embed their feature dictionary directly in th
 
 ### Temporary Files
 
-Use `--temp-dir DIR` to choose where `tile-op` stores temporary files (e.g. during TSV reorganization and MLT or MVT PMTiles packaging). PMTiles packaging uses temporary files for direct export with more than one thread, gene-bin export, and point annotation with or without a merge.
-
-By default, TSV reorganization uses the output prefix's parent directory (the current directory for a bare prefix), and PMTiles packaging uses the system temporary directory. When temporary files are needed, `tile-op` creates the specified parent if necessary and removes its own working subdirectory when it finishes.
+Use `--temp-dir DIR` to choose where `tile-op` stores temporary files. By default, it uses the output prefix's parent directory, or the current directory for a bare prefix or stdout output (`--out -`). The program removes the created temporary directory when it finishes normally, but if the program terminates with an error, the temporary directory needs to be manually cleaned up.
 
 ### Parallel Execution
 
-Most `tile-op` subcommands accept `--threads N`. The current CLI default is `--threads 1`, which keeps all operations single-threaded unless you explicitly request more threads.
+Most `tile-op` subcommands accept `--threads N` (default `1`).
+
+Use `--max-ram-gb N` to set a best-effort RAM target in decimal gigabytes for the operations below. Default `0` disables the target. The scheduler uses the estimated sizes of tiles, buffers, and other work to decide how many jobs to run together. For indivisible work such as encoding one destination tile or assembling a complex polygon, `tile-op` may warn and proceed even if its estimate exceeds the target.
 
 Current commands with meaningful parallel tile-local execution include:
 
@@ -122,7 +122,6 @@ Notes:
 
 - PMTiles packaging paths honor `--threads`, including direct `--write-mlt-pmtiles` export and `--annotate-pts` / `--merge-emb + --annotate-pts` packaging.
 - Some commands are only partially parallelized: tile-local work is parallel, but later reduction, polygon assembly, or final writeback is still serial.
-- `--merge-emb` and `--annotate-pts` now use the same shared tile-result pipeline in both default pixel mode and feature-specific mode. Their output tiles may appear in an arbitrary order, but indexed lookup is valid.
 - `--prob-dot` without `--merge-emb` has a serial fallback for bounded query mode and non-seekable text input such as stdin or gzipped streaming text.
 
 ### Raster Resolution Override
@@ -282,6 +281,8 @@ For 3D TSV dumping with GeoJSON, `--zmin/--zmax` are supported only together wit
 `tile-op` can write point-only MLT- or MVT-backed PMTiles in EPSG:3857 coordinates. Use `--write-mlt-pmtiles` for MLT or `--write-mvt-pmtiles` for MVT.
 
 A valid `--pmtiles-zoom` in `[0, 31]` is required for all PMTiles packaging modes. For the purpose of generating a max-zoom PMTiles for building a pyramid later with `pmpoint`, a typical setting is `--pmtiles-zoom 18`.
+
+Use `--gzip-level N` to set the compression level for tile payloads in PMTiles. The default `-1` uses zlib's default `Z_DEFAULT_COMPRESSION`. Level `1` favors faster encoding, level `9` favors smaller payloads, and level `0` stores the payload in a gzip stream without compressing it.
 
 #### Direct export from feature-bearing binary input
 

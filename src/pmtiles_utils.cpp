@@ -65,10 +65,10 @@ Rgb8 sample_nearest(const Image2D<Rgb8>& src, double x, double y, const pm_raste
 
 } // namespace
 
-std::string pm_core::gzip_compress(const std::string& data) {
+std::string pm_core::gzip_compress(const std::string& data, int level) {
     z_stream zs;
     std::memset(&zs, 0, sizeof(zs));
-    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 | 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+    if (deflateInit2(&zs, level, Z_DEFLATED, 15 | 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
         error("%s: deflateInit2 failed", __func__);
     }
     zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data()));
@@ -747,9 +747,10 @@ bool pm_vector::parse_exact_schema_json(const nlohmann::json& metadata,
     return true;
 }
 
-void pm_vector::write_single_layer_vector_pmtiles_archive(const std::string& outFile,
-    std::vector<pm_core::EncodedTilePayload> encodedTiles,
-    const SingleLayerVectorPmtilesOptions& options) {
+template<class Payload>
+static pm_core::ArchiveOptions make_vector_archive_options(
+    const std::vector<Payload>& tiles, const pm_vector::SingleLayerVectorPmtilesOptions& options) {
+    using namespace pm_vector;
     nlohmann::json metadata;
     metadata["name"] = options.schema.layerName;
     metadata["type"] = "overlay";
@@ -823,9 +824,9 @@ void pm_vector::write_single_layer_vector_pmtiles_archive(const std::string& out
         archiveOptions.minLatE7 = static_cast<int32_t>(minLat * 10000000.0);
         archiveOptions.maxLonE7 = static_cast<int32_t>(maxLon * 10000000.0);
         archiveOptions.maxLatE7 = static_cast<int32_t>(maxLat * 10000000.0);
-        if (!encodedTiles.empty()) {
-            const auto centerIt = std::max_element(encodedTiles.begin(), encodedTiles.end(),
-                [](const pm_core::EncodedTilePayload& lhs, const pm_core::EncodedTilePayload& rhs) {
+        if (!tiles.empty()) {
+            const auto centerIt = std::max_element(tiles.begin(), tiles.end(),
+                [](const Payload& lhs, const Payload& rhs) {
                     return lhs.featureCount < rhs.featureCount;
                 });
             double centerX = 0.0;
@@ -848,8 +849,21 @@ void pm_vector::write_single_layer_vector_pmtiles_archive(const std::string& out
         archiveOptions.centerLatE7 = 0;
     }
 
+    return archiveOptions;
+}
+
+void pm_vector::write_single_layer_vector_pmtiles_archive(const std::string& outFile,
+    std::vector<pm_core::EncodedTilePayload> encodedTiles, const SingleLayerVectorPmtilesOptions& options) {
+    const auto archiveOptions = make_vector_archive_options(encodedTiles, options);
     notice("%s: writing %zu PMTiles tiles to %s", __func__, encodedTiles.size(), outFile.c_str());
     pm_core::write_pmtiles_archive(outFile, std::move(encodedTiles), archiveOptions);
+}
+
+void pm_vector::write_single_layer_vector_pmtiles_archive_from_blob(const std::string& outFile,
+    const std::string& blobFile, std::vector<pm_core::StoredTilePayloadRef> tiles,
+    const SingleLayerVectorPmtilesOptions& options) {
+    const auto archiveOptions = make_vector_archive_options(tiles, options);
+    pm_core::write_pmtiles_archive_from_blob_file(outFile, blobFile, std::move(tiles), archiveOptions);
 }
 
 void pm_raster::write_png_raster_pmtiles_archive(const std::string& pngFile,

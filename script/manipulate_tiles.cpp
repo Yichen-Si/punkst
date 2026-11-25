@@ -1,5 +1,7 @@
+#include <charconv>
 #include <cmath>
 #include <limits>
+#include <string_view>
 
 #include "punkst.h"
 #include "tileoperator.hpp"
@@ -101,6 +103,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     float zmax = std::numeric_limits<float>::quiet_NaN();
     TileOperator::MltPmtilesOptions mltOptions;
     int32_t threads = 1;
+    double maxRamGb = 0;
     int32_t debug_ = 0;
 
     ParamList pl;
@@ -117,7 +120,8 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
       .add_option("pixel-res-z-override", "Override the z pixel resolution used to map raw float 3D coordinates to integer pixels", pixelResZOverride)
       .add_option("raster-pixel-res", "Optional coarser raster resolution in original units for raster-style tile-op commands", rasterPixelRes)
       .add_option("threads", "Number of threads to use", threads)
-      .add_option("temp-dir", "Directory for temporary files used by TSV reorganization and PMTiles packaging", tempDir)
+      .add_option("max-ram-gb", "Best-effort RAM target in decimal GB (0 means no target)", maxRamGb)
+      .add_option("temp-dir", "Base directory for temporary files (default: parent of --out, or current directory)", tempDir)
       .add_option("debug", "Debug", debug_);
 
     // Basic inspection, conversion, and region query.
@@ -125,6 +129,21 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
       .add_option("dump-tsv", "Dump all records to TSV format", dumpTSV)
       .add_option("write-mlt-pmtiles", "Write MLT-backed PMTiles", mltOptions.enabled)
       .add_option("write-mvt-pmtiles", "Write MVT-backed PMTiles", mltOptions.write_mvt_pmtiles)
+      .add_option("gzip-level", "Gzip level for point PMTiles tile payloads (0-9, -1 for zlib default)",
+          [&](int i, int count, char** args) {
+              if (i + 1 >= count || std::string_view(args[i + 1]).substr(0, 2) == "--") {
+                  throw std::runtime_error("Missing value for --gzip-level");
+              }
+              const std::string_view value(args[i + 1]);
+              const auto end = value.data() + value.size();
+              const auto parsed = std::from_chars(value.data(), end, mltOptions.gzipLevel);
+              if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                  mltOptions.gzipLevel < -1 || mltOptions.gzipLevel > 9) {
+                  throw std::runtime_error("--gzip-level must be an integer from 0 to 9 or -1 for the zlib default");
+              }
+              return 1;
+          }, [&] { return std::to_string(mltOptions.gzipLevel); })
+      .add_option("verbose", "Log each point PMTiles archive path", mltOptions.verbose)
       .add_option("gene-bin-info", "JSON file with gene/count/bin rows; when provided with --write-mlt-pmtiles, gene-bin PMTiles packaging is activated", mltOptions.gene_bin_info_file)
       .add_option("feature-count-file", "Optional TSV with feature name in column 1 and total count in column 2; together with positive --n-gene-bins this activates gene-bin PMTiles packaging", mltOptions.feature_count_file)
       .add_option("n-gene-bins", "Positive maximum gene-bin count for adaptive packing; zero disables TSV-derived gene-bin packaging", mltOptions.n_gene_bins)
@@ -227,6 +246,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
         error("Either --in or both --in-data and --in-index must be specified");
     }
 
+    ScopedTempDir runScratch;
     TileOperator tileOp(inData, inIndex);
     tileOp.setNullPlaceholders(nullK, nullP);
     if (pixelResZOverride > 0.0f && !(pixelResOverride > 0.0f)) {
@@ -237,7 +257,12 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     }
     if (K > 0) {tileOp.setFactorCount(K);}
     tileOp.setThreads(threads);
-    tileOp.setTempDir(tempDir);
+    if (!std::isfinite(maxRamGb) || maxRamGb < 0 ||
+        static_cast<long double>(maxRamGb) >= static_cast<long double>(std::numeric_limits<uint64_t>::max()) / 1e9L) {
+        error("--max-ram-gb must be finite, nonnegative, and within the supported range");
+    }
+    const auto maxRamBytes = static_cast<uint64_t>(static_cast<long double>(maxRamGb) * 1e9L);
+    tileOp.setMaxRamBytes(maxRamBytes);
     const bool hasFeatureIndex = tileOp.hasFeatureIndex();
     const bool hasRasterPixelResOverride = (rasterPixelRes > 0.0f);
     auto applyRasterPixelResOverride = [&]() {
@@ -259,6 +284,18 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     if (outPrefix.empty()) {
         return 0;
     }
+    const auto outParent = std::filesystem::path(outPrefix).parent_path();
+    const auto scratchBase = tempDir.empty()
+        ? (outParent.empty() ? std::filesystem::path(".") : outParent)
+        : std::filesystem::path(tempDir);
+    tileOp.setTempDir(scratchBase);
+    const auto startScratch = [&](bool needed = true) {
+        if (!needed) return;
+        runScratch.init(scratchBase);
+        tileOp.setTempDir(runScratch.path);
+        const auto path = std::filesystem::absolute(runScratch.path);
+        notice("Created temporary directory: %s", path.c_str());
+    };
     if (debug_ > 0) { // CAUTION
         tileOp.sampleTilesToDebug(debug_);
     }
@@ -305,6 +342,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     }
 
     if (reorganize) {
+        startScratch();
         tileOp.reorgTiles(outPrefix, tileSize);
         return 0;
     }
@@ -313,11 +351,13 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
         if (!extractRegionGeoJSON.empty()) {
             error("--extract-region and --extract-region-geojson are mutually exclusive");
         }
+        startScratch();
         tileOp.extractRegion(outPrefix, xmin, xmax - 1e-6f, ymin, ymax - 1e-6f, zmin, zmax);
         return 0;
     }
 
     if (!extractRegionGeoJSON.empty() && !dumpTSV) {
+        startScratch();
         tileOp.extractRegionGeoJSON(outPrefix, extractRegionGeoJSON, extractRegionScale, zmin, zmax);
         return 0;
     }
@@ -329,16 +369,19 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     }
     if (mltOptions.enabled &&
         inMergePtsPrefix.empty() && inMergeEmbFiles.empty()) {
+        startScratch();
         tileOp.writeMltPmtiles(outPrefix, mltOptions, k2keep, mergeEmbPrefixes);
         return 0;
     }
 
     if (confusionRes >= 0) {
+        startScratch(maxRamBytes != 0);
         auto confusion = tileOp.computeConfusionMatrix(confusionRes, outPrefix.c_str(), probDigits);
         return 0;
     }
 
     if (probDot) {
+        startScratch();
         if (!inMergeEmbFiles.empty()) {
             tileOp.probDot_multi(inMergeEmbFiles, outPrefix, k2keep, probDigits);
         } else {
@@ -361,6 +404,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
         }
         if (hasFeatureIndex && icol_f < 0)
             error("valid --icol-feature is required for --annotate-pts on single-molecule input");
+        startScratch();
         tileOp.annotateMerged(inMergeEmbFiles, inMergePtsPrefix,
             outPrefix, k2keep, icol_x, icol_y, icol_z, icol_f,
             mergeKeepAllMain, mergeKeepAll, mergeEmbPrefixes,
@@ -369,6 +413,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     }
 
     if (!inMergeEmbFiles.empty()) {
+        startScratch();
         tileOp.merge(inMergeEmbFiles, outPrefix, k2keep, binaryOut, mergeKeepAllMain, mergeKeepAll, mergeEmbPrefixes);
         return 0;
     }
@@ -376,6 +421,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     if (!inMergePtsPrefix.empty()) {
         if (hasFeatureIndex && icol_f < 0)
             error("valid --icol-feature is required for --annotate-pts on single-molecule input");
+        startScratch();
         tileOp.annotate(inMergePtsPrefix, outPrefix, icol_x, icol_y, icol_z,
             icol_f, annoKeepAll, mergeEmbPrefixes, mltOptions);
         return 0;
@@ -387,6 +433,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     }
     if (smoothTopLabelsRounds > 0) {
         applyRasterPixelResOverride();
+        startScratch();
         tileOp.smoothTopLabels2D(outPrefix, smoothTopLabelsRounds, fillEmptyIslands);
         return 0;
     }
@@ -397,11 +444,13 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     }
     if (profileShellSurface) {
         applyRasterPixelResOverride();
+        startScratch(maxRamBytes != 0);
         tileOp.profileShellAndSurface(outPrefix, shellRadii, surfaceDmax, minComponentSize, minPixPerTilePerLabel);
         return 0;
     }
     if (profileOneFactorMask) {
         applyRasterPixelResOverride();
+        startScratch(maxRamBytes != 0 && maskMinComponentArea > 1);
         tileOp.profileSoftFactorMasks(outPrefix, focalK, maskRadius,
             maskThreshold, maskMinFrac, maskMinPixelProb, maskMorphology,
             maskMinComponentArea, skipMaskOverlap);
@@ -409,6 +458,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     }
     if (runSoftFactorMask) {
         applyRasterPixelResOverride();
+        startScratch(maxRamBytes != 0 || !skipBoundaries);
         tileOp.softFactorMask(outPrefix, maskRadius, maskThreshold,
             maskMinPixelProb, maskMorphology, minTileFactorMass, maskMinComponentArea,
             maskMinHoleArea, maskSimplify, skipBoundaries, templateGeoJSON, templateOutPrefix);
@@ -421,6 +471,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     }
     if (runHardFactorMask) {
         applyRasterPixelResOverride();
+        startScratch(maxRamBytes != 0 || !skipBoundaries);
         tileOp.hardFactorMask(outPrefix, minComponentSize, skipBoundaries, templateGeoJSON, templateOutPrefix);
         return 0;
     }

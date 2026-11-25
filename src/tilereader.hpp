@@ -247,6 +247,11 @@ public:
         auto it = tile_map_.find(tile);
         return it == tile_map_.end() ? 0 : it->second.idx.n;
     }
+    const IndexEntryF* getTileEntry(const TileKey& tile) const {
+        const auto found = tile_map_.find(tile);
+        return found == tile_map_.end() ? nullptr : &found->second.idx;
+    }
+    const std::string& getInputFile() const { return inputFile_; }
     void getBlockList(std::vector<TileInfo>& blockList) const {
         blockList = blocks_;
     }

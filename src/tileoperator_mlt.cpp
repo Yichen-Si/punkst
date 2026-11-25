@@ -1,5 +1,6 @@
 #include "tileoperator.hpp"
 #include "tileoperator_common.hpp"
+#include "tile_work.hpp"
 #include "json.hpp"
 #include "mlt_utils.hpp"
 #include "mvt_utils.hpp"
@@ -8,28 +9,31 @@
 #include "region_query.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
+#include <iterator>
+#include <mutex>
 #include <numeric>
+#include <optional>
+#include <thread>
 #include <unordered_set>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
 
-using tileoperator_detail::merge::append_placeholder_pairs;
-using tileoperator_detail::merge::append_top_probs_prefix;
 using tileoperator_detail::merge::build_merge_column_names;
 using tileoperator_detail::merge::check_k2keep;
-using tileoperator_detail::merge::tile_key_from_source_xy;
 using tileoperator_detail::feature::build_feature_index_map;
 using tileoperator_detail::feature::build_feature_remap_plan;
 using tileoperator_detail::feature::FeatureRemapPlan;
-using tileoperator_detail::feature::remap_feature_map_to_canonical;
 
 struct ExtColumnPlan {
     size_t tokenIndex = 0;
@@ -108,6 +112,26 @@ struct AccumTileData {
 
     size_t size() const {
         return localX.size();
+    }
+
+    void reserve(size_t rows) {
+        localX.reserve(rows);
+        localY.reserve(rows);
+        featureCodes.reserve(rows);
+        countValues.reserve(rows);
+        if (hasZ) zValues.reserve(rows);
+        for (size_t k = 0; k < kValues.size(); ++k) {
+            kValues[k].reserve(rows);
+            pValues[k].reserve(rows);
+            kPresent[k].reserve(rows);
+            pPresent[k].reserve(rows);
+        }
+        for (auto& col : extraColumns) {
+            if (col.nullable) col.present.reserve(rows);
+            if (col.type == pm_vector::ScalarType::INT_32) col.intValues.reserve(rows);
+            else if (col.type == pm_vector::ScalarType::FLOAT) col.floatValues.reserve(rows);
+            else if (col.type == pm_vector::ScalarType::STRING) col.stringValues.reserve(rows);
+        }
     }
 
     void append(int32_t x, int32_t y, uint32_t featureCode, float z,
@@ -207,45 +231,52 @@ struct AccumTileData {
         }
     }
 
-    void appendFrom(const AccumTileData& other) {
-        if (hasZ != other.hasZ || kValues.size() != other.kValues.size() ||
-            extraColumns.size() != other.extraColumns.size()) {
-            error("%s: incompatible tile accumulators", __func__);
-        }
-        localX.insert(localX.end(), other.localX.begin(), other.localX.end());
-        localY.insert(localY.end(), other.localY.begin(), other.localY.end());
-        featureCodes.insert(featureCodes.end(), other.featureCodes.begin(), other.featureCodes.end());
-        countValues.insert(countValues.end(), other.countValues.begin(), other.countValues.end());
-        if (hasZ) {
-            zValues.insert(zValues.end(), other.zValues.begin(), other.zValues.end());
-        }
-        for (size_t i = 0; i < kValues.size(); ++i) {
-            kValues[i].insert(kValues[i].end(), other.kValues[i].begin(), other.kValues[i].end());
-            kPresent[i].insert(kPresent[i].end(), other.kPresent[i].begin(), other.kPresent[i].end());
-            pValues[i].insert(pValues[i].end(), other.pValues[i].begin(), other.pValues[i].end());
-            pPresent[i].insert(pPresent[i].end(), other.pPresent[i].begin(), other.pPresent[i].end());
-        }
-        for (size_t i = 0; i < extraColumns.size(); ++i) {
-            auto& dst = extraColumns[i];
-            const auto& src = other.extraColumns[i];
-            if (dst.type != src.type || dst.nullable != src.nullable) {
-                error("%s: incompatible extra-column accumulators", __func__);
+    // All fragments have already been decoded against this accumulator's
+    // schema. Each task owns its destination vectors, including packed bits.
+    void appendFragments(AccumTileData* fragments, size_t count, bool parallel) {
+        const auto append = [](auto& dst, auto& src) {
+            dst.insert(dst.end(), src.begin(), src.end());
+        };
+        const size_t factorStart = hasZ ? 5 : 4;
+        const size_t extraStart = factorStart + kValues.size();
+        const size_t groups = extraStart + extraColumns.size();
+        const auto appendGroup = [&](size_t group) {
+            for (size_t i = 0; i < count; ++i) {
+                auto& other = fragments[i];
+                switch (group) {
+                case 0: append(localX, other.localX); break;
+                case 1: append(localY, other.localY); break;
+                case 2: append(featureCodes, other.featureCodes); break;
+                case 3: append(countValues, other.countValues); break;
+                default:
+                    if (group < factorStart) {
+                        append(zValues, other.zValues);
+                    } else if (group < extraStart) {
+                        const size_t k = group - factorStart;
+                        append(kValues[k], other.kValues[k]);
+                        append(kPresent[k], other.kPresent[k]);
+                        append(pValues[k], other.pValues[k]);
+                        append(pPresent[k], other.pPresent[k]);
+                    } else {
+                        const size_t col = group - extraStart;
+                        auto& dst = extraColumns[col];
+                        auto& src = other.extraColumns[col];
+                        append(dst.present, src.present);
+                        append(dst.intValues, src.intValues);
+                        append(dst.floatValues, src.floatValues);
+                        dst.stringValues.insert(dst.stringValues.end(),
+                            std::make_move_iterator(src.stringValues.begin()),
+                            std::make_move_iterator(src.stringValues.end()));
+                    }
+                }
             }
-            dst.present.insert(dst.present.end(), src.present.begin(), src.present.end());
-            dst.intValues.insert(dst.intValues.end(), src.intValues.begin(), src.intValues.end());
-            dst.floatValues.insert(dst.floatValues.end(), src.floatValues.begin(), src.floatValues.end());
-            dst.stringValues.insert(dst.stringValues.end(), src.stringValues.begin(), src.stringValues.end());
+        };
+        if (parallel) {
+            tbb::parallel_for(size_t{0}, groups, appendGroup);
+        } else {
+            for (size_t group = 0; group < groups; ++group) appendGroup(group);
         }
     }
-};
-
-struct OutputTileInfo {
-    TileKey sourceKey{};
-    uint8_t z = 0;
-    uint32_t x = 0;
-    uint32_t y = 0;
-    uint64_t tileId = 0;
-    AccumTileData* data = nullptr;
 };
 
 struct GeoTileRect {
@@ -281,86 +312,161 @@ struct BinTileKey {
     }
 };
 
-struct BinTileKeyHash {
-    std::size_t operator()(const BinTileKey& key) const {
-        return std::hash<int32_t>()(key.binId) ^ (TileKeyHash{}(key.tile) << 1);
+struct SpillFragment {
+    BinTileKey key;
+    size_t shard = 0;
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+    uint32_t rows = 0;
+};
+
+struct SpillFragmentLess {
+    bool operator()(const SpillFragment& lhs, const SpillFragment& rhs) const {
+        return std::tie(lhs.key, lhs.shard, lhs.offset) < std::tie(rhs.key, rhs.shard, rhs.offset);
     }
 };
 
-struct SpillFragmentIndex {
+struct PointEncodeJob {
+    BinTileKey key;
+    uint64_t first = 0;
+    uint64_t fragments = 0;
+    uint64_t bytes = 0;
+    uint64_t rows = 0;
+
+    bool large() const { return rows >= 65536 || bytes >= (16 << 20); }
+
+    uint64_t peakBytes() const {
+        return tile_memory_bytes(6.0L * bytes + 128.0L * rows + 8192);
+    }
+};
+
+struct PointEncodeJobCostOrder {
+    bool operator()(const PointEncodeJob& lhs, const PointEncodeJob& rhs) const {
+        const uint64_t lhsPeak = lhs.peakBytes();
+        const uint64_t rhsPeak = rhs.peakBytes();
+        return lhsPeak != rhsPeak ? lhsPeak > rhsPeak : lhs.first < rhs.first;
+    }
+};
+
+class PointEncodeQueue {
+public:
+    PointEncodeQueue(const std::vector<PointEncodeJob>& jobs, std::ifstream& input, size_t limit)
+        : jobs_(jobs), input_(input), limit_(limit) {}
+
+    void refill() {
+        while (!exhausted_ && ready.size() < limit_) {
+            PointEncodeJob job;
+            if (input_.is_open()) {
+                exhausted_ = !read_fixed_record(input_, job);
+            } else {
+                exhausted_ = next_ == jobs_.size();
+                if (!exhausted_) job = jobs_[next_++];
+            }
+            if (!exhausted_) ready.push_back(job);
+        }
+    }
+
+    PointEncodeJob take(size_t index) {
+        const auto job = ready[index];
+        ready.erase(ready.begin() + index);
+        return job;
+    }
+
+    std::deque<PointEncodeJob> ready;
+
+private:
+    const std::vector<PointEncodeJob>& jobs_;
+    std::ifstream& input_;
+    size_t limit_;
+    size_t next_ = 0;
+    bool exhausted_ = false;
+};
+
+struct PointEncodeWork {
+    PointEncodeJob job;
+    uint64_t assemblyAllowance;
+};
+
+template<class Encode>
+double run_point_encode_jobs(TileWorkScheduler& scheduler, size_t jobCount, uint64_t waveAllowance,
+    PointEncodeQueue& large, PointEncodeQueue& small, Encode encode) {
+    if (!jobCount) return 0;
+    const size_t slots = scheduler.slots();
+    const bool capped = scheduler.budget() != 0;
+    using Admission = TileWorkScheduler::Admission<PointEncodeWork>;
+    size_t activeLarge = 0;
+    size_t smallBypasses = 0;
+    bool drainForLarge = false;
+    return scheduler.runSelected(std::min(jobCount, slots), "PMTiles encode", [&] {
+        large.refill();
+        small.refill();
+        return large.ready.empty() && small.ready.empty();
+    }, [&](auto fits, bool idle, uint64_t) -> std::optional<Admission> {
+        if (!large.ready.empty()) {
+            const auto& head = large.ready.front();
+            const uint64_t peak = capped ? head.peakBytes() : 0;
+            const uint64_t extra = slots > 1 && head.fragments > 1 ? waveAllowance : 0;
+            const uint64_t withExtra = tile_memory_add(peak, extra);
+            const bool parallelAssembly = extra && fits(withExtra);
+            if (parallelAssembly || fits(peak) || idle) {
+                auto job = large.take(0);
+                ++activeLarge;
+                drainForLarge = false;
+                return Admission{{job, parallelAssembly ? extra : 0},
+                    parallelAssembly ? withExtra : peak, job.first};
+            }
+            // Once a large job releases its reservation, stop backfilling
+            // until the next large job can use the freed space.
+            if (activeLarge == 0 || drainForLarge) return std::nullopt;
+        }
+        const size_t candidates = std::min(small.ready.size(),
+            smallBypasses >= slots ? size_t{1} : small.ready.size());
+        for (size_t i = 0; i < candidates; ++i) {
+            const uint64_t peak = capped ? small.ready[i].peakBytes() : 0;
+            if (fits(peak) || idle) {
+                auto job = small.take(i);
+                smallBypasses = i ? smallBypasses + 1 : 0;
+                return Admission{{job, 0}, peak, job.first};
+            }
+        }
+        return std::nullopt;
+    }, [&](const PointEncodeWork& work, size_t) {
+        encode(work.job, work.assemblyAllowance);
+    }, [&](const PointEncodeWork& work) {
+        if (work.job.large()) {
+            --activeLarge;
+            drainForLarge = true;
+        }
+    });
+}
+
+struct PointArchiveRef {
     int32_t binId = -1;
-    TileKey tile{};
-    uint64_t dataOffset = 0;
-    uint64_t dataBytes = 0;
-    uint32_t rowCount = 0;
+    pm_core::StoredTilePayloadRef payload;
 };
 
-struct WorkerSpillShard {
-    std::string dataPath;
-    int fdData = -1;
-    uint64_t dataSize = 0;
-    std::vector<SpillFragmentIndex> fragments;
+struct PointArchiveRefLess {
+    bool operator()(const PointArchiveRef& lhs, const PointArchiveRef& rhs) const {
+        return std::tie(lhs.binId, lhs.payload.tileId) < std::tie(rhs.binId, rhs.payload.tileId);
+    }
 };
 
-struct WorkerScanResult {
-    std::vector<pm_core::EncodedTilePayload> completedTiles;
-    WorkerSpillShard spill;
-    double geoMinX = std::numeric_limits<double>::infinity();
-    double geoMinY = std::numeric_limits<double>::infinity();
-    double geoMaxX = -std::numeric_limits<double>::infinity();
-    double geoMaxY = -std::numeric_limits<double>::infinity();
-    uint64_t totalRecordCount = 0;
+struct PmtilesSpillShard {
+    int fd = -1;
+    uint64_t offset = 0;
+    std::vector<SpillFragment> fragments;
+    std::mutex mutex;
+    ~PmtilesSpillShard() { if (fd >= 0) ::close(fd); }
 };
 
-struct SpillFragmentRef {
-    int32_t binId = -1;
-    size_t shardId = 0;
-    uint64_t dataOffset = 0;
-    uint64_t dataBytes = 0;
-    uint32_t rowCount = 0;
-};
-
-struct GeneBinWorkerScanResult {
-    std::vector<pm_core::EncodedTilePayload> completedAllTiles;
-    std::map<int32_t, std::vector<pm_core::EncodedTilePayload>> completedBinTiles;
-    WorkerSpillShard spill;
-    double geoMinX = std::numeric_limits<double>::infinity();
-    double geoMinY = std::numeric_limits<double>::infinity();
-    double geoMaxX = -std::numeric_limits<double>::infinity();
-    double geoMaxY = -std::numeric_limits<double>::infinity();
-    uint64_t totalRecordCount = 0;
-    std::map<int32_t, uint64_t> binRecordCounts;
-    std::unordered_set<uint32_t> missingBinFeatures;
-};
-
-struct GeneBinPipelineResult {
-    std::vector<pm_core::EncodedTilePayload> allEncodedTiles;
-    std::map<int32_t, std::vector<pm_core::EncodedTilePayload>> binEncodedTiles;
-    uint64_t totalRecordCount = 0;
-    std::map<int32_t, uint64_t> binRecordCounts;
-    double geoMinX = std::numeric_limits<double>::infinity();
-    double geoMinY = std::numeric_limits<double>::infinity();
-    double geoMaxX = -std::numeric_limits<double>::infinity();
-    double geoMaxY = -std::numeric_limits<double>::infinity();
-    std::unordered_set<uint32_t> missingBinFeatures;
-};
-
-struct AnnotatePmtilesWorkerResult {
-    std::vector<pm_core::EncodedTilePayload> completedAllTiles;
-    std::map<int32_t, std::vector<pm_core::EncodedTilePayload>> completedBinTiles;
-    WorkerSpillShard spill;
-    double geoMinX = std::numeric_limits<double>::infinity();
-    double geoMinY = std::numeric_limits<double>::infinity();
-    double geoMaxX = -std::numeric_limits<double>::infinity();
-    double geoMaxY = -std::numeric_limits<double>::infinity();
-    uint64_t totalRecordCount = 0;
-    std::map<int32_t, uint64_t> binRecordCounts;
-    std::unordered_set<std::string> missingPackagingFeatures;
-};
-
-struct AnnotatePmtilesPipelineResult {
-    std::vector<pm_core::EncodedTilePayload> allEncodedTiles;
-    std::map<int32_t, std::vector<pm_core::EncodedTilePayload>> binEncodedTiles;
+struct PointPmtilesResult {
+    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
+    std::unique_ptr<ScopedTempDir> scratch;
+    std::string blobFile;
+    std::map<int32_t, std::vector<pm_core::StoredTilePayloadRef>> archives;
+    std::filesystem::path archiveRefsFile;
+    size_t archiveCount = 1;
+    uint64_t ramTarget = 0;
     uint64_t totalRecordCount = 0;
     std::map<int32_t, uint64_t> binRecordCounts;
     double geoMinX = std::numeric_limits<double>::infinity();
@@ -368,6 +474,7 @@ struct AnnotatePmtilesPipelineResult {
     double geoMaxX = -std::numeric_limits<double>::infinity();
     double geoMaxY = -std::numeric_limits<double>::infinity();
     std::unordered_set<std::string> missingPackagingFeatures;
+    std::unordered_set<std::string> missingBinFeatures;
 };
 
 struct ExportParsedKPCol {
@@ -404,7 +511,7 @@ void reorder_vector(std::vector<T>& values, const std::vector<size_t>& order) {
     std::vector<T> reordered;
     reordered.reserve(values.size());
     for (size_t idx : order) {
-        reordered.push_back(values[idx]);
+        reordered.push_back(std::move(values[idx]));
     }
     values.swap(reordered);
 }
@@ -422,8 +529,7 @@ void reorder_optional_vector(std::vector<T>& values, const std::vector<size_t>& 
     reorder_vector(values, order);
 }
 
-AccumTileData sort_tile_rows(const AccumTileData& in) {
-    AccumTileData out = in;
+void sort_tile_rows(AccumTileData& out) {
     std::vector<size_t> order(out.size());
     std::iota(order.begin(), order.end(), 0);
     std::sort(order.begin(), order.end(), [&](size_t lhs, size_t rhs) {
@@ -455,42 +561,41 @@ AccumTileData sort_tile_rows(const AccumTileData& in) {
         reorder_optional_vector(col.floatValues, order, "floatValues");
         reorder_optional_vector(col.stringValues, order, "stringValues");
     }
-    return out;
 }
 
-pm_vector::PointTileData build_point_tile_data(const AccumTileData& in) {
+pm_vector::PointTileData build_point_tile_data(AccumTileData&& in) {
     pm_vector::PointTileData out;
-    out.localX = in.localX;
-    out.localY = in.localY;
+    out.localX = std::move(in.localX);
+    out.localY = std::move(in.localY);
     out.columns.reserve(2 + (in.hasZ ? 1 : 0) + in.kValues.size() * 2 + in.extraColumns.size());
 
     pm_vector::PropertyColumn featureCol(pm_vector::ScalarType::STRING, false);
-    featureCol.stringCodes = in.featureCodes;
+    featureCol.stringCodes = std::move(in.featureCodes);
     out.columns.push_back(std::move(featureCol));
 
     pm_vector::PropertyColumn countCol(pm_vector::ScalarType::INT_32, false);
-    countCol.intValues = in.countValues;
+    countCol.intValues = std::move(in.countValues);
     out.columns.push_back(std::move(countCol));
 
     if (in.hasZ) {
         pm_vector::PropertyColumn zCol(pm_vector::ScalarType::FLOAT, false);
-        zCol.floatValues = in.zValues;
+        zCol.floatValues = std::move(in.zValues);
         out.columns.push_back(std::move(zCol));
     }
 
     for (size_t i = 0; i < in.kValues.size(); ++i) {
         pm_vector::PropertyColumn kCol(pm_vector::ScalarType::INT_32, true);
-        kCol.present = in.kPresent[i];
-        kCol.intValues = in.kValues[i];
+        kCol.present = std::move(in.kPresent[i]);
+        kCol.intValues = std::move(in.kValues[i]);
         out.columns.push_back(std::move(kCol));
 
         pm_vector::PropertyColumn pCol(pm_vector::ScalarType::FLOAT, true);
-        pCol.present = in.pPresent[i];
-        pCol.floatValues = in.pValues[i];
+        pCol.present = std::move(in.pPresent[i]);
+        pCol.floatValues = std::move(in.pValues[i]);
         out.columns.push_back(std::move(pCol));
     }
-    for (const auto& col : in.extraColumns) {
-        out.columns.push_back(col);
+    for (auto& col : in.extraColumns) {
+        out.columns.push_back(std::move(col));
     }
     return out;
 }
@@ -855,25 +960,6 @@ std::string format_prob_value(float value, int32_t digits) {
     return buf;
 }
 
-void relabel_encoded_tile_payloads_layer_name(
-    std::vector<pm_core::EncodedTilePayload>& encodedTiles,
-    const std::string& layerName,
-    bool useMvt = false) {
-    for (auto& tile : encodedTiles) {
-        const std::string raw = pm_core::gzip_decompress(tile.compressedData);
-        if (useMvt) {
-            pm_vector::DecodedPointTile decoded = mvt_pmtiles::decode_point_tile(raw);
-            decoded.schema.layerName = layerName;
-            tile.compressedData = pm_core::gzip_compress(
-                mvt_pmtiles::encode_point_tile(decoded.schema, decoded.tile, nullptr));
-        } else {
-            const std::string relabeled =
-                mlt_pmtiles::rewrite_point_tile_layer_name(raw, layerName);
-            tile.compressedData = pm_core::gzip_compress(relabeled);
-        }
-    }
-}
-
 std::string format_export_column_value(const pm_vector::ColumnSchema& schema,
     const pm_vector::PointTileData& tile,
     const pm_vector::PropertyColumn& column, size_t row,
@@ -1112,7 +1198,7 @@ std::vector<std::string> build_reserved_column_names(
 }
 
 // Add one record to one tile
-void append_row_to_epsg3857_tile_map(std::map<TileKey, AccumTileData>& tileMap,
+bool append_row_to_epsg3857_tile_map(std::map<TileKey, AccumTileData>& tileMap,
     const pm_vector::FeatureTableSchema& schema,
     double coordScale, uint8_t zoom,
     bool hasZ, size_t kCount,
@@ -1124,23 +1210,6 @@ void append_row_to_epsg3857_tile_map(std::map<TileKey, AccumTileData>& tileMap,
     double encodeProbMin, double encodeProbEps,
     double& geoMinX, double& geoMinY, double& geoMaxX, double& geoMaxY,
     uint64_t& totalRecordCount);
-
-std::vector<pm_core::EncodedTilePayload> encode_epsg3857_tile_map(
-    std::map<TileKey, AccumTileData>& tileMap,
-    uint8_t zoom,
-    const pm_vector::FeatureTableSchema& schema,
-    const pm_vector::GlobalStringDictionary& featureDictionary,
-    int32_t threads,
-    bool useMvt);
-
-void write_single_layer_pmtiles_archive(const std::string& outFile,
-    const pm_vector::FeatureTableSchema& schema,
-    std::vector<pm_core::EncodedTilePayload> encodedTiles,
-    uint64_t totalRecordCount, double coordScale,
-    size_t featureDictionarySize, uint8_t outputZoom,
-    double geoMinX, double geoMinY, double geoMaxX, double geoMaxY,
-    const std::string& generator,
-    const nlohmann::json& extraMetadata = nlohmann::json::object());
 
 bool has_gene_bin_definition(const TileOperator::MltPmtilesOptions& mltOptions) {
     if (!mltOptions.gene_bin_info_file.empty()) {
@@ -1307,6 +1376,10 @@ struct AnnotatePmtilesState {
     double geoMinY = std::numeric_limits<double>::infinity();
     double geoMaxX = -std::numeric_limits<double>::infinity();
     double geoMaxY = -std::numeric_limits<double>::infinity();
+    uint64_t pendingBytes = 0;
+    uint64_t batchBytes = 1 << 20;
+    std::function<void(AnnotatePmtilesState&)> flush;
+    std::unordered_set<std::string>* missingBinFeatures = nullptr;
 };
 
 // Add one record to the main and (optional) bin-specific tile
@@ -1321,7 +1394,7 @@ void append_annotated_row_to_state(AnnotatePmtilesState& state,
     int32_t countValue, float x, float y, float z, bool hasZ,
     const TopProbs& probs)
 {
-    append_row_to_epsg3857_tile_map(state.allTileMap, schema,
+    const bool newTile = append_row_to_epsg3857_tile_map(state.allTileMap, schema,
         mltOptions.coordScale, static_cast<uint8_t>(mltOptions.zoom),
         hasZ, kCount, probBlockSizes,
         x, y, z, featureIdx, countValue,
@@ -1330,23 +1403,57 @@ void append_annotated_row_to_state(AnnotatePmtilesState& state,
         state.geoMinX, state.geoMinY, state.geoMaxX, state.geoMaxY,
         state.allMoleculesCount);
 
-    if (geneBins == nullptr) {
+    uint64_t rowBytes = 64 + (hasZ ? 4 : 0) + 10 * kCount + 40 * extColumnPlans.size();
+    if (extValues != nullptr) {
+        for (const auto& value : *extValues) {
+            rowBytes = tile_memory_add(rowBytes, value.stringValue.size());
+        }
+    }
+    const uint64_t tableBytes = sizeof(AccumTileData) + 64 +
+        kCount * (2 * sizeof(std::vector<int32_t>) + 2 * sizeof(std::vector<bool>)) +
+        extColumnPlans.size() * sizeof(pm_vector::PropertyColumn);
+    state.pendingBytes = tile_memory_add(state.pendingBytes, rowBytes + (newTile ? tableBytes : 0));
+    if (geneBins != nullptr) {
+        const auto it = geneBins->featureToBin.find(featureName);
+        if (it == geneBins->featureToBin.end()) {
+            if (state.missingBinFeatures != nullptr) state.missingBinFeatures->insert(featureName);
+        } else {
+            auto& binTileMap = state.binTileMaps[it->second];
+            const bool newBinTile = append_row_to_epsg3857_tile_map(binTileMap, schema,
+                mltOptions.coordScale, static_cast<uint8_t>(mltOptions.zoom),
+                hasZ, kCount, probBlockSizes,
+                x, y, z, featureIdx, countValue,
+                probs.ks, probs.ps, extColumnPlans, extValues,
+                mltOptions.encode_prob_min, mltOptions.encode_prob_eps,
+                state.geoMinX, state.geoMinY, state.geoMaxX, state.geoMaxY,
+                state.binMoleculeCounts[it->second]);
+            state.pendingBytes = tile_memory_add(state.pendingBytes, rowBytes + (newBinTile ? tableBytes : 0));
+        }
+    }
+    if (state.flush && state.pendingBytes >= state.batchBytes) state.flush(state);
+}
+
+void package_annotation(AnnotatePmtilesState& state, std::unordered_set<std::string>& missing,
+    const AnnotatePackagingConfig& packaging, const AnnotateQueryPlan& queryPlan,
+    const TileOperator::MltPmtilesOptions& options, int32_t featureColumn, bool featureAware,
+    bool use3d, const std::vector<uint32_t>& probBlocks, const std::vector<std::string>& tokens,
+    float x, float y, float z, bool featureKnown, uint32_t featureCode, const TopProbs& probs,
+    std::vector<ExtColumnValue>& extValues) {
+    int32_t count = 0;
+    const auto& name = tokens[featureColumn];
+    if (!str2int32(tokens[options.icol_count], count)) {
+        error("PMTiles scan: invalid count for feature '%s'", name.c_str());
+    }
+    if (featureAware && !packaging.haveGeneBins) {
+        if (!featureKnown) return;
+    } else if (!lookup_packaging_feature_index(name, packaging.packagingFeatureIndex, missing, featureCode)) {
         return;
     }
-    const auto it = geneBins->featureToBin.find(featureName);
-    if (it == geneBins->featureToBin.end()) {
-        warning("%s: feature '%s' is missing from the gene-bin map", __func__, featureName.c_str());
-        return;
-    }
-    auto& binTileMap = state.binTileMaps[it->second];
-    append_row_to_epsg3857_tile_map(binTileMap, schema,
-        mltOptions.coordScale, static_cast<uint8_t>(mltOptions.zoom),
-        hasZ, kCount, probBlockSizes,
-        x, y, z, featureIdx, countValue,
-        probs.ks, probs.ps, extColumnPlans, extValues,
-        mltOptions.encode_prob_min, mltOptions.encode_prob_eps,
-        state.geoMinX, state.geoMinY, state.geoMaxX, state.geoMaxY,
-        state.binMoleculeCounts[it->second]);
+    if (!parse_ext_column_values(tokens, queryPlan.extColumns, extValues, options.null_other)) return;
+    append_annotated_row_to_state(state, packaging.haveGeneBins ? &packaging.geneBins : nullptr,
+        queryPlan.schema, options, probBlocks, queryPlan.extColumns,
+        queryPlan.extColumns.empty() ? nullptr : &extValues, probs.ks.size(), name,
+        featureCode, count, x, y, z, use3d, probs);
 }
 
 template<typename T>
@@ -1549,25 +1656,45 @@ AccumTileData deserialize_accum_tile_data(const std::vector<char>& bytes, size_t
 pm_core::EncodedTilePayload encode_accum_tile_payload(
     const TileKey& tileKey, uint8_t zoom,
     const pm_vector::FeatureTableSchema& schema,
-    const AccumTileData& data,
+    AccumTileData&& data,
     const pm_vector::GlobalStringDictionary& featureDictionary,
-    bool useMvt) {
-    const AccumTileData sorted = sort_tile_rows(data);
-    const auto tile = build_point_tile_data(sorted);
-    const std::string raw = useMvt
-        ? mvt_pmtiles::encode_point_tile(schema, tile, &featureDictionary)
-        : mlt_pmtiles::encode_point_tile(schema, tile, &featureDictionary);
+    bool useMvt, int gzipLevel, bool large, bool parallel) {
+    std::vector<uint32_t> order;
+    if (large) {
+        order.resize(data.size());
+        std::iota(order.begin(), order.end(), uint32_t{0});
+        const auto less = [&](uint32_t lhs, uint32_t rhs) {
+            return std::tie(data.localY[lhs], data.localX[lhs], data.featureCodes[lhs], lhs) <
+                std::tie(data.localY[rhs], data.localX[rhs], data.featureCodes[rhs], rhs);
+        };
+        if (parallel) tbb::parallel_sort(order.begin(), order.end(), less);
+        else std::sort(order.begin(), order.end(), less);
+    } else {
+        sort_tile_rows(data);
+    }
+    const auto tile = build_point_tile_data(std::move(data));
+    std::string raw;
+    if (large) {
+        raw = useMvt
+            ? mvt_pmtiles::encode_point_tile_subset(schema, tile, order, order.size(), &featureDictionary)
+            : mlt_pmtiles::encode_point_tile_subset(schema, tile, order, order.size(), &featureDictionary);
+    } else {
+        raw = useMvt
+            ? mvt_pmtiles::encode_point_tile(schema, tile, &featureDictionary)
+            : mlt_pmtiles::encode_point_tile(schema, tile, &featureDictionary);
+    }
     pm_core::EncodedTilePayload encoded;
     encoded.tileId = pmtiles::zxy_to_tileid(zoom, static_cast<uint32_t>(tileKey.col), static_cast<uint32_t>(tileKey.row));
     encoded.z = zoom;
     encoded.x = static_cast<uint32_t>(tileKey.col);
     encoded.y = static_cast<uint32_t>(tileKey.row);
     encoded.featureCount = static_cast<uint32_t>(tile.size());
-    encoded.compressedData = pm_core::gzip_compress(raw);
+    if (raw.size() > UINT32_MAX) error("PMTiles encode: uncompressed destination tile exceeds gzip size limit");
+    encoded.compressedData = pm_core::gzip_compress(raw, gzipLevel);
     return encoded;
 }
 
-void append_row_to_epsg3857_tile_map(std::map<TileKey, AccumTileData>& tileMap,
+bool append_row_to_epsg3857_tile_map(std::map<TileKey, AccumTileData>& tileMap,
     const pm_vector::FeatureTableSchema& schema,
     double coordScale, uint8_t zoom,
     bool hasZ, size_t kCount,
@@ -1606,55 +1733,14 @@ void append_row_to_epsg3857_tile_map(std::map<TileKey, AccumTileData>& tileMap,
     localY = std::clamp(localY, 0, static_cast<int32_t>(schema.extent) - 1);
 
     auto it = tileMap.find(tileKey);
-    if (it == tileMap.end()) {
+    const bool inserted = it == tileMap.end();
+    if (inserted) {
         it = tileMap.emplace(tileKey, AccumTileData(kCount, hasZ, extColumnPlans)).first;
     }
     it->second.append(localX, localY, featureIdx, z, countValue,
         ks, ps, encodeProbMin, encodeProbEps, probBlockSizes, extValues);
     ++totalRecordCount;
-}
-
-std::vector<pm_core::EncodedTilePayload> encode_epsg3857_tile_map(
-    std::map<TileKey, AccumTileData>& tileMap, uint8_t zoom,
-    const pm_vector::FeatureTableSchema& schema,
-    const pm_vector::GlobalStringDictionary& featureDictionary,
-    int32_t threads,
-    bool useMvt) {
-    std::vector<OutputTileInfo> outputTiles;
-    outputTiles.reserve(tileMap.size());
-    for (auto& kv : tileMap) {
-        OutputTileInfo info;
-        info.sourceKey = kv.first;
-        info.z = zoom;
-        info.x = static_cast<uint32_t>(kv.first.col);
-        info.y = static_cast<uint32_t>(kv.first.row);
-        info.tileId = pmtiles::zxy_to_tileid(info.z, info.x, info.y);
-        info.data = &kv.second;
-        outputTiles.push_back(info);
-    }
-
-    std::vector<pm_core::EncodedTilePayload> encodedTiles(outputTiles.size());
-    if (threads > 1 && outputTiles.size() > 1) {
-        tbb::global_control gc(tbb::global_control::max_allowed_parallelism,
-            static_cast<size_t>(threads));
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, outputTiles.size()),
-            [&](const tbb::blocked_range<size_t>& range) {
-                for (size_t i = range.begin(); i != range.end(); ++i) {
-                    const auto& outTile = outputTiles[i];
-                    encodedTiles[i] = encode_accum_tile_payload(
-                        TileKey{static_cast<int32_t>(outTile.y), static_cast<int32_t>(outTile.x)},
-                        outTile.z, schema, *outTile.data, featureDictionary, useMvt);
-                }
-            });
-    } else {
-        for (size_t i = 0; i < outputTiles.size(); ++i) {
-            const auto& outTile = outputTiles[i];
-            encodedTiles[i] = encode_accum_tile_payload(
-                TileKey{static_cast<int32_t>(outTile.y), static_cast<int32_t>(outTile.x)},
-                outTile.z, schema, *outTile.data, featureDictionary, useMvt);
-        }
-    }
-    return encodedTiles;
+    return inserted;
 }
 
 nlohmann::json build_factor_model_metadata(
@@ -1760,747 +1846,496 @@ std::vector<uint32_t> factor_counts_from_sources(const std::vector<TileOperator*
     return out;
 }
 
-void write_single_layer_pmtiles_archive(const std::string& outFile,
+std::string point_bin_layer_name(const std::string& outPrefix, int32_t bin) {
+    return basename(outPrefix + "_bin" + std::to_string(bin));
+}
+
+template<class Read, class Emit>
+size_t group_point_fragments(Read read, Emit emit) {
+    PointEncodeJob job;
+    size_t count = 0;
+    SpillFragment fragment;
+    for (uint64_t index = 0; read(fragment); ++index) {
+        if (!job.fragments || !(job.key == fragment.key)) {
+            if (job.fragments) {
+                emit(job);
+                ++count;
+            }
+            job = {fragment.key, index};
+        }
+        ++job.fragments;
+        job.bytes = tile_memory_add(job.bytes, fragment.bytes);
+        job.rows += fragment.rows;
+    }
+    if (job.fragments) {
+        emit(job);
+        ++count;
+    }
+    return count;
+}
+
+class PointPmtilesProgress {
+public:
+    PointPmtilesProgress(const char* phase, const char* unit, size_t total,
+        std::optional<uint64_t> totalRows = std::nullopt, bool showJobPercentage = false)
+        : phase_(phase), unit_(unit), total_(total), totalRows_(totalRows),
+          showJobPercentage_(showJobPercentage) {
+        if (totalRows_) {
+            notice("%s: starting %zu %s (%" PRIu64 " indexed rows)", phase_, total_, unit_, *totalRows_);
+        } else {
+            notice("%s: starting %zu %s", phase_, total_, unit_);
+        }
+        reporter_ = std::thread([this] {
+            std::unique_lock<std::mutex> lock(mutex_);
+            while (!changed_.wait_for(lock, std::chrono::seconds(30), [this] { return stopped_; })) {
+                lock.unlock();
+                report(false);
+                lock.lock();
+            }
+        });
+    }
+
+    ~PointPmtilesProgress() { stop(); }
+
+    void startJob() {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        ++active_;
+    }
+
+    void addScannedRows(uint64_t rows) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        rows_ += rows;
+    }
+
+    void completeJob() {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        --active_;
+        ++completed_;
+    }
+
+    void finish() {
+        stop();
+        report(true);
+    }
+
+private:
+    void stop() {
+        if (!reporter_.joinable()) return;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            stopped_ = true;
+        }
+        changed_.notify_one();
+        reporter_.join();
+    }
+
+    void report(bool complete) const {
+        const char* status = complete ? "complete" : "progress";
+        size_t completed, active;
+        uint64_t rows;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            completed = completed_;
+            active = active_;
+            rows = rows_;
+        }
+        const auto duration = std::chrono::steady_clock::now() - started_;
+        char elapsed[32];
+        if (complete) {
+            std::snprintf(elapsed, sizeof(elapsed), "%.1f s", std::chrono::duration<double>(duration).count());
+        } else {
+            const auto seconds = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(duration).count());
+            if (seconds >= 3600) {
+                std::snprintf(elapsed, sizeof(elapsed), "%" PRIu64 ":%02" PRIu64 ":%02" PRIu64,
+                    seconds / 3600, seconds / 60 % 60, seconds % 60);
+            } else {
+                std::snprintf(elapsed, sizeof(elapsed), "%" PRIu64 ":%02" PRIu64, seconds / 60, seconds % 60);
+            }
+        }
+        if (totalRows_ && !complete) {
+            const double percent = *totalRows_ > 0 ? 100.0 * rows / *totalRows_ : 0.0;
+            notice("%s: %s, %zu/%zu %s completed, %.2f%% of %.1fM rows scanned, %zu active, %s elapsed",
+                phase_, status, completed, total_, unit_, percent, *totalRows_ / 1e6, active, elapsed);
+        } else if (totalRows_) {
+            notice("%s: %s, %zu/%zu %s completed, %" PRIu64 "/%" PRIu64
+                " rows scanned, %zu active, %s elapsed",
+                phase_, status, completed, total_, unit_, rows, *totalRows_, active, elapsed);
+        } else if (showJobPercentage_ && !complete) {
+            const double percent = total_ > 0 ? 100.0 * completed / total_ : 0.0;
+            char total[32];
+            if (total_ >= 1000000) {
+                std::snprintf(total, sizeof(total), "%.1fM", total_ / 1e6);
+            } else if (total_ >= 1000) {
+                std::snprintf(total, sizeof(total), "%.1fK", total_ / 1e3);
+            } else {
+                std::snprintf(total, sizeof(total), "%zu", total_);
+            }
+            notice("%s: %s, %.2f%% of %s %s completed, %zu active, %s elapsed",
+                phase_, status, percent, total, unit_, active, elapsed);
+        } else {
+            notice("%s: %s, %zu/%zu %s completed, %zu active, %s elapsed",
+                phase_, status, completed, total_, unit_, active, elapsed);
+        }
+    }
+
+    const char* phase_;
+    const char* unit_;
+    size_t total_;
+    std::optional<uint64_t> totalRows_;
+    bool showJobPercentage_;
+    const std::chrono::steady_clock::time_point started_ = std::chrono::steady_clock::now();
+    mutable std::mutex mutex_;
+    std::condition_variable changed_;
+    bool stopped_ = false;
+    size_t active_ = 0;
+    size_t completed_ = 0;
+    uint64_t rows_ = 0;
+    std::thread reporter_;
+};
+
+uint64_t indexed_query_rows(const TileReader& reader, const std::vector<TileKey>& tiles) {
+    return std::accumulate(tiles.begin(), tiles.end(), uint64_t{0},
+        [&](uint64_t rows, const TileKey& tile) { return rows + reader.getTileRecordCount(tile); });
+}
+
+template<class Estimate, class Scan>
+PointPmtilesResult run_point_pmtiles_pipeline(size_t count, const char* scanUnit, uint64_t indexedRows,
+    int threads, uint64_t maxRamBytes,
+    const std::filesystem::path& tempDir, const std::string& outPrefix, size_t kCount, bool hasZ,
     const pm_vector::FeatureTableSchema& schema,
-    std::vector<pm_core::EncodedTilePayload> encodedTiles,
-    uint64_t totalRecordCount, double coordScale,
-    size_t featureDictionarySize, uint8_t outputZoom,
-    double geoMinX, double geoMinY, double geoMaxX, double geoMaxY,
-    const std::string& generator,
-    const nlohmann::json& extraMetadata) {
+    const pm_vector::GlobalStringDictionary& dictionary, const std::vector<ExtColumnPlan>& extColumns,
+    const TileOperator::MltPmtilesOptions& options, Estimate estimate, Scan scan) {
+    const auto zoom = static_cast<uint8_t>(options.zoom);
+    TileWorkScheduler scheduler(threads, maxRamBytes);
+    PointPmtilesResult result;
+    PointPmtilesProgress scanProgress("PMTiles scan", scanUnit, count, indexedRows);
+    result.scratch = std::make_unique<ScopedTempDir>(tempDir);
+    result.blobFile = (result.scratch->path / "encoded.tiles").string();
+    result.ramTarget = maxRamBytes;
+
+    const auto metadataCapacity = [&](size_t recordSize) {
+        return std::clamp<uint64_t>(maxRamBytes / 64 / recordSize, 1, 65536);
+    };
+    std::optional<FixedRecordSorter<SpillFragment, SpillFragmentLess>> fragmentSorter;
+    if (maxRamBytes) {
+        fragmentSorter.emplace(result.scratch->path / "fragments", metadataCapacity(sizeof(SpillFragment)),
+            SpillFragmentLess{});
+    }
+    std::mutex fragmentMutex;
+
+    const uint64_t batchBytes = maxRamBytes
+        ? std::clamp<uint64_t>(maxRamBytes / (16 * scheduler.slots()), 64 << 10, 64 << 20)
+        : (64 << 20);
+    std::vector<PmtilesSpillShard> shards(std::min(count, scheduler.slots()));
+    for (size_t slot = 0; slot < shards.size(); ++slot) {
+        const auto path = result.scratch->path / ("rows." + std::to_string(slot));
+        shards[slot].fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (shards[slot].fd < 0) error("%s: cannot open spill file %s", __func__, path.c_str());
+    }
+    std::mutex resultMutex;
+    scheduler.run(count, "PMTiles scan", [&](size_t index) {
+        return tile_memory_add(estimate(index), batchBytes * 4 * scheduler.slots());
+    }, [&](size_t index, size_t slot) {
+        scanProgress.startJob();
+        auto& shard = shards[slot];
+        const auto runBatch = [&](const auto& process) {
+            AnnotatePmtilesState state;
+            std::unordered_set<std::string> missingFeatures, missingBins;
+            state.batchBytes = batchBytes;
+            state.missingBinFeatures = &missingBins;
+            state.flush = [&](AnnotatePmtilesState& batch) {
+                std::vector<SpillFragment> spillRefs;
+                auto writeTiles = [&](const auto& map, int32_t bin) {
+                    for (const auto& kv : map) {
+                        auto bytes = serialize_accum_tile_data(kv.second);
+                        if (!write_all(shard.fd, bytes.data(), bytes.size())) {
+                            error("PMTiles scan: cannot write spill fragment");
+                        }
+                        auto& refs = fragmentSorter ? spillRefs : shard.fragments;
+                        refs.push_back({{bin, kv.first}, slot, shard.offset,
+                            bytes.size(), static_cast<uint32_t>(kv.second.size())});
+                        shard.offset += bytes.size();
+                    }
+                };
+                {
+                    const std::lock_guard<std::mutex> lock(shard.mutex);
+                    writeTiles(batch.allTileMap, -1);
+                    for (const auto& bin : batch.binTileMaps) writeTiles(bin.second, bin.first);
+                }
+                batch.allTileMap.clear();
+                batch.binTileMaps.clear();
+                batch.pendingBytes = 0;
+                if (!spillRefs.empty()) {
+                    const std::lock_guard<std::mutex> lock(fragmentMutex);
+                    for (const auto& ref : spillRefs) fragmentSorter->append(ref);
+                }
+            };
+            scanProgress.addScannedRows(process(state, missingFeatures));
+            state.flush(state);
+            const std::lock_guard<std::mutex> lock(resultMutex);
+            result.totalRecordCount += state.allMoleculesCount;
+            result.geoMinX = std::min(result.geoMinX, state.geoMinX);
+            result.geoMinY = std::min(result.geoMinY, state.geoMinY);
+            result.geoMaxX = std::max(result.geoMaxX, state.geoMaxX);
+            result.geoMaxY = std::max(result.geoMaxY, state.geoMaxY);
+            for (const auto& kv : state.binMoleculeCounts) result.binRecordCounts[kv.first] += kv.second;
+            result.missingPackagingFeatures.merge(missingFeatures);
+            result.missingBinFeatures.merge(missingBins);
+        };
+        scan(index, runBatch, result.scratch->path);
+        scanProgress.completeJob();
+    });
+    scanProgress.finish();
+
+    std::vector<SpillFragment> fragments;
+    std::vector<PointEncodeJob> largeJobs, smallJobs;
+    std::unique_ptr<RandomAccessFile> fragmentFile;
+    std::ifstream largeInput, smallInput;
+    std::optional<FixedRecordSorter<PointArchiveRef, PointArchiveRefLess>> archiveSorter;
+    size_t nJobs;
+    if (fragmentSorter) {
+        const auto path = fragmentSorter->finish();
+        fragmentSorter.reset();
+        fragmentFile = std::make_unique<RandomAccessFile>(path);
+        std::ifstream in(path, std::ios::binary);
+        const auto smallJobsPath = result.scratch->path / "encode.small";
+        std::ofstream out(smallJobsPath, std::ios::binary);
+        if (!in || !out) error("PMTiles encode: cannot open job index files");
+        FixedRecordSorter<PointEncodeJob, PointEncodeJobCostOrder> largeSorter(
+            result.scratch->path / "encode.large", metadataCapacity(sizeof(PointEncodeJob)),
+            PointEncodeJobCostOrder{});
+        int32_t lastBin = -1;
+        nJobs = group_point_fragments(
+            [&](SpillFragment& fragment) { return read_fixed_record(in, fragment); },
+            [&](const PointEncodeJob& job) {
+                if (job.key.binId >= 0 && job.key.binId != lastBin) ++result.archiveCount;
+                lastBin = job.key.binId;
+                if (job.large()) largeSorter.append(job);
+                else out.write(reinterpret_cast<const char*>(&job), sizeof(job));
+            });
+        out.close();
+        if (!out) error("PMTiles encode: cannot write job index");
+        largeInput.open(largeSorter.finish(), std::ios::binary);
+        smallInput.open(smallJobsPath, std::ios::binary);
+        if (!largeInput || !smallInput) error("PMTiles encode: cannot open job index");
+        archiveSorter.emplace(result.scratch->path / "archives",
+            metadataCapacity(sizeof(PointArchiveRef)), PointArchiveRefLess{});
+    } else {
+        size_t fragmentCount = 0;
+        for (const auto& shard : shards) fragmentCount += shard.fragments.size();
+        fragments.reserve(fragmentCount);
+        for (auto& shard : shards) {
+            fragments.insert(fragments.end(), shard.fragments.begin(), shard.fragments.end());
+            std::vector<SpillFragment>().swap(shard.fragments);
+        }
+        std::sort(fragments.begin(), fragments.end(), SpillFragmentLess{});
+        size_t next = 0;
+        nJobs = group_point_fragments([&](SpillFragment& fragment) {
+            if (next == fragments.size()) return false;
+            fragment = fragments[next++];
+            return true;
+        }, [&](const PointEncodeJob& job) {
+            (job.large() ? largeJobs : smallJobs).push_back(job);
+        });
+        std::sort(largeJobs.begin(), largeJobs.end(), PointEncodeJobCostOrder{});
+    }
+
+    const std::string encodeUnit = "zoom " + std::to_string(zoom) + " tile payloads";
+    PointPmtilesProgress encodeProgress("PMTiles encode", encodeUnit.c_str(), nJobs,
+        std::nullopt, /*showJobPercentage=*/true);
+    std::ofstream blob(result.blobFile, std::ios::binary | std::ios::trunc);
+    if (!blob) error("%s: cannot open encoded tile store %s", __func__, result.blobFile.c_str());
+    uint64_t blobOffset = 0;
+    const size_t waveLimit = std::min<size_t>(8, scheduler.slots());
+    const uint64_t waveAllowance = maxRamBytes
+        ? std::min<uint64_t>(64 << 20, maxRamBytes / 8 / scheduler.slots())
+        : (64 << 20);
+    const size_t stringColumns = std::count_if(extColumns.begin(), extColumns.end(),
+        [](const ExtColumnPlan& col) { return col.type == pm_vector::ScalarType::STRING; });
+    const auto fragmentCharge = [&](const SpillFragment& part) {
+        // Charge the serialized and decoded buffers, string objects and
+        // allocations, and the decoded column containers.
+        return tile_memory_bytes(2.0L * part.bytes +
+            static_cast<long double>(part.rows) * stringColumns * (sizeof(std::string) + 32) +
+            sizeof(AccumTileData) + 256.0L * (kCount + extColumns.size()));
+    };
+    const auto encode = [&](const PointEncodeJob& job, uint64_t assemblyAllowance) {
+        encodeProgress.startJob();
+        const auto& key = job.key;
+        if (job.rows > UINT32_MAX) error("PMTiles encode: too many records in destination tile");
+        AccumTileData merged(kCount, hasZ, extColumns);
+        merged.reserve(job.rows);
+        const auto decode = [&](const SpillFragment& part, std::vector<char>& bytes) {
+            bytes.resize(part.bytes);
+            if (!read_exact_at(shards[part.shard].fd, part.offset, bytes.data(), bytes.size())) {
+                error("PMTiles encode: cannot read spill fragment");
+            }
+            auto decoded = deserialize_accum_tile_data(bytes, kCount, hasZ, extColumns);
+            if (decoded.size() != part.rows) error("PMTiles encode: spill fragment row count mismatch");
+            return decoded;
+        };
+        std::vector<char> serialBytes;
+        const auto appendSerial = [&](const SpillFragment& part) {
+            auto decoded = decode(part, serialBytes);
+            merged.appendFragments(&decoded, 1, false);
+        };
+        std::array<SpillFragment, 8> wave;
+        size_t waveSize = 0;
+        uint64_t waveBytes = 0;
+        const auto flushWave = [&] {
+            if (waveSize == 0) return;
+            if (waveSize == 1) {
+                appendSerial(wave[0]);
+                std::vector<char>().swap(serialBytes);
+            } else {
+                std::vector<AccumTileData> decoded(waveSize);
+                tbb::parallel_for(size_t{0}, waveSize, [&](size_t i) {
+                    std::vector<char> bytes;
+                    decoded[i] = decode(wave[i], bytes);
+                });
+                merged.appendFragments(decoded.data(), decoded.size(), true);
+            }
+            waveSize = 0;
+            waveBytes = 0;
+        };
+        const auto append = [&](const SpillFragment& part) {
+            if (assemblyAllowance == 0) {
+                appendSerial(part);
+                return;
+            }
+            const uint64_t charge = fragmentCharge(part);
+            if (waveSize == waveLimit || charge > assemblyAllowance - waveBytes) flushWave();
+            if (charge > assemblyAllowance) {
+                appendSerial(part);
+                std::vector<char>().swap(serialBytes);
+            } else {
+                wave[waveSize++] = part;
+                waveBytes += charge;
+            }
+        };
+        if (fragmentFile) {
+            // The fragment stream is sorted by tile. Read small blocks of
+            // references so even one large tile needs no in-memory index.
+            std::array<SpillFragment, 128> refs;
+            for (uint64_t i = 0; i < job.fragments;) {
+                const size_t count = std::min<uint64_t>(refs.size(), job.fragments - i);
+                fragmentFile->read_into((job.first + i) * sizeof(SpillFragment),
+                    refs.data(), count * sizeof(SpillFragment));
+                for (size_t j = 0; j < count; ++j) append(refs[j]);
+                i += count;
+            }
+        } else {
+            for (uint64_t i = 0; i < job.fragments; ++i) append(fragments[job.first + i]);
+        }
+        flushWave();
+        if (merged.size() != job.rows) error("PMTiles encode: destination tile row count mismatch");
+        std::vector<char>().swap(serialBytes);
+        auto layer = schema;
+        if (key.binId >= 0) layer.layerName = point_bin_layer_name(outPrefix, key.binId);
+        auto encoded = encode_accum_tile_payload(key.tile, zoom, layer, std::move(merged), dictionary,
+            options.write_mvt_pmtiles, options.gzipLevel, job.large(), scheduler.slots() > 1);
+        if (encoded.compressedData.size() > UINT32_MAX) {
+            error("PMTiles encode: compressed destination tile exceeds archive size limit");
+        }
+        const uint32_t length = static_cast<uint32_t>(encoded.compressedData.size());
+        {
+            const std::lock_guard<std::mutex> lock(resultMutex);
+            blob.write(encoded.compressedData.data(), length);
+            if (!blob) error("PMTiles encode: failed writing encoded tile store");
+            const pm_core::StoredTilePayloadRef ref{encoded.tileId, encoded.z, encoded.x, encoded.y,
+                encoded.featureCount, blobOffset, length};
+            if (archiveSorter) archiveSorter->append({key.binId, ref});
+            else result.archives[key.binId].push_back(ref);
+            blobOffset += length;
+        }
+        encodeProgress.completeJob();
+    };
+    PointEncodeQueue large(largeJobs, largeInput, 2 * scheduler.slots());
+    PointEncodeQueue small(smallJobs, smallInput, 2 * scheduler.slots());
+    const double memoryWait = run_point_encode_jobs(scheduler, nJobs, waveAllowance, large, small, encode);
+    blob.close();
+    if (!blob) error("%s: failed closing encoded tile store", __func__);
+    if (archiveSorter) result.archiveRefsFile = archiveSorter->finish();
+    encodeProgress.finish();
+    if (maxRamBytes) notice("PMTiles encode: waited %.2f s for RAM admission", memoryWait);
+    return result;
+}
+
+void write_point_pmtiles_archives(PointPmtilesResult& result, const std::string& outPrefix,
+    const pm_vector::FeatureTableSchema& schema, const GeneBinInfo* bins,
+    const TileOperator::MltPmtilesOptions& mltOptions, size_t dictionarySize,
+    const std::string& generator, const nlohmann::json& factorMetadata) {
     pm_vector::SingleLayerVectorPmtilesOptions options;
     options.schema = schema;
     options.geometryType = pm_vector::VectorGeometryType::Point;
-    options.tileType = generator.find("--write-mvt-pmtiles") != std::string::npos
-        ? pmtiles::TILETYPE_MVT : pmtiles::TILETYPE_MLT;
-    options.totalRecordCount = totalRecordCount;
-    options.coordScale = coordScale;
-    options.featureDictionarySize = featureDictionarySize;
-    options.outputZoom = outputZoom;
-    options.geoMinX = geoMinX;
-    options.geoMinY = geoMinY;
-    options.geoMaxX = geoMaxX;
-    options.geoMaxY = geoMaxY;
+    options.tileType = mltOptions.write_mvt_pmtiles ? pmtiles::TILETYPE_MVT : pmtiles::TILETYPE_MLT;
+    options.totalRecordCount = result.totalRecordCount;
+    options.coordScale = mltOptions.coordScale;
+    options.featureDictionarySize = dictionarySize;
+    options.outputZoom = static_cast<uint8_t>(mltOptions.zoom);
+    options.geoMinX = result.geoMinX;
+    options.geoMinY = result.geoMinY;
+    options.geoMaxX = result.geoMaxX;
+    options.geoMaxY = result.geoMaxY;
     options.generator = generator;
-    options.description = options.tileType == pmtiles::TILETYPE_MVT
+    options.description = mltOptions.write_mvt_pmtiles
         ? "Generated PMTiles by punkst for MVT points"
         : "Generated PMTiles by punkst for MLT points";
-    options.extraMetadata = extraMetadata;
-    pm_vector::write_single_layer_vector_pmtiles_archive(outFile, std::move(encodedTiles), options);
-}
-
-GeoTileRect source_tile_rect_epsg3857(const TileKey& sourceKey, int32_t sourceTileSize, double coordScale) {
-    if (coordScale <= 0.0) {coordScale = 1.0;}
-    const double x0 = static_cast<double>(sourceKey.col) * static_cast<double>(sourceTileSize) * coordScale;
-    const double x1 = static_cast<double>(sourceKey.col + 1) * static_cast<double>(sourceTileSize) * coordScale;
-    const double y0 = static_cast<double>(sourceKey.row) * static_cast<double>(sourceTileSize) * coordScale;
-    const double y1 = static_cast<double>(sourceKey.row + 1) * static_cast<double>(sourceTileSize) * coordScale;
-    GeoTileRect rect;
-    rect.xmin = std::min(x0, x1);
-    rect.xmax = std::max(x0, x1);
-    rect.ymin = std::min(y0, y1);
-    rect.ymax = std::max(y0, y1);
-    return rect;
-}
-
-GeoTileRect destination_tile_rect_epsg3857(const TileKey& tileKey, uint8_t zoom) {
-    double x0 = 0.0;
-    double y0 = 0.0;
-    double x1 = 0.0;
-    double y1 = 0.0;
-    pm_core::tilecoord_to_epsg3857(tileKey.col, tileKey.row, 0.0, 0.0, zoom, x0, y0);
-    pm_core::tilecoord_to_epsg3857(tileKey.col, tileKey.row, 256.0, 256.0, zoom, x1, y1);
-    GeoTileRect rect;
-    rect.xmin = std::min(x0, x1);
-    rect.xmax = std::max(x0, x1);
-    rect.ymin = std::min(y0, y1);
-    rect.ymax = std::max(y0, y1);
-    return rect;
-}
-
-bool is_interior_destination_tile(const TileKey& tileKey, const GeoTileRect& sourceRect, uint8_t zoom) {
-    const GeoTileRect dst = destination_tile_rect_epsg3857(tileKey, zoom);
-    const double tol = std::max(1e-6, pm_core::epsg3857_scale_factor(zoom));
-    return dst.xmin > sourceRect.xmin + tol &&
-           dst.xmax < sourceRect.xmax - tol &&
-           dst.ymin > sourceRect.ymin + tol &&
-           dst.ymax < sourceRect.ymax - tol;
-}
-
-void close_spill_shard(WorkerSpillShard& shard) {
-    if (shard.fdData >= 0) {
-        ::close(shard.fdData);
-        shard.fdData = -1;
+    options.extraMetadata = factorMetadata;
+    const std::string allOutFile = outPrefix + (bins != nullptr ? "_all" : "") + ".pmtiles";
+    const bool spilled = !result.archiveRefsFile.empty();
+    if (!spilled) {
+        result.archives.try_emplace(-1);
+        result.archiveCount = bins ? result.archives.size() : 1;
     }
-}
-
-void spill_accum_tile(WorkerSpillShard& shard, const TileKey& tileKey, const AccumTileData& tile,
-    int32_t binId = -1) {
-    std::vector<char> bytes = serialize_accum_tile_data(tile);
-    if (!bytes.empty() && !write_all(shard.fdData, bytes.data(), bytes.size())) {
-        error("%s: failed writing spill shard %s", __func__, shard.dataPath.c_str());
-    }
-    SpillFragmentIndex idx;
-    idx.binId = binId;
-    idx.tile = tileKey;
-    idx.dataOffset = shard.dataSize;
-    idx.dataBytes = bytes.size();
-    idx.rowCount = static_cast<uint32_t>(tile.size());
-    shard.dataSize += idx.dataBytes;
-    shard.fragments.push_back(idx);
-}
-
-std::vector<pm_core::EncodedTilePayload> run_epsg3857_parallel_pipeline(
-    const std::string& dataFile, const std::vector<TileInfo>& blocks,
-    const IndexHeader& formatInfo, bool hasZ,
-    int32_t kValueCount, int32_t threadCount,
-    const std::filesystem::path& tempDir,
-    const std::vector<uint32_t>& probBlockSizes,
-    const std::function<void(std::ifstream&, float&, float&, float&, uint32_t&, std::vector<int32_t>&, std::vector<float>&)>& readRecord,
-    const pm_vector::FeatureTableSchema& schema,
-    const pm_vector::GlobalStringDictionary& featureDictionary,
-    const std::vector<std::string>& featureNames,
-    double coordScale, double encodeProbMin, double encodeProbEps, uint8_t zoom,
-    bool useMvt,
-    uint64_t& totalRecordCount,
-    double& geoMinX, double& geoMinY, double& geoMaxX, double& geoMaxY) {
-    if (formatInfo.tileSize <= 0) {
-        error("%s: input tile size must be positive", __func__);
-    }
-
-    // Set up worker threads and spill shards
-    const size_t workerCount = static_cast<size_t>(std::max(1, threadCount));
-    std::vector<std::thread> workers;
-    workers.reserve(workerCount);
-    ScopedTempDir tmpDirScope(tempDir.empty() ? std::filesystem::temp_directory_path() : tempDir);
-    std::vector<WorkerScanResult> workerResults(workerCount);
-    for (size_t i = 0; i < workerCount; ++i) {
-        auto& spill = workerResults[i].spill;
-        spill.dataPath = (tmpDirScope.path / ("worker." + std::to_string(i) + ".mltspill.dat")).string();
-        spill.fdData = ::open(spill.dataPath.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
-        if (spill.fdData < 0) {
-            error("%s: failed opening spill shard %s", __func__, spill.dataPath.c_str());
+    PointPmtilesProgress writeProgress("PMTiles write", "archives", result.archiveCount);
+    const auto writeArchive = [&](int32_t bin, std::vector<pm_core::StoredTilePayloadRef> tiles) {
+        writeProgress.startJob();
+        std::string filename = allOutFile;
+        if (bin >= 0) {
+            options.schema.layerName = point_bin_layer_name(outPrefix, bin);
+            options.totalRecordCount = result.binRecordCounts.at(bin);
+            filename = outPrefix + "_bin" + std::to_string(bin) + ".pmtiles";
         }
-    }
-
-    std::atomic<size_t> nextBlock{0};
-    for (size_t workerId = 0; workerId < workerCount; ++workerId) {
-        workers.emplace_back([&, workerId]() { // Worker thread function
-            auto& result = workerResults[workerId];
-            std::ifstream dataStream(dataFile, std::ios::binary);
-            if (!dataStream.is_open()) {
-                error("%s: cannot open binary input %s", __func__, dataFile.c_str());
+        if (mltOptions.verbose) {
+            notice("PMTiles write: writing %zu tiles to %s", tiles.size(), filename.c_str());
+        }
+        pm_vector::write_single_layer_vector_pmtiles_archive_from_blob(filename, result.blobFile,
+            std::move(tiles), options);
+        writeProgress.completeJob();
+    };
+    if (spilled) {
+        std::ifstream in(result.archiveRefsFile, std::ios::binary);
+        if (!in) error("PMTiles write: cannot open archive reference index");
+        const uint64_t maxIndexTiles = result.ramTarget / 256;
+        PointArchiveRef ref;
+        int32_t bin = -1;
+        std::vector<pm_core::StoredTilePayloadRef> tiles;
+        while (read_fixed_record(in, ref)) {
+            if (ref.binId != bin) {
+                writeArchive(bin, std::move(tiles));
+                tiles.clear();
+                bin = ref.binId;
             }
-
-            for (;;) {
-                // get one input tile
-                const size_t blockIdx = nextBlock.fetch_add(1, std::memory_order_relaxed);
-                if (blockIdx >= blocks.size()) {
-                    break;
-                }
-                const auto& blk = blocks[blockIdx];
-                const uint64_t len = blk.idx.ed - blk.idx.st;
-                if (len == 0) {
-                    continue;
-                }
-                if (formatInfo.recordSize == 0 || (len % formatInfo.recordSize) != 0) { // orrupted input
-                    error("%s: block length %" PRIu64 " is inconsistent with record size %u", __func__, len, formatInfo.recordSize);
-                }
-                dataStream.clear();
-                dataStream.seekg(static_cast<std::streamoff>(blk.idx.st));
-                const uint64_t nRecords = len / formatInfo.recordSize;
-                const TileKey sourceKey{blk.row, blk.col};
-                const GeoTileRect sourceRect = source_tile_rect_epsg3857(sourceKey, formatInfo.tileSize, coordScale);
-
-                std::unordered_map<TileKey, AccumTileData, TileKeyHash> localTiles; // fully contained within the source tile
-                localTiles.reserve(64);
-                for (uint64_t i = 0; i < nRecords; ++i) {
-                    float x = 0.0f;
-                    float y = 0.0f;
-                    float z = 0.0f;
-                    uint32_t featureIdx = 0;
-                    std::vector<int32_t> ks;
-                    std::vector<float> ps;
-                    readRecord(dataStream, x, y, z, featureIdx, ks, ps);
-
-                    if (featureIdx >= featureNames.size()) {
-                        error("%s: feature index %u is out of range for dictionary size %zu",
-                            __func__, featureIdx, featureNames.size());
-                    }
-                    double scaledX, scaledY;
-                    if (coordScale > 0) {
-                        scaledX = static_cast<double>(x) * coordScale;
-                        scaledY = static_cast<double>(y) * coordScale;
-                    } else {
-                        scaledX = static_cast<double>(x);
-                        scaledY = static_cast<double>(y);
-                    }
-                    result.geoMinX = std::min(result.geoMinX, scaledX);
-                    result.geoMinY = std::min(result.geoMinY, scaledY);
-                    result.geoMaxX = std::max(result.geoMaxX, scaledX);
-                    result.geoMaxY = std::max(result.geoMaxY, scaledY);
-
-                    int64_t tx = 0;
-                    int64_t ty = 0;
-                    double tileLocalX = 0.0;
-                    double tileLocalY = 0.0;
-                    pm_core::epsg3857_to_tilecoord(scaledX, scaledY, zoom, tx, ty, tileLocalX, tileLocalY);
-                    if (tx < std::numeric_limits<int32_t>::min() || tx > std::numeric_limits<int32_t>::max() ||
-                        ty < std::numeric_limits<int32_t>::min() || ty > std::numeric_limits<int32_t>::max()) {
-                        error("%s: output tile coordinate is out of int32 range", __func__);
-                    }
-                    TileKey tileKey{static_cast<int32_t>(ty), static_cast<int32_t>(tx)};
-                    int32_t localX = static_cast<int32_t>(std::llround(tileLocalX * static_cast<double>(schema.extent) / 256.0));
-                    int32_t localY = static_cast<int32_t>(std::llround(tileLocalY * static_cast<double>(schema.extent) / 256.0));
-                    localX = std::clamp(localX, 0, static_cast<int32_t>(schema.extent) - 1);
-                    localY = std::clamp(localY, 0, static_cast<int32_t>(schema.extent) - 1);
-
-                    auto it = localTiles.find(tileKey);
-                    if (it == localTiles.end()) {
-                        it = localTiles.emplace(tileKey, AccumTileData(static_cast<size_t>(kValueCount), hasZ)).first;
-                    }
-                    it->second.append(localX, localY, featureIdx, z, 1, ks, ps,
-                        encodeProbMin, encodeProbEps, probBlockSizes);
-                    ++result.totalRecordCount;
-                }
-
-                for (const auto& kv : localTiles) {
-                    if (is_interior_destination_tile(kv.first, sourceRect, zoom)) {
-                        result.completedTiles.push_back(
-                            encode_accum_tile_payload(kv.first, zoom, schema, kv.second, featureDictionary, useMvt));
-                    } else {
-                        spill_accum_tile(result.spill, kv.first, kv.second);
-                    }
-                }
+            if (tiles.size() == maxIndexTiles) {
+                warning("PMTiles write: archive index for %s may exceed the RAM target",
+                    bin < 0 ? allOutFile.c_str() : point_bin_layer_name(outPrefix, bin).c_str());
             }
-
-            close_spill_shard(result.spill);
-        });
-    }
-    for (auto& worker : workers) {
-        worker.join();
-    }
-
-    totalRecordCount = 0;
-    geoMinX = std::numeric_limits<double>::infinity();
-    geoMinY = std::numeric_limits<double>::infinity();
-    geoMaxX = -std::numeric_limits<double>::infinity();
-    geoMaxY = -std::numeric_limits<double>::infinity();
-
-    std::vector<pm_core::EncodedTilePayload> encodedTiles;
-    for (const auto& worker : workerResults) {
-        totalRecordCount += worker.totalRecordCount;
-        geoMinX = std::min(geoMinX, worker.geoMinX);
-        geoMinY = std::min(geoMinY, worker.geoMinY);
-        geoMaxX = std::max(geoMaxX, worker.geoMaxX);
-        geoMaxY = std::max(geoMaxY, worker.geoMaxY);
-        encodedTiles.insert(encodedTiles.end(), worker.completedTiles.begin(), worker.completedTiles.end());
-    }
-
-    std::map<TileKey, std::vector<SpillFragmentRef>> groupedFragments;
-    for (size_t shardId = 0; shardId < workerResults.size(); ++shardId) {
-        for (const auto& fragment : workerResults[shardId].spill.fragments) {
-            groupedFragments[fragment.tile].push_back(
-                SpillFragmentRef{-1, shardId, fragment.dataOffset, fragment.dataBytes, fragment.rowCount});
+            tiles.push_back(ref.payload);
         }
-    }
-    if (groupedFragments.empty()) {
-        return encodedTiles;
-    }
-
-    std::vector<std::pair<TileKey, std::vector<SpillFragmentRef>>> mergeTasks;
-    mergeTasks.reserve(groupedFragments.size());
-    for (auto& kv : groupedFragments) {
-        mergeTasks.emplace_back(kv.first, std::move(kv.second));
+        writeArchive(bin, std::move(tiles));
+    } else {
+        for (auto& [bin, tiles] : result.archives) writeArchive(bin, std::move(tiles));
     }
 
-    std::vector<std::vector<pm_core::EncodedTilePayload>> mergeOutputs(workerCount);
-    std::atomic<size_t> nextTask{0};
-    workers.clear();
-    workers.reserve(workerCount);
-    for (size_t workerId = 0; workerId < workerCount; ++workerId) {
-        workers.emplace_back([&, workerId]() {
-            std::vector<std::ifstream> spillStreams(workerResults.size());
-            for (size_t shardId = 0; shardId < workerResults.size(); ++shardId) {
-                if (!workerResults[shardId].spill.fragments.empty()) {
-                    spillStreams[shardId].open(workerResults[shardId].spill.dataPath, std::ios::binary);
-                    if (!spillStreams[shardId].is_open()) {
-                        error("%s: failed opening spill shard %s", __func__, workerResults[shardId].spill.dataPath.c_str());
-                    }
-                }
-            }
-
-            auto& out = mergeOutputs[workerId];
-            for (;;) {
-                const size_t taskIdx = nextTask.fetch_add(1, std::memory_order_relaxed);
-                if (taskIdx >= mergeTasks.size()) {
-                    break;
-                }
-                const TileKey tileKey = mergeTasks[taskIdx].first;
-                const auto& fragments = mergeTasks[taskIdx].second;
-                AccumTileData merged(static_cast<size_t>(kValueCount), hasZ);
-                for (const auto& fragment : fragments) {
-                    std::ifstream& in = spillStreams[fragment.shardId];
-                    in.clear();
-                    in.seekg(static_cast<std::streamoff>(fragment.dataOffset));
-                    std::vector<char> buf(fragment.dataBytes);
-                    if (!buf.empty()) {
-                        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-                        if (in.gcount() != static_cast<std::streamsize>(buf.size())) {
-                            error("%s: failed reading spill fragment", __func__);
-                        }
-                    }
-                    const AccumTileData part = deserialize_accum_tile_data(buf, static_cast<size_t>(kValueCount), hasZ);
-                    merged.appendFrom(part);
-                }
-                out.push_back(encode_accum_tile_payload(tileKey, zoom, schema, merged, featureDictionary, useMvt));
-            }
-        });
+    if (bins != nullptr) {
+        bins->write_gene_bin_info_json(outPrefix + ".bin_counts.json");
+        write_pmtiles_index_tsv(outPrefix + ".pmtiles_index.tsv", outPrefix,
+            result.totalRecordCount, bins->entries.size(), result.binRecordCounts, *bins);
     }
-    for (auto& worker : workers) {
-        worker.join();
-    }
-
-    for (const auto& vec : mergeOutputs) {
-        encodedTiles.insert(encodedTiles.end(), vec.begin(), vec.end());
-    }
-    return encodedTiles;
-}
-
-GeneBinPipelineResult run_epsg3857_parallel_gene_bin_pipeline(
-    const std::string& dataFile, const std::vector<TileInfo>& blocks,
-    const IndexHeader& formatInfo, bool hasZ,
-    int32_t kValueCount, int32_t threadCount,
-    const std::filesystem::path& tempDir,
-    const std::vector<uint32_t>& probBlockSizes,
-    const std::function<void(std::ifstream&, float&, float&, float&, uint32_t&, std::vector<int32_t>&, std::vector<float>&)>& readRecord,
-    const pm_vector::FeatureTableSchema& schema,
-    const pm_vector::GlobalStringDictionary& featureDictionary,
-    const std::vector<std::string>& featureNames,
-    const GeneBinInfo& geneBins,
-    double coordScale, double encodeProbMin, double encodeProbEps, uint8_t zoom,
-    bool useMvt) {
-    if (formatInfo.tileSize <= 0) {
-        error("%s: input tile size must be positive", __func__);
-    }
-
-    const size_t workerCount = static_cast<size_t>(std::max(1, threadCount));
-    std::vector<std::thread> workers;
-    workers.reserve(workerCount);
-    ScopedTempDir tmpDirScope(tempDir.empty() ? std::filesystem::temp_directory_path() : tempDir);
-    std::vector<GeneBinWorkerScanResult> workerResults(workerCount);
-    for (size_t i = 0; i < workerCount; ++i) {
-        auto& spill = workerResults[i].spill;
-        spill.dataPath = (tmpDirScope.path / ("worker." + std::to_string(i) + ".mltspill.dat")).string();
-        spill.fdData = ::open(spill.dataPath.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
-        if (spill.fdData < 0) {
-            error("%s: failed opening spill shard %s", __func__, spill.dataPath.c_str());
-        }
-    }
-
-    std::atomic<size_t> nextBlock{0};
-    for (size_t workerId = 0; workerId < workerCount; ++workerId) {
-        workers.emplace_back([&, workerId]() {
-            auto& result = workerResults[workerId];
-            std::ifstream dataStream(dataFile, std::ios::binary);
-            if (!dataStream.is_open()) {
-                error("%s: cannot open binary input %s", __func__, dataFile.c_str());
-            }
-
-            for (;;) {
-                const size_t blockIdx = nextBlock.fetch_add(1, std::memory_order_relaxed);
-                if (blockIdx >= blocks.size()) {
-                    break;
-                }
-                const auto& blk = blocks[blockIdx];
-                const uint64_t len = blk.idx.ed - blk.idx.st;
-                if (len == 0) {
-                    continue;
-                }
-                if (formatInfo.recordSize == 0 || (len % formatInfo.recordSize) != 0) {
-                    error("%s: block length %" PRIu64 " is inconsistent with record size %u", __func__, len, formatInfo.recordSize);
-                }
-                dataStream.clear();
-                dataStream.seekg(static_cast<std::streamoff>(blk.idx.st));
-                const uint64_t nRecords = len / formatInfo.recordSize;
-                const TileKey sourceKey{blk.row, blk.col};
-                const GeoTileRect sourceRect = source_tile_rect_epsg3857(sourceKey, formatInfo.tileSize, coordScale);
-
-                std::unordered_map<TileKey, AccumTileData, TileKeyHash> localAllTiles;
-                std::unordered_map<BinTileKey, AccumTileData, BinTileKeyHash> localBinTiles;
-                localAllTiles.reserve(64);
-                localBinTiles.reserve(64);
-                for (uint64_t i = 0; i < nRecords; ++i) {
-                    float x = 0.0f;
-                    float y = 0.0f;
-                    float z = 0.0f;
-                    uint32_t featureIdx = 0;
-                    std::vector<int32_t> ks;
-                    std::vector<float> ps;
-                    readRecord(dataStream, x, y, z, featureIdx, ks, ps);
-
-                    if (featureIdx >= featureNames.size()) {
-                        error("%s: feature index %u is out of range for dictionary size %zu",
-                            __func__, featureIdx, featureNames.size());
-                    }
-
-                    double scaledX = static_cast<double>(x);
-                    double scaledY = static_cast<double>(y);
-                    if (coordScale > 0) {
-                        scaledX *= coordScale;
-                        scaledY *= coordScale;
-                    }
-                    result.geoMinX = std::min(result.geoMinX, scaledX);
-                    result.geoMinY = std::min(result.geoMinY, scaledY);
-                    result.geoMaxX = std::max(result.geoMaxX, scaledX);
-                    result.geoMaxY = std::max(result.geoMaxY, scaledY);
-
-                    int64_t tx = 0;
-                    int64_t ty = 0;
-                    double tileLocalX = 0.0;
-                    double tileLocalY = 0.0;
-                    pm_core::epsg3857_to_tilecoord(scaledX, scaledY, zoom, tx, ty, tileLocalX, tileLocalY);
-                    if (tx < std::numeric_limits<int32_t>::min() || tx > std::numeric_limits<int32_t>::max() ||
-                        ty < std::numeric_limits<int32_t>::min() || ty > std::numeric_limits<int32_t>::max()) {
-                        error("%s: output tile coordinate is out of int32 range", __func__);
-                    }
-                    TileKey tileKey{static_cast<int32_t>(ty), static_cast<int32_t>(tx)};
-                    int32_t localX = static_cast<int32_t>(std::llround(tileLocalX * static_cast<double>(schema.extent) / 256.0));
-                    int32_t localY = static_cast<int32_t>(std::llround(tileLocalY * static_cast<double>(schema.extent) / 256.0));
-                    localX = std::clamp(localX, 0, static_cast<int32_t>(schema.extent) - 1);
-                    localY = std::clamp(localY, 0, static_cast<int32_t>(schema.extent) - 1);
-
-                    auto allIt = localAllTiles.find(tileKey);
-                    if (allIt == localAllTiles.end()) {
-                        allIt = localAllTiles.emplace(tileKey, AccumTileData(static_cast<size_t>(kValueCount), hasZ)).first;
-                    }
-                    allIt->second.append(localX, localY, featureIdx, z, 1, ks, ps,
-                        encodeProbMin, encodeProbEps, probBlockSizes);
-                    ++result.totalRecordCount;
-
-                    const auto binIt = geneBins.featureToBin.find(featureNames[featureIdx]);
-                    if (binIt == geneBins.featureToBin.end()) {
-                        result.missingBinFeatures.insert(featureIdx);
-                        continue;
-                    }
-                    BinTileKey binTileKey;
-                    binTileKey.binId = binIt->second;
-                    binTileKey.tile = tileKey;
-                    auto localBinIt = localBinTiles.find(binTileKey);
-                    if (localBinIt == localBinTiles.end()) {
-                        localBinIt = localBinTiles.emplace(
-                            binTileKey, AccumTileData(static_cast<size_t>(kValueCount), hasZ)).first;
-                    }
-                    localBinIt->second.append(localX, localY, featureIdx, z, 1, ks, ps,
-                        encodeProbMin, encodeProbEps, probBlockSizes);
-                    ++result.binRecordCounts[binTileKey.binId];
-                }
-
-                for (const auto& kv : localAllTiles) {
-                    if (is_interior_destination_tile(kv.first, sourceRect, zoom)) {
-                        result.completedAllTiles.push_back(
-                            encode_accum_tile_payload(kv.first, zoom, schema, kv.second, featureDictionary, useMvt));
-                    } else {
-                        spill_accum_tile(result.spill, kv.first, kv.second);
-                    }
-                }
-                for (const auto& kv : localBinTiles) {
-                    if (is_interior_destination_tile(kv.first.tile, sourceRect, zoom)) {
-                        result.completedBinTiles[kv.first.binId].push_back(
-                            encode_accum_tile_payload(kv.first.tile, zoom, schema, kv.second, featureDictionary, useMvt));
-                    } else {
-                        spill_accum_tile(result.spill, kv.first.tile, kv.second, kv.first.binId);
-                    }
-                }
-            }
-
-            close_spill_shard(result.spill);
-        });
-    }
-    for (auto& worker : workers) {
-        worker.join();
-    }
-
-    GeneBinPipelineResult pipeline;
-    for (const auto& worker : workerResults) {
-        pipeline.totalRecordCount += worker.totalRecordCount;
-        pipeline.geoMinX = std::min(pipeline.geoMinX, worker.geoMinX);
-        pipeline.geoMinY = std::min(pipeline.geoMinY, worker.geoMinY);
-        pipeline.geoMaxX = std::max(pipeline.geoMaxX, worker.geoMaxX);
-        pipeline.geoMaxY = std::max(pipeline.geoMaxY, worker.geoMaxY);
-        pipeline.allEncodedTiles.insert(pipeline.allEncodedTiles.end(),
-            worker.completedAllTiles.begin(), worker.completedAllTiles.end());
-        for (const auto& kv : worker.completedBinTiles) {
-            auto& dst = pipeline.binEncodedTiles[kv.first];
-            dst.insert(dst.end(), kv.second.begin(), kv.second.end());
-        }
-        for (const auto& kv : worker.binRecordCounts) {
-            pipeline.binRecordCounts[kv.first] += kv.second;
-        }
-        pipeline.missingBinFeatures.insert(
-            worker.missingBinFeatures.begin(), worker.missingBinFeatures.end());
-    }
-
-    std::map<BinTileKey, std::vector<SpillFragmentRef>> groupedFragments;
-    for (size_t shardId = 0; shardId < workerResults.size(); ++shardId) {
-        for (const auto& fragment : workerResults[shardId].spill.fragments) {
-            groupedFragments[BinTileKey{fragment.binId, fragment.tile}].push_back(
-                SpillFragmentRef{fragment.binId, shardId, fragment.dataOffset, fragment.dataBytes, fragment.rowCount});
-        }
-    }
-    if (groupedFragments.empty()) {
-        return pipeline;
-    }
-
-    std::vector<std::pair<BinTileKey, std::vector<SpillFragmentRef>>> mergeTasks;
-    mergeTasks.reserve(groupedFragments.size());
-    for (auto& kv : groupedFragments) {
-        mergeTasks.emplace_back(kv.first, std::move(kv.second));
-    }
-
-    std::vector<GeneBinPipelineResult> mergeOutputs(workerCount);
-    std::atomic<size_t> nextTask{0};
-    workers.clear();
-    workers.reserve(workerCount);
-    for (size_t workerId = 0; workerId < workerCount; ++workerId) {
-        workers.emplace_back([&, workerId]() {
-            std::vector<std::ifstream> spillStreams(workerResults.size());
-            for (size_t shardId = 0; shardId < workerResults.size(); ++shardId) {
-                if (!workerResults[shardId].spill.fragments.empty()) {
-                    spillStreams[shardId].open(workerResults[shardId].spill.dataPath, std::ios::binary);
-                    if (!spillStreams[shardId].is_open()) {
-                        error("%s: failed opening spill shard %s", __func__, workerResults[shardId].spill.dataPath.c_str());
-                    }
-                }
-            }
-
-            auto& out = mergeOutputs[workerId];
-            for (;;) {
-                const size_t taskIdx = nextTask.fetch_add(1, std::memory_order_relaxed);
-                if (taskIdx >= mergeTasks.size()) {
-                    break;
-                }
-                const BinTileKey tileKey = mergeTasks[taskIdx].first;
-                const auto& fragments = mergeTasks[taskIdx].second;
-                AccumTileData merged(static_cast<size_t>(kValueCount), hasZ);
-                for (const auto& fragment : fragments) {
-                    std::ifstream& in = spillStreams[fragment.shardId];
-                    in.clear();
-                    in.seekg(static_cast<std::streamoff>(fragment.dataOffset));
-                    std::vector<char> buf(fragment.dataBytes);
-                    if (!buf.empty()) {
-                        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-                        if (in.gcount() != static_cast<std::streamsize>(buf.size())) {
-                            error("%s: failed reading spill fragment", __func__);
-                        }
-                    }
-                    const AccumTileData part = deserialize_accum_tile_data(buf, static_cast<size_t>(kValueCount), hasZ);
-                    merged.appendFrom(part);
-                }
-                auto encoded = encode_accum_tile_payload(tileKey.tile, zoom, schema, merged, featureDictionary, useMvt);
-                if (tileKey.binId < 0) {
-                    out.allEncodedTiles.push_back(std::move(encoded));
-                } else {
-                    out.binEncodedTiles[tileKey.binId].push_back(std::move(encoded));
-                }
-            }
-        });
-    }
-    for (auto& worker : workers) {
-        worker.join();
-    }
-
-    for (const auto& part : mergeOutputs) {
-        pipeline.allEncodedTiles.insert(pipeline.allEncodedTiles.end(),
-            part.allEncodedTiles.begin(), part.allEncodedTiles.end());
-        for (const auto& kv : part.binEncodedTiles) {
-            auto& dst = pipeline.binEncodedTiles[kv.first];
-            dst.insert(dst.end(), kv.second.begin(), kv.second.end());
-        }
-    }
-    return pipeline;
-}
-
-template<typename MakeWorkerStateFn, typename ProcessQueryTileFn>
-AnnotatePmtilesPipelineResult run_annotate_epsg3857_parallel_pipeline(
-    const std::vector<TileKey>& queryTiles,
-    int32_t sourceTileSize, int32_t threadCount,
-    const std::filesystem::path& tempDir,
-    size_t kCount, bool hasZ,
-    const pm_vector::FeatureTableSchema& schema,
-    const pm_vector::GlobalStringDictionary& featureDictionary,
-    const std::vector<ExtColumnPlan>& extColumnPlans,
-    double coordScale, uint8_t zoom,
-    bool useMvt,
-    MakeWorkerStateFn&& makeWorkerState,
-    ProcessQueryTileFn&& processQueryTile) {
-    if (sourceTileSize <= 0) {
-        error("%s: input tile size must be positive", __func__);
-    }
-
-    const size_t workerCount = static_cast<size_t>(std::max(1, threadCount));
-    std::vector<std::thread> workers;
-    workers.reserve(workerCount);
-    ScopedTempDir tmpDirScope(tempDir.empty() ? std::filesystem::temp_directory_path() : tempDir);
-    std::vector<AnnotatePmtilesWorkerResult> workerResults(workerCount);
-    for (size_t i = 0; i < workerCount; ++i) {
-        auto& spill = workerResults[i].spill;
-        spill.dataPath = (tmpDirScope.path / ("annotate.worker." + std::to_string(i) + ".mltspill.dat")).string();
-        spill.fdData = ::open(spill.dataPath.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
-        if (spill.fdData < 0) {
-            error("%s: failed opening spill shard %s", __func__, spill.dataPath.c_str());
-        }
-    }
-
-    std::atomic<size_t> nextTile{0};
-    for (size_t workerId = 0; workerId < workerCount; ++workerId) {
-        workers.emplace_back([&, workerId]() {
-            auto workerState = makeWorkerState();
-            auto& result = workerResults[workerId];
-            for (;;) {
-                const size_t tileIdx = nextTile.fetch_add(1, std::memory_order_relaxed);
-                if (tileIdx >= queryTiles.size()) {
-                    break;
-                }
-                const TileKey queryTile = queryTiles[tileIdx];
-                AnnotatePmtilesState tileState;
-                processQueryTile(queryTile, workerState, tileState, result.missingPackagingFeatures);
-                result.totalRecordCount += tileState.allMoleculesCount;
-                result.geoMinX = std::min(result.geoMinX, tileState.geoMinX);
-                result.geoMinY = std::min(result.geoMinY, tileState.geoMinY);
-                result.geoMaxX = std::max(result.geoMaxX, tileState.geoMaxX);
-                result.geoMaxY = std::max(result.geoMaxY, tileState.geoMaxY);
-                for (const auto& kv : tileState.binMoleculeCounts) {
-                    result.binRecordCounts[kv.first] += kv.second;
-                }
-
-                const GeoTileRect sourceRect = source_tile_rect_epsg3857(queryTile, sourceTileSize, coordScale);
-                for (const auto& kv : tileState.allTileMap) {
-                    if (is_interior_destination_tile(kv.first, sourceRect, zoom)) {
-                        result.completedAllTiles.push_back(
-                            encode_accum_tile_payload(kv.first, zoom, schema, kv.second, featureDictionary, useMvt));
-                    } else {
-                        spill_accum_tile(result.spill, kv.first, kv.second);
-                    }
-                }
-                for (const auto& binKv : tileState.binTileMaps) {
-                    for (const auto& tileKv : binKv.second) {
-                        if (is_interior_destination_tile(tileKv.first, sourceRect, zoom)) {
-                            result.completedBinTiles[binKv.first].push_back(
-                                encode_accum_tile_payload(tileKv.first, zoom, schema, tileKv.second, featureDictionary, useMvt));
-                        } else {
-                            spill_accum_tile(result.spill, tileKv.first, tileKv.second, binKv.first);
-                        }
-                    }
-                }
-            }
-
-            close_spill_shard(result.spill);
-        });
-    }
-    for (auto& worker : workers) {
-        worker.join();
-    }
-
-    AnnotatePmtilesPipelineResult pipeline;
-    for (const auto& worker : workerResults) {
-        pipeline.totalRecordCount += worker.totalRecordCount;
-        pipeline.geoMinX = std::min(pipeline.geoMinX, worker.geoMinX);
-        pipeline.geoMinY = std::min(pipeline.geoMinY, worker.geoMinY);
-        pipeline.geoMaxX = std::max(pipeline.geoMaxX, worker.geoMaxX);
-        pipeline.geoMaxY = std::max(pipeline.geoMaxY, worker.geoMaxY);
-        pipeline.allEncodedTiles.insert(pipeline.allEncodedTiles.end(),
-            worker.completedAllTiles.begin(), worker.completedAllTiles.end());
-        for (const auto& kv : worker.completedBinTiles) {
-            auto& dst = pipeline.binEncodedTiles[kv.first];
-            dst.insert(dst.end(), kv.second.begin(), kv.second.end());
-        }
-        for (const auto& kv : worker.binRecordCounts) {
-            pipeline.binRecordCounts[kv.first] += kv.second;
-        }
-        pipeline.missingPackagingFeatures.insert(
-            worker.missingPackagingFeatures.begin(), worker.missingPackagingFeatures.end());
-    }
-
-    std::map<BinTileKey, std::vector<SpillFragmentRef>> groupedFragments;
-    for (size_t shardId = 0; shardId < workerResults.size(); ++shardId) {
-        for (const auto& fragment : workerResults[shardId].spill.fragments) {
-            groupedFragments[BinTileKey{fragment.binId, fragment.tile}].push_back(
-                SpillFragmentRef{fragment.binId, shardId, fragment.dataOffset, fragment.dataBytes, fragment.rowCount});
-        }
-    }
-    if (groupedFragments.empty()) {
-        return pipeline;
-    }
-
-    std::vector<std::pair<BinTileKey, std::vector<SpillFragmentRef>>> mergeTasks;
-    mergeTasks.reserve(groupedFragments.size());
-    for (auto& kv : groupedFragments) {
-        mergeTasks.emplace_back(kv.first, std::move(kv.second));
-    }
-
-    std::vector<AnnotatePmtilesPipelineResult> mergeOutputs(workerCount);
-    std::atomic<size_t> nextTask{0};
-    workers.clear();
-    workers.reserve(workerCount);
-    for (size_t workerId = 0; workerId < workerCount; ++workerId) {
-        workers.emplace_back([&, workerId]() {
-            std::vector<std::ifstream> spillStreams(workerResults.size());
-            for (size_t shardId = 0; shardId < workerResults.size(); ++shardId) {
-                if (!workerResults[shardId].spill.fragments.empty()) {
-                    spillStreams[shardId].open(workerResults[shardId].spill.dataPath, std::ios::binary);
-                    if (!spillStreams[shardId].is_open()) {
-                        error("%s: failed opening spill shard %s", __func__, workerResults[shardId].spill.dataPath.c_str());
-                    }
-                }
-            }
-
-            auto& out = mergeOutputs[workerId];
-            for (;;) {
-                const size_t taskIdx = nextTask.fetch_add(1, std::memory_order_relaxed);
-                if (taskIdx >= mergeTasks.size()) {
-                    break;
-                }
-                const BinTileKey tileKey = mergeTasks[taskIdx].first;
-                const auto& fragments = mergeTasks[taskIdx].second;
-                AccumTileData merged(kCount, hasZ, extColumnPlans);
-                for (const auto& fragment : fragments) {
-                    std::ifstream& in = spillStreams[fragment.shardId];
-                    in.clear();
-                    in.seekg(static_cast<std::streamoff>(fragment.dataOffset));
-                    std::vector<char> buf(fragment.dataBytes);
-                    if (!buf.empty()) {
-                        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-                        if (in.gcount() != static_cast<std::streamsize>(buf.size())) {
-                            error("%s: failed reading spill fragment", __func__);
-                        }
-                    }
-                    const AccumTileData part = deserialize_accum_tile_data(
-                        buf, kCount, hasZ, extColumnPlans);
-                    merged.appendFrom(part);
-                }
-                auto encoded = encode_accum_tile_payload(tileKey.tile, zoom, schema, merged, featureDictionary, useMvt);
-                if (tileKey.binId < 0) {
-                    out.allEncodedTiles.push_back(std::move(encoded));
-                } else {
-                    out.binEncodedTiles[tileKey.binId].push_back(std::move(encoded));
-                }
-            }
-        });
-    }
-    for (auto& worker : workers) {
-        worker.join();
-    }
-
-    for (const auto& part : mergeOutputs) {
-        pipeline.allEncodedTiles.insert(pipeline.allEncodedTiles.end(),
-            part.allEncodedTiles.begin(), part.allEncodedTiles.end());
-        for (const auto& kv : part.binEncodedTiles) {
-            auto& dst = pipeline.binEncodedTiles[kv.first];
-            dst.insert(dst.end(), kv.second.begin(), kv.second.end());
-        }
-    }
-    return pipeline;
+    writeProgress.finish();
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - result.started).count();
+    notice("PMTiles packaging complete in %.1f s, output prefix %s", elapsed, outPrefix.c_str());
 }
 
 } // namespace
@@ -2964,101 +2799,54 @@ void TileOperator::writeMltPmtiles(const std::string& outPrefix,
         }
     };
 
-    if (!haveGeneBins) { // write a single PMTiles
-        const std::string outFile = outPrefix + ".pmtiles";
-        std::map<TileKey, AccumTileData> tileMap;
-        GeneBinWorkerScanResult allResult;
-        const uint8_t outputZoom = static_cast<uint8_t>(mltOptions.zoom);
-        if (threads_ > 1) {
-            allResult.completedAllTiles = run_epsg3857_parallel_pipeline(
-                dataFile_, blocks_, formatInfo_, hasZ, k_,
-                threads_, tempDir_, k2keep, readRecord, schema, featureDictionary, featureNames,
-                mltOptions.coordScale, mltOptions.encode_prob_min, mltOptions.encode_prob_eps, outputZoom,
-                useMvt,
-                allResult.totalRecordCount, allResult.geoMinX, allResult.geoMinY, allResult.geoMaxX, allResult.geoMaxY);
-        } else {
-            std::ifstream dataStream(dataFile_, std::ios::binary);
-            if (!dataStream.is_open()) {
-                error("%s: cannot open binary input %s", __func__, dataFile_.c_str());
-            }
-            float x = 0.0f, y = 0.0f, z = 0.0f;
-            uint32_t featureIdx = 0;
-            std::vector<int32_t> ks;
-            std::vector<float> ps;
-            for (const auto& blk : blocks_) {
-                const uint64_t len = blk.idx.ed - blk.idx.st;
-                if (len == 0) {continue;}
-                if (formatInfo_.recordSize == 0 || (len % formatInfo_.recordSize) != 0) {
-                    error("%s: block length %" PRIu64 " is inconsistent with record size %u", __func__, len, formatInfo_.recordSize);
-                }
-                dataStream.clear();
-                dataStream.seekg(static_cast<std::streamoff>(blk.idx.st));
-                const uint64_t nRecords = len / formatInfo_.recordSize;
-                for (uint64_t i = 0; i < nRecords; ++i) {
-                    readRecord(dataStream, x, y, z, featureIdx, ks, ps);
-
-                    if (featureIdx >= featureNames.size()) {
-                        error("%s: feature index %u is out of range for dictionary size %zu",
-                            __func__, featureIdx, featureNames.size());
-                    }
-                    append_row_to_epsg3857_tile_map(tileMap, schema, mltOptions.coordScale, outputZoom,
-                        hasZ, static_cast<size_t>(k_), k2keep,
-                        x, y, z, featureIdx, 1, ks, ps,
-                        kNoExtColumnPlans, nullptr,
-                        mltOptions.encode_prob_min, mltOptions.encode_prob_eps,
-                        allResult.geoMinX, allResult.geoMinY, allResult.geoMaxX, allResult.geoMaxY, allResult.totalRecordCount);
-                }
-            }
-
-            allResult.completedAllTiles = encode_epsg3857_tile_map(tileMap, outputZoom, schema, featureDictionary, threads_, useMvt);
+    GeneBinInfo geneBins;
+    if (haveGeneBins) geneBins = build_gene_bin_info(mltOptions);
+    const GeneBinInfo* bins = haveGeneBins ? &geneBins : nullptr;
+    auto allSchema = schema;
+    if (haveGeneBins) allSchema.layerName = basename(outPrefix + "_all");
+    struct InputRange { uint64_t start, rows; };
+    std::vector<InputRange> ranges;
+    constexpr uint64_t chunkRows = 65536;
+    const uint64_t recordSize = formatInfo_.recordSize;
+    if (recordSize == 0) error("%s: invalid zero record size", __func__);
+    for (const auto& block : blocks_) {
+        const uint64_t length = block.idx.ed - block.idx.st;
+        if (length % recordSize != 0) error("%s: index block is not aligned to the record size", __func__);
+        for (uint64_t row = 0; row < length / recordSize; row += chunkRows) {
+            ranges.push_back({block.idx.st + row * recordSize,
+                std::min(chunkRows, length / recordSize - row)});
         }
-        write_single_layer_pmtiles_archive(outFile, schema,
-            std::move(allResult.completedAllTiles), allResult.totalRecordCount,
-            mltOptions.coordScale, featureNames.size(), outputZoom,
-            allResult.geoMinX, allResult.geoMinY,
-            allResult.geoMaxX, allResult.geoMaxY,
-            generator, factorMetadata);
-        return;
     }
-
-    GeneBinInfo geneBins = build_gene_bin_info(mltOptions);
-    const uint8_t outputZoom = static_cast<uint8_t>(mltOptions.zoom);
-    const std::string allOutFile = outPrefix + "_all.pmtiles";
-    pm_vector::FeatureTableSchema allSchema = schema;
-    allSchema.layerName = basename(allOutFile, true);
-    GeneBinPipelineResult pipeline = run_epsg3857_parallel_gene_bin_pipeline(
-        dataFile_, blocks_, formatInfo_, hasZ, k_, threads_, tempDir_, k2keep,
-        readRecord, allSchema, featureDictionary, featureNames, geneBins,
-        mltOptions.coordScale, mltOptions.encode_prob_min, mltOptions.encode_prob_eps, outputZoom,
-        useMvt);
-    for (uint32_t featureIdx : pipeline.missingBinFeatures) {
-        warning("%s: feature '%s' is missing from the gene-bin map",
-            __func__, featureNames[featureIdx].c_str());
+    const uint64_t indexedRows = std::accumulate(ranges.begin(), ranges.end(), uint64_t{0},
+        [](uint64_t rows, const InputRange& range) { return rows + range.rows; });
+    auto result = run_point_pmtiles_pipeline(ranges.size(), "input ranges", indexedRows,
+        threads_, maxRamBytes_, tempDir_,
+        outPrefix, k_, hasZ, allSchema, featureDictionary, kNoExtColumnPlans,
+        mltOptions, [](size_t) { return uint64_t{0}; },
+        [&](size_t index, const auto& runBatch, const auto&) {
+            runBatch([&](AnnotatePmtilesState& state, auto&) {
+                std::ifstream in(dataFile_, std::ios::binary);
+                in.seekg(static_cast<std::streamoff>(ranges[index].start));
+                if (!in) error("PMTiles scan: cannot seek binary input %s", dataFile_.c_str());
+                TopProbs probs;
+                for (uint64_t row = 0; row < ranges[index].rows; ++row) {
+                    float x, y, z;
+                    uint32_t feature;
+                    readRecord(in, x, y, z, feature, probs.ks, probs.ps);
+                    if (feature >= featureNames.size()) {
+                        error("PMTiles scan: feature index %u is outside the dictionary", feature);
+                    }
+                    append_annotated_row_to_state(state, bins, allSchema, mltOptions, k2keep,
+                        kNoExtColumnPlans, nullptr, k_, featureNames[feature], feature, 1, x, y, z, hasZ, probs);
+                }
+                return ranges[index].rows;
+            });
+        });
+    for (const auto& feature : result.missingBinFeatures) {
+        warning("%s: feature '%s' is missing from the gene-bin map", __func__, feature.c_str());
     }
-    write_single_layer_pmtiles_archive(allOutFile, allSchema,
-        std::move(pipeline.allEncodedTiles), pipeline.totalRecordCount,
-        mltOptions.coordScale, dictSize, outputZoom,
-        pipeline.geoMinX, pipeline.geoMinY, pipeline.geoMaxX, pipeline.geoMaxY,
-        generator, factorMetadata);
-
-    for (auto& kv : pipeline.binEncodedTiles) {
-        const std::string outFile = outPrefix + "_bin" + std::to_string(kv.first) + ".pmtiles";
-        pm_vector::FeatureTableSchema binSchema = schema;
-        binSchema.layerName = basename(outFile, true);
-        const uint64_t binCount = pipeline.binRecordCounts.count(kv.first) > 0
-            ? pipeline.binRecordCounts.at(kv.first) : 0;
-        relabel_encoded_tile_payloads_layer_name(kv.second, binSchema.layerName, useMvt);
-        write_single_layer_pmtiles_archive(outFile, binSchema,
-            std::move(kv.second),
-            binCount, mltOptions.coordScale, dictSize, outputZoom,
-            pipeline.geoMinX, pipeline.geoMinY,
-            pipeline.geoMaxX, pipeline.geoMaxY,
-            generator, factorMetadata);
-    }
-    geneBins.write_gene_bin_info_json(outPrefix + ".bin_counts.json");
-    write_pmtiles_index_tsv(outPrefix + ".pmtiles_index.tsv", outPrefix,
-        pipeline.totalRecordCount, geneBins.entries.size(),
-        pipeline.binRecordCounts, geneBins);
+    write_point_pmtiles_archives(result, outPrefix, allSchema, bins, mltOptions,
+        dictSize, generator, factorMetadata);
 }
 
 void TileOperator::annotatePlainToMltPmtiles(
@@ -3093,7 +2881,8 @@ void TileOperator::annotatePlainToMltPmtiles(
         error("%s: encodeProbEps must be <= 1", __func__);
     }
 
-    const std::vector<std::string> queryFeatureNames = load_query_feature_names(ptPrefix, icol_f);
+    const std::vector<std::string> queryFeatureNames = has_gene_bin_definition(mltOptions)
+        ? std::vector<std::string>{} : load_query_feature_names(ptPrefix, icol_f);
     const AnnotatePackagingConfig packaging =
         build_annotate_packaging_config(queryFeatureNames, mltOptions);
     const std::vector<uint32_t> headerKvec = kvec_.empty()
@@ -3120,130 +2909,44 @@ void TileOperator::annotatePlainToMltPmtiles(
     std::vector<TileKey> tiles;
     reader.getTileList(tiles);
     const GeneBinInfo* geneBinsPtr = packaging.haveGeneBins ? &packaging.geneBins : nullptr;
-    const auto processQueryTile = [&](const TileKey& tile,
-        std::ifstream& tileStream, AnnotatePmtilesState& state,
-        std::unordered_set<std::string>& missingPackagingFeatures)
-    {
-        std::vector<ExtColumnValue> extValues;
-        if (use3d) {
-            annotateTile3DPlainShared(reader, tile, tileStream,
-                queryPlan.ntok, icol_x, icol_y, icol_z,
-                queryPlan.resXY, queryPlan.resZ,
-                annoKeepAll, static_cast<uint32_t>(totalK),
-                [&](const std::string&, const std::vector<std::string>& tokens,
-                    float x, float y, float z,
-                    int32_t, int32_t, int32_t, const TopProbs& probs)
-                {
-                    int32_t countValue = 0;
-                    if (!str2int32(tokens[mltOptions.icol_count], countValue)) {
-                        error("%s: Invalid line count value for feature '%s'", __func__, tokens[icol_f].c_str());
-                    }
-                    const std::string& featureName = tokens[icol_f];
-                    uint32_t packagingFeatureIdx = 0;
-                    if (!lookup_packaging_feature_index(featureName,
-                            packaging.packagingFeatureIndex,
-                            missingPackagingFeatures,
-                            packagingFeatureIdx)) {
-                        return false;
-                    }
-                    if (!parse_ext_column_values(tokens, queryPlan.extColumns, extValues,
-                            mltOptions.null_other)) {
-                        return false;
-                    }
-                    const std::vector<ExtColumnValue>* extValuesPtr =
-                        queryPlan.extColumns.empty() ? nullptr : &extValues;
-                    append_annotated_row_to_state(state, geneBinsPtr,
-                        queryPlan.schema, mltOptions,
-                        headerKvec,
-                        queryPlan.extColumns, extValuesPtr,
-                        probs.ks.size(), featureName, packagingFeatureIdx,
-                        countValue, x, y, z, true, probs);
-                    return true;
-                },
-                __func__);
-        } else {
-            annotateTile2DPlainShared(reader, tile, tileStream,
-                queryPlan.ntok, icol_x, icol_y, queryPlan.resXY,
-                annoKeepAll, static_cast<uint32_t>(totalK),
-                [&](const std::string&, const std::vector<std::string>& tokens,
-                    float x, float y, int32_t, int32_t, const TopProbs& probs)
-                {
-                    int32_t countValue = 0;
-                    if (!str2int32(tokens[mltOptions.icol_count], countValue)) {
-                        error("%s: Invalid line count value for feature '%s'", __func__, tokens[icol_f].c_str());
-                    }
-                    const std::string& featureName = tokens[icol_f];
-                    uint32_t packagingFeatureIdx = 0;
-                    if (!lookup_packaging_feature_index(featureName,
-                            packaging.packagingFeatureIndex,
-                            missingPackagingFeatures,
-                            packagingFeatureIdx)) {
-                        return false;
-                    }
-                    if (!parse_ext_column_values(tokens, queryPlan.extColumns, extValues,
-                            mltOptions.null_other)) {
-                        return false;
-                    }
-                    const std::vector<ExtColumnValue>* extValuesPtr =
-                        queryPlan.extColumns.empty() ? nullptr : &extValues;
-                    append_annotated_row_to_state(state, geneBinsPtr,
-                        queryPlan.schema, mltOptions,
-                        headerKvec,
-                        queryPlan.extColumns, extValuesPtr,
-                        probs.ks.size(), featureName, packagingFeatureIdx,
-                        countValue, x, y, 0.0f, false, probs);
-                    return true;
-                },
-                __func__);
-        }
-    };
-    const uint8_t outputZoom = static_cast<uint8_t>(mltOptions.zoom);
-    AnnotatePmtilesPipelineResult pipeline = run_annotate_epsg3857_parallel_pipeline(
-        tiles, reader.getTileSize(), threads_, tempDir_, totalK, use3d,
-        queryPlan.schema, packaging.featureDictionary,
-        queryPlan.extColumns,
-        mltOptions.coordScale, outputZoom,
-        mltOptions.write_mvt_pmtiles,
-        [&]() { return std::ifstream(); },
-        processQueryTile);
-    if (pipeline.missingPackagingFeatures.size() > 0)
-    warning("%s: %zu features are not present in the feature dictionary",
-        __func__, pipeline.missingPackagingFeatures.size());
-
-    const std::string allOutFile = outPrefix + layer_name_suff0 + ".pmtiles";
-    pm_vector::FeatureTableSchema allSchema = queryPlan.schema;
-    allSchema.layerName = basename(allOutFile, true);
-    write_single_layer_pmtiles_archive(allOutFile, allSchema,
-        std::move(pipeline.allEncodedTiles), pipeline.totalRecordCount,
-        mltOptions.coordScale, packaging.featureDictionary.values.size(), outputZoom,
-        pipeline.geoMinX, pipeline.geoMinY, pipeline.geoMaxX, pipeline.geoMaxY,
-        mltOptions.write_mvt_pmtiles
-            ? "punkst tile-op --annotate-pts --write-mvt-pmtiles"
-            : "punkst tile-op --annotate-pts --write-mlt-pmtiles",
-        factorMetadata);
-
-    if (geneBinsPtr != nullptr) {
-        for (auto& kv : pipeline.binEncodedTiles) {
-            const std::string outFile = outPrefix + "_bin" + std::to_string(kv.first) + ".pmtiles";
-            pm_vector::FeatureTableSchema binSchema = queryPlan.schema;
-            binSchema.layerName = basename(outFile, true);
-            const uint64_t binCount = pipeline.binRecordCounts.count(kv.first) > 0
-                ? pipeline.binRecordCounts.at(kv.first) : 0;
-            relabel_encoded_tile_payloads_layer_name(kv.second, binSchema.layerName, mltOptions.write_mvt_pmtiles);
-            write_single_layer_pmtiles_archive(outFile, binSchema,
-                std::move(kv.second), binCount,
-                mltOptions.coordScale, packaging.featureDictionary.values.size(), outputZoom,
-                pipeline.geoMinX, pipeline.geoMinY, pipeline.geoMaxX, pipeline.geoMaxY,
-                mltOptions.write_mvt_pmtiles
-                    ? "punkst tile-op --annotate-pts --write-mvt-pmtiles"
-                    : "punkst tile-op --annotate-pts --write-mlt-pmtiles",
-                factorMetadata);
-        }
-        geneBinsPtr->write_gene_bin_info_json(outPrefix + ".bin_counts.json");
-        write_pmtiles_index_tsv(outPrefix + ".pmtiles_index.tsv", outPrefix,
-            pipeline.totalRecordCount, geneBinsPtr->entries.size(),
-            pipeline.binRecordCounts, *geneBinsPtr);
+    std::vector<MergeSourcePlan> mergePlans(1);
+    mergePlans[0].op = this;
+    mergePlans[0].keepK = static_cast<uint32_t>(totalK);
+    mergePlans[0].srcDim = coord_dim_;
+    auto result = run_point_pmtiles_pipeline(tiles.size(), "query tiles", indexed_query_rows(reader, tiles),
+        threads_, maxRamBytes_, tempDir_,
+        outPrefix, totalK, use3d, queryPlan.schema, packaging.featureDictionary,
+        queryPlan.extColumns, mltOptions,
+        [&](size_t index) {
+            uint64_t bytes = 0;
+            for (const auto& plan : mergePlans) {
+                bytes = tile_memory_add(bytes, plan.op->estimateLookupBytes(tiles[index]));
+            }
+            return maxRamBytes_ ? std::min(bytes, maxRamBytes_ / 3) : bytes;
+        }, [&](size_t index, const auto& runBatch, const auto& scratch) {
+            annotateTileChunks(reader, tiles[index], mergePlans, nullptr, nullptr,
+                queryPlan.ntok, icol_x, icol_y, icol_z, icol_f, queryPlan.resXY, queryPlan.resZ,
+                false, false, annoKeepAll, scratch, [&](size_t, const auto& process) {
+                    runBatch([&](AnnotatePmtilesState& state, auto& missing) {
+                        std::vector<ExtColumnValue> extValues;
+                        return process([&](const auto&, const auto& tokens, float x, float y, float z,
+                            bool featureKnown, uint32_t featureCode, const TopProbs& probs) {
+                            package_annotation(state, missing, packaging, queryPlan, mltOptions, icol_f,
+                                false, use3d, headerKvec, tokens, x, y, z, featureKnown,
+                                featureCode, probs, extValues);
+                        });
+                    });
+                });
+        });
+    if (!result.missingPackagingFeatures.empty()) {
+        warning("%s: %zu features are not present in the feature dictionary",
+            __func__, result.missingPackagingFeatures.size());
     }
+    const std::string generator = mltOptions.write_mvt_pmtiles
+        ? "punkst tile-op --annotate-pts --write-mvt-pmtiles"
+        : "punkst tile-op --annotate-pts --write-mlt-pmtiles";
+    write_point_pmtiles_archives(result, outPrefix, queryPlan.schema, geneBinsPtr, mltOptions,
+        packaging.featureDictionary.values.size(), generator, factorMetadata);
 }
 
 void TileOperator::annotateMergedPlainToMltPmtiles(
@@ -3300,7 +3003,8 @@ void TileOperator::annotateMergedPlainToMltPmtiles(
     const nlohmann::json factorMetadata = build_factor_model_metadata(
         factor_counts_from_sources(opPtrs), k2keep, mergePrefixes);
 
-    const std::vector<std::string> queryFeatureNames = load_query_feature_names(ptPrefix, icol_f);
+    const std::vector<std::string> queryFeatureNames = has_gene_bin_definition(mltOptions)
+        ? std::vector<std::string>{} : load_query_feature_names(ptPrefix, icol_f);
     const AnnotatePackagingConfig packaging =
         build_annotate_packaging_config(queryFeatureNames, mltOptions);
     const uint32_t ktotal = std::accumulate(k2keep.begin(), k2keep.end(), uint32_t(0));
@@ -3323,134 +3027,40 @@ void TileOperator::annotateMergedPlainToMltPmtiles(
     std::vector<TileKey> tiles;
     reader.getTileList(tiles);
     const GeneBinInfo* geneBinsPtr = packaging.haveGeneBins ? &packaging.geneBins : nullptr;
-
-    struct MergedAnnotateWorkerState {
-        std::vector<std::ifstream> streams;
-    };
-    const auto processQueryTile = [&](const TileKey& tile,
-        MergedAnnotateWorkerState& workerState, AnnotatePmtilesState& state,
-        std::unordered_set<std::string>& missingPackagingFeatures)
-    {
-        std::vector<ExtColumnValue> extValues;
-        if (use3d) {
-            annotateMergedTile3DPlainShared(reader, tile, workerState.streams,
-                mergePlans, queryPlan.ntok, icol_x, icol_y, icol_z,
-                queryPlan.resXY, queryPlan.resZ,
-                keepAllMain, keepAll, annoKeepAll, ktotal,
-                [&](const std::string&, const std::vector<std::string>& tokens,
-                    float x, float y, float z,
-                    int32_t, int32_t, int32_t, const TopProbs& merged)
-                {
-                    int32_t countValue = 0;
-                    if (!str2int32(tokens[mltOptions.icol_count], countValue)) {
-                        error("%s: Invalid line count value for feature '%s'", __func__, tokens[icol_f].c_str());
-                    }
-                    const std::string& featureName = tokens[icol_f];
-                    uint32_t packagingFeatureIdx = 0;
-                    if (!lookup_packaging_feature_index(featureName,
-                            packaging.packagingFeatureIndex,
-                            missingPackagingFeatures,
-                            packagingFeatureIdx)) {
-                        return false;
-                    }
-                    if (!parse_ext_column_values(tokens, queryPlan.extColumns, extValues,
-                            mltOptions.null_other)) {
-                        return false;
-                    }
-                    const std::vector<ExtColumnValue>* extValuesPtr =
-                        queryPlan.extColumns.empty() ? nullptr : &extValues;
-                    append_annotated_row_to_state(state, geneBinsPtr,
-                        queryPlan.schema, mltOptions,
-                        k2keep,
-                        queryPlan.extColumns, extValuesPtr,
-                        merged.ks.size(), featureName, packagingFeatureIdx,
-                        countValue, x, y, z, true, merged);
-                    return true;
-                },
-                __func__);
-        } else {
-            annotateMergedTile2DPlainShared(reader, tile, workerState.streams,
-                mergePlans, queryPlan.ntok, icol_x, icol_y, queryPlan.resXY,
-                keepAllMain, keepAll, annoKeepAll, ktotal,
-                [&](const std::string&, const std::vector<std::string>& tokens,
-                    float x, float y, int32_t, int32_t, const TopProbs& merged)
-                {
-                    int32_t countValue = 0;
-                    if (!str2int32(tokens[mltOptions.icol_count], countValue)) {
-                        error("%s: Invalid line count value for feature '%s'", __func__, tokens[icol_f].c_str());
-                    }
-                    const std::string& featureName = tokens[icol_f];
-                    uint32_t packagingFeatureIdx = 0;
-                    if (!lookup_packaging_feature_index(featureName,
-                            packaging.packagingFeatureIndex,
-                            missingPackagingFeatures,
-                            packagingFeatureIdx)) {
-                        return false;
-                    }
-                    if (!parse_ext_column_values(tokens, queryPlan.extColumns, extValues,
-                            mltOptions.null_other)) {
-                        return false;
-                    }
-                    const std::vector<ExtColumnValue>* extValuesPtr =
-                        queryPlan.extColumns.empty() ? nullptr : &extValues;
-                    append_annotated_row_to_state(state, geneBinsPtr,
-                        queryPlan.schema, mltOptions,
-                        k2keep,
-                        queryPlan.extColumns, extValuesPtr,
-                        merged.ks.size(), featureName, packagingFeatureIdx,
-                        countValue, x, y, 0.0f, false, merged);
-                    return true;
-                },
-                __func__);
-        }
-    };
-    const uint8_t outputZoom = static_cast<uint8_t>(mltOptions.zoom);
-    AnnotatePmtilesPipelineResult pipeline = run_annotate_epsg3857_parallel_pipeline(
-        tiles, reader.getTileSize(), threads_, tempDir_, ktotal, use3d,
-        queryPlan.schema, packaging.featureDictionary,
-        queryPlan.extColumns,
-        mltOptions.coordScale, outputZoom,
-        mltOptions.write_mvt_pmtiles,
-        [&]() { return MergedAnnotateWorkerState{std::vector<std::ifstream>(nSources)}; },
-        processQueryTile);
-    if (pipeline.missingPackagingFeatures.size() > 0)
-    warning("%s: %zu features are not present in the feature dictionary",
-        __func__, pipeline.missingPackagingFeatures.size());
-
-    const std::string allOutFile = outPrefix + layer_name_suff0 + ".pmtiles";
-    pm_vector::FeatureTableSchema allSchema = queryPlan.schema;
-    allSchema.layerName = basename(allOutFile, true);
-    write_single_layer_pmtiles_archive(allOutFile, allSchema,
-        std::move(pipeline.allEncodedTiles), pipeline.totalRecordCount,
-        mltOptions.coordScale, packaging.featureDictionary.values.size(), outputZoom,
-        pipeline.geoMinX, pipeline.geoMinY, pipeline.geoMaxX, pipeline.geoMaxY,
-        mltOptions.write_mvt_pmtiles
-            ? "punkst tile-op --annotate-pts --merge-emb --write-mvt-pmtiles"
-            : "punkst tile-op --annotate-pts --merge-emb --write-mlt-pmtiles",
-        factorMetadata);
-
-    if (geneBinsPtr != nullptr) {
-        for (auto& kv : pipeline.binEncodedTiles) {
-            const std::string outFile = outPrefix + "_bin" + std::to_string(kv.first) + ".pmtiles";
-            pm_vector::FeatureTableSchema binSchema = queryPlan.schema;
-            binSchema.layerName = basename(outFile, true);
-            const uint64_t binCount = pipeline.binRecordCounts.count(kv.first) > 0
-                ? pipeline.binRecordCounts.at(kv.first) : 0;
-            relabel_encoded_tile_payloads_layer_name(kv.second, binSchema.layerName, mltOptions.write_mvt_pmtiles);
-            write_single_layer_pmtiles_archive(outFile, binSchema,
-                std::move(kv.second), binCount,
-                mltOptions.coordScale, packaging.featureDictionary.values.size(), outputZoom,
-                pipeline.geoMinX, pipeline.geoMinY, pipeline.geoMaxX, pipeline.geoMaxY,
-                mltOptions.write_mvt_pmtiles
-                    ? "punkst tile-op --annotate-pts --merge-emb --write-mvt-pmtiles"
-                    : "punkst tile-op --annotate-pts --merge-emb --write-mlt-pmtiles",
-                factorMetadata);
-        }
-        geneBinsPtr->write_gene_bin_info_json(outPrefix + ".bin_counts.json");
-        write_pmtiles_index_tsv(outPrefix + ".pmtiles_index.tsv", outPrefix,
-            pipeline.totalRecordCount, geneBinsPtr->entries.size(),
-            pipeline.binRecordCounts, *geneBinsPtr);
+    auto result = run_point_pmtiles_pipeline(tiles.size(), "query tiles", indexed_query_rows(reader, tiles),
+        threads_, maxRamBytes_, tempDir_,
+        outPrefix, ktotal, use3d, queryPlan.schema, packaging.featureDictionary,
+        queryPlan.extColumns, mltOptions,
+        [&](size_t index) {
+            uint64_t bytes = 0;
+            for (const auto& plan : mergePlans) {
+                bytes = tile_memory_add(bytes, plan.op->estimateLookupBytes(tiles[index]));
+            }
+            return maxRamBytes_ ? std::min(bytes, maxRamBytes_ / 3) : bytes;
+        }, [&](size_t index, const auto& runBatch, const auto& scratch) {
+            annotateTileChunks(reader, tiles[index], mergePlans, nullptr, nullptr,
+                queryPlan.ntok, icol_x, icol_y, icol_z, icol_f, queryPlan.resXY, queryPlan.resZ,
+                keepAllMain, keepAll, annoKeepAll, scratch, [&](size_t, const auto& process) {
+                    runBatch([&](AnnotatePmtilesState& state, auto& missing) {
+                        std::vector<ExtColumnValue> extValues;
+                        return process([&](const auto&, const auto& tokens, float x, float y, float z,
+                            bool featureKnown, uint32_t featureCode, const TopProbs& probs) {
+                            package_annotation(state, missing, packaging, queryPlan, mltOptions, icol_f,
+                                false, use3d, k2keep, tokens, x, y, z, featureKnown,
+                                featureCode, probs, extValues);
+                        });
+                    });
+                });
+        });
+    if (!result.missingPackagingFeatures.empty()) {
+        warning("%s: %zu features are not present in the feature dictionary",
+            __func__, result.missingPackagingFeatures.size());
     }
+    const std::string generator = mltOptions.write_mvt_pmtiles
+        ? "punkst tile-op --annotate-pts --merge-emb --write-mvt-pmtiles"
+        : "punkst tile-op --annotate-pts --merge-emb --write-mlt-pmtiles";
+    write_point_pmtiles_archives(result, outPrefix, queryPlan.schema, geneBinsPtr, mltOptions,
+        packaging.featureDictionary.values.size(), generator, factorMetadata);
 }
 
 void TileOperator::annotateSingleMoleculeToMltPmtiles(
@@ -3510,126 +3120,44 @@ void TileOperator::annotateSingleMoleculeToMltPmtiles(
     std::vector<TileKey> tiles;
     reader.getTileList(tiles);
     const GeneBinInfo* geneBinsPtr = packaging.haveGeneBins ? &packaging.geneBins : nullptr;
-    const auto processQueryTile = [&](const TileKey& tile,
-        std::ifstream& tileStream, AnnotatePmtilesState& state,
-        std::unordered_set<std::string>& missingPackagingFeatures)
-    {
-        std::vector<ExtColumnValue> extValues;
-        if (use3d) {
-            annotateSingleTile3DShared(reader, tile, tileStream,
-                annotationFeatureIndex, queryPlan.ntok,
-                icol_x, icol_y, icol_z, icol_f, queryPlan.resXY, queryPlan.resZ,
-                annoKeepAll, static_cast<uint32_t>(k_),
-                [&](const std::string&, const std::vector<std::string>& tokens,
-                    const std::string& featureName, bool featureKnown,
-                    uint32_t featureIdx, float x, float y, float z,
-                    int32_t, int32_t, int32_t, const TopProbs& probs)
-                {
-                    int32_t countValue = 0;
-                    if (!str2int32(tokens[mltOptions.icol_count], countValue)) {
-                        error("%s: Invalid line count value for feature '%s'", __func__, featureName.c_str());
-                    }
-                    uint32_t packagingFeatureIdx = 0;
-                    if (!packaging.haveGeneBins) {
-                        if (!featureKnown) { return false; }
-                        packagingFeatureIdx = featureIdx;
-                    } else if (!lookup_packaging_feature_index(featureName,
-                            packaging.packagingFeatureIndex,
-                            missingPackagingFeatures,
-                            packagingFeatureIdx)) { return false; }
-                    if (!parse_ext_column_values(tokens, queryPlan.extColumns, extValues,
-                            mltOptions.null_other)) { return false; }
-                    const std::vector<ExtColumnValue>* extValuesPtr =
-                        queryPlan.extColumns.empty() ? nullptr : &extValues;
-                    append_annotated_row_to_state(state, geneBinsPtr,
-                        queryPlan.schema, mltOptions,
-                        headerKvec,
-                        queryPlan.extColumns, extValuesPtr,
-                        probs.ks.size(), featureName, packagingFeatureIdx,
-                        countValue, x, y, z, true, probs);
-                    return true;
-                },
-                __func__);
-        } else {
-            annotateSingleTile2DShared(reader, tile, tileStream,
-                annotationFeatureIndex, queryPlan.ntok,
-                icol_x, icol_y, icol_f, queryPlan.resXY,
-                annoKeepAll, static_cast<uint32_t>(k_),
-                [&](const std::string&, const std::vector<std::string>& tokens,
-                    const std::string& featureName, bool featureKnown, uint32_t featureIdx, float x, float y,
-                    int32_t, int32_t, const TopProbs& probs)
-                {
-                    int32_t countValue = 0;
-                    if (!str2int32(tokens[mltOptions.icol_count], countValue)) {
-                        error("%s: Invalid line count value for feature '%s'", __func__, featureName.c_str());
-                    }
-                    uint32_t packagingFeatureIdx = 0;
-                    if (!packaging.haveGeneBins) {
-                        if (!featureKnown) { return false; }
-                        packagingFeatureIdx = featureIdx;
-                    } else if (!lookup_packaging_feature_index(featureName,
-                            packaging.packagingFeatureIndex,
-                            missingPackagingFeatures,
-                            packagingFeatureIdx)) { return false; }
-                    if (!parse_ext_column_values(tokens, queryPlan.extColumns, extValues,
-                            mltOptions.null_other)) { return false; }
-                    const std::vector<ExtColumnValue>* extValuesPtr =
-                        queryPlan.extColumns.empty() ? nullptr : &extValues;
-                    append_annotated_row_to_state(state, geneBinsPtr,
-                        queryPlan.schema, mltOptions,
-                        headerKvec,
-                        queryPlan.extColumns, extValuesPtr, probs.ks.size(), featureName, packagingFeatureIdx,
-                        countValue, x, y, 0.0f, false, probs);
-                    return true;
-                },
-                __func__);
-        }
-    };
-    const uint8_t outputZoom = static_cast<uint8_t>(mltOptions.zoom);
-    AnnotatePmtilesPipelineResult pipeline = run_annotate_epsg3857_parallel_pipeline(
-        tiles, reader.getTileSize(), threads_, tempDir_, static_cast<size_t>(k_), use3d,
-        queryPlan.schema, packaging.featureDictionary,
-        queryPlan.extColumns,
-        mltOptions.coordScale, outputZoom,
-        mltOptions.write_mvt_pmtiles,
-        [&]() { return std::ifstream(); },
-        processQueryTile);
-    if (pipeline.missingPackagingFeatures.size() > 0)
-    warning("%s: %zu features are not present in the feature dictionary", __func__, pipeline.missingPackagingFeatures.size());
-
-    const std::string allOutFile = outPrefix +  layer_name_suff0 + ".pmtiles";
-    pm_vector::FeatureTableSchema allSchema = queryPlan.schema;
-    allSchema.layerName = basename(allOutFile, true);
-    write_single_layer_pmtiles_archive(allOutFile, allSchema,
-        std::move(pipeline.allEncodedTiles), pipeline.totalRecordCount,
-        mltOptions.coordScale, packaging.featureDictionary.values.size(), outputZoom,
-        pipeline.geoMinX, pipeline.geoMinY, pipeline.geoMaxX, pipeline.geoMaxY,
-        mltOptions.write_mvt_pmtiles
-            ? "punkst tile-op --annotate-pts --write-mvt-pmtiles"
-            : "punkst tile-op --annotate-pts --write-mlt-pmtiles",
-        factorMetadata);
-
-    if (geneBinsPtr != nullptr) {
-        for (auto& kv : pipeline.binEncodedTiles) {
-            const std::string outFile = outPrefix + "_bin" + std::to_string(kv.first) + ".pmtiles";
-            pm_vector::FeatureTableSchema binSchema = queryPlan.schema;
-            binSchema.layerName = basename(outFile, true);
-            const uint64_t binCount = pipeline.binRecordCounts.count(kv.first) > 0 ? pipeline.binRecordCounts.at(kv.first) : 0;
-            relabel_encoded_tile_payloads_layer_name(kv.second, binSchema.layerName, mltOptions.write_mvt_pmtiles);
-            write_single_layer_pmtiles_archive(outFile, binSchema,
-                std::move(kv.second), binCount,
-                mltOptions.coordScale, packaging.featureDictionary.values.size(), outputZoom,
-                pipeline.geoMinX, pipeline.geoMinY, pipeline.geoMaxX, pipeline.geoMaxY,
-                mltOptions.write_mvt_pmtiles
-                    ? "punkst tile-op --annotate-pts --write-mvt-pmtiles"
-                    : "punkst tile-op --annotate-pts --write-mlt-pmtiles",
-                factorMetadata);
-        }
-        geneBinsPtr->write_gene_bin_info_json(outPrefix + ".bin_counts.json");
-        write_pmtiles_index_tsv(outPrefix + ".pmtiles_index.tsv", outPrefix,
-            pipeline.totalRecordCount, geneBinsPtr->entries.size(),
-            pipeline.binRecordCounts, *geneBinsPtr);
+    std::vector<MergeSourcePlan> mergePlans(1);
+    mergePlans[0].op = this;
+    mergePlans[0].keepK = static_cast<uint32_t>(k_);
+    mergePlans[0].srcDim = coord_dim_;
+    auto result = run_point_pmtiles_pipeline(tiles.size(), "query tiles", indexed_query_rows(reader, tiles),
+        threads_, maxRamBytes_, tempDir_,
+        outPrefix, k_, use3d, queryPlan.schema, packaging.featureDictionary,
+        queryPlan.extColumns, mltOptions,
+        [&](size_t index) {
+            uint64_t bytes = 0;
+            for (const auto& plan : mergePlans) {
+                bytes = tile_memory_add(bytes, plan.op->estimateLookupBytes(tiles[index]));
+            }
+            return maxRamBytes_ ? std::min(bytes, maxRamBytes_ / 3) : bytes;
+        }, [&](size_t index, const auto& runBatch, const auto& scratch) {
+            annotateTileChunks(reader, tiles[index], mergePlans, nullptr, &annotationFeatureIndex,
+                queryPlan.ntok, icol_x, icol_y, icol_z, icol_f, queryPlan.resXY, queryPlan.resZ,
+                false, false, annoKeepAll, scratch, [&](size_t, const auto& process) {
+                    runBatch([&](AnnotatePmtilesState& state, auto& missing) {
+                        std::vector<ExtColumnValue> extValues;
+                        return process([&](const auto&, const auto& tokens, float x, float y, float z,
+                            bool featureKnown, uint32_t featureCode, const TopProbs& probs) {
+                            package_annotation(state, missing, packaging, queryPlan, mltOptions, icol_f,
+                                true, use3d, headerKvec, tokens, x, y, z, featureKnown,
+                                featureCode, probs, extValues);
+                        });
+                    });
+                });
+        });
+    if (!result.missingPackagingFeatures.empty()) {
+        warning("%s: %zu features are not present in the feature dictionary",
+            __func__, result.missingPackagingFeatures.size());
     }
+    const std::string generator = mltOptions.write_mvt_pmtiles
+        ? "punkst tile-op --annotate-pts --write-mvt-pmtiles"
+        : "punkst tile-op --annotate-pts --write-mlt-pmtiles";
+    write_point_pmtiles_archives(result, outPrefix, queryPlan.schema, geneBinsPtr, mltOptions,
+        packaging.featureDictionary.values.size(), generator, factorMetadata);
 }
 
 void TileOperator::annotateMergedSingleMoleculeToMltPmtiles(
@@ -3716,131 +3244,38 @@ void TileOperator::annotateMergedSingleMoleculeToMltPmtiles(
     std::vector<TileKey> tiles;
     reader.getTileList(tiles);
     const GeneBinInfo* geneBinsPtr = packaging.haveGeneBins ? &packaging.geneBins : nullptr;
-
-    struct MergedAnnotateWorkerState {
-        std::vector<std::ifstream> streams;
-    };
-    const auto processQueryTile = [&](const TileKey& tile,
-        MergedAnnotateWorkerState& workerState, AnnotatePmtilesState& state,
-        std::unordered_set<std::string>& missingPackagingFeatures)
-    {
-        std::vector<ExtColumnValue> extValues;
-        if (use3d) {
-            annotateMergedTile3DShared(reader, tile, workerState.streams,
-                mergePlans, featureRemap, canonicalFeatureIndex,
-                queryPlan.ntok, icol_x, icol_y, icol_z, icol_f,
-                queryPlan.resXY, queryPlan.resZ,
-                keepAllMain, keepAll, annoKeepAll, ktotal,
-                [&](const std::string&, const std::vector<std::string>& tokens,
-                    const std::string& featureName,
-                    bool featureKnown, uint32_t featureIdx,
-                    float x, float y, float z,
-                    int32_t, int32_t, int32_t, const TopProbs& merged)
-                {
-                    int32_t countValue = 0;
-                    if (!str2int32(tokens[mltOptions.icol_count], countValue)) {
-                        error("%s: Invalid line count value for feature '%s'", __func__, featureName.c_str());
-                    }
-                    uint32_t packagingFeatureIdx = 0;
-                    if (!packaging.haveGeneBins) {
-                        if (!featureKnown) {return false;}
-                        packagingFeatureIdx = featureIdx;
-                    } else if (!lookup_packaging_feature_index(featureName,
-                            packaging.packagingFeatureIndex,
-                            missingPackagingFeatures, packagingFeatureIdx)) {return false;}
-                    if (!parse_ext_column_values(tokens, queryPlan.extColumns, extValues,
-                            mltOptions.null_other)) {return false;}
-                    const std::vector<ExtColumnValue>* extValuesPtr =
-                        queryPlan.extColumns.empty() ? nullptr : &extValues;
-                    append_annotated_row_to_state(state, geneBinsPtr,
-                        queryPlan.schema, mltOptions,
-                        k2keep,
-                        queryPlan.extColumns, extValuesPtr,
-                        merged.ks.size(), featureName, packagingFeatureIdx,
-                        countValue, x, y, z, true, merged);
-                    return true;
-                },
-                __func__);
-        } else {
-            annotateMergedTile2DShared(reader, tile, workerState.streams,
-                mergePlans, featureRemap, canonicalFeatureIndex,
-                queryPlan.ntok, icol_x, icol_y, icol_f, queryPlan.resXY,
-                keepAllMain, keepAll, annoKeepAll, ktotal,
-                [&](const std::string&, const std::vector<std::string>& tokens,
-                    const std::string& featureName, bool featureKnown,
-                    uint32_t featureIdx, float x, float y,
-                    int32_t, int32_t, const TopProbs& merged)
-                {
-                    int32_t countValue = 0;
-                    if (!str2int32(tokens[mltOptions.icol_count], countValue)) {
-                        error("%s: Invalid line count value for feature '%s'", __func__, featureName.c_str());
-                    }
-                    uint32_t packagingFeatureIdx = 0;
-                    if (!packaging.haveGeneBins) {
-                        if (!featureKnown) {return false;}
-                        packagingFeatureIdx = featureIdx;
-                    } else if (!lookup_packaging_feature_index(featureName,
-                            packaging.packagingFeatureIndex,
-                            missingPackagingFeatures, packagingFeatureIdx)) {return false;}
-                    if (!parse_ext_column_values(tokens, queryPlan.extColumns, extValues,
-                            mltOptions.null_other)) {return false;}
-                    const std::vector<ExtColumnValue>* extValuesPtr =
-                        queryPlan.extColumns.empty() ? nullptr : &extValues;
-                    append_annotated_row_to_state(state, geneBinsPtr,
-                        queryPlan.schema, mltOptions,
-                        k2keep,
-                        queryPlan.extColumns, extValuesPtr,
-                        merged.ks.size(), featureName, packagingFeatureIdx,
-                        countValue, x, y, 0.0f, false, merged);
-                    return true;
-                },
-                __func__);
-        }
-    };
-    const uint8_t outputZoom = static_cast<uint8_t>(mltOptions.zoom);
-    AnnotatePmtilesPipelineResult pipeline = run_annotate_epsg3857_parallel_pipeline(
-        tiles, reader.getTileSize(), threads_, tempDir_, ktotal, use3d,
-        queryPlan.schema, packaging.featureDictionary,
-        queryPlan.extColumns,
-        mltOptions.coordScale, outputZoom,
-        mltOptions.write_mvt_pmtiles,
-        [&]() { return MergedAnnotateWorkerState{std::vector<std::ifstream>(nSources)}; },
-        processQueryTile);
-    if (pipeline.missingPackagingFeatures.size() > 0)
-    warning("%s: %zu features are not present in the feature dictionary", __func__, pipeline.missingPackagingFeatures.size());
-
-    const std::string allOutFile = outPrefix +  layer_name_suff0 + ".pmtiles";
-    pm_vector::FeatureTableSchema allSchema = queryPlan.schema;
-    allSchema.layerName = basename(allOutFile, true);
-    write_single_layer_pmtiles_archive(allOutFile, allSchema,
-        std::move(pipeline.allEncodedTiles), pipeline.totalRecordCount,
-        mltOptions.coordScale, packaging.featureDictionary.values.size(), outputZoom,
-        pipeline.geoMinX, pipeline.geoMinY, pipeline.geoMaxX, pipeline.geoMaxY,
-        mltOptions.write_mvt_pmtiles
-            ? "punkst tile-op --annotate-pts --merge-emb --write-mvt-pmtiles"
-            : "punkst tile-op --annotate-pts --merge-emb --write-mlt-pmtiles",
-        factorMetadata);
-
-    if (geneBinsPtr != nullptr) {
-        for (auto& kv : pipeline.binEncodedTiles) {
-            const std::string outFile = outPrefix + "_bin" + std::to_string(kv.first) + ".pmtiles";
-            pm_vector::FeatureTableSchema binSchema = queryPlan.schema;
-            binSchema.layerName = basename(outFile, true);
-            const uint64_t binCount = pipeline.binRecordCounts.count(kv.first) > 0
-                ? pipeline.binRecordCounts.at(kv.first) : 0;
-            relabel_encoded_tile_payloads_layer_name(kv.second, binSchema.layerName, mltOptions.write_mvt_pmtiles);
-            write_single_layer_pmtiles_archive(outFile, binSchema,
-                std::move(kv.second), binCount,
-                mltOptions.coordScale, packaging.featureDictionary.values.size(), outputZoom,
-                pipeline.geoMinX, pipeline.geoMinY, pipeline.geoMaxX, pipeline.geoMaxY,
-                mltOptions.write_mvt_pmtiles
-                    ? "punkst tile-op --annotate-pts --merge-emb --write-mvt-pmtiles"
-                    : "punkst tile-op --annotate-pts --merge-emb --write-mlt-pmtiles",
-                factorMetadata);
-        }
-        geneBinsPtr->write_gene_bin_info_json(outPrefix + ".bin_counts.json");
-        write_pmtiles_index_tsv(outPrefix + ".pmtiles_index.tsv", outPrefix,
-            pipeline.totalRecordCount, geneBinsPtr->entries.size(),
-            pipeline.binRecordCounts, *geneBinsPtr);
+    auto result = run_point_pmtiles_pipeline(tiles.size(), "query tiles", indexed_query_rows(reader, tiles),
+        threads_, maxRamBytes_, tempDir_,
+        outPrefix, ktotal, use3d, queryPlan.schema, packaging.featureDictionary,
+        queryPlan.extColumns, mltOptions,
+        [&](size_t index) {
+            uint64_t bytes = 0;
+            for (const auto& plan : mergePlans) {
+                bytes = tile_memory_add(bytes, plan.op->estimateLookupBytes(tiles[index]));
+            }
+            return maxRamBytes_ ? std::min(bytes, maxRamBytes_ / 3) : bytes;
+        }, [&](size_t index, const auto& runBatch, const auto& scratch) {
+            annotateTileChunks(reader, tiles[index], mergePlans, &featureRemap, &canonicalFeatureIndex,
+                queryPlan.ntok, icol_x, icol_y, icol_z, icol_f, queryPlan.resXY, queryPlan.resZ,
+                keepAllMain, keepAll, annoKeepAll, scratch, [&](size_t, const auto& process) {
+                    runBatch([&](AnnotatePmtilesState& state, auto& missing) {
+                        std::vector<ExtColumnValue> extValues;
+                        return process([&](const auto&, const auto& tokens, float x, float y, float z,
+                            bool featureKnown, uint32_t featureCode, const TopProbs& probs) {
+                            package_annotation(state, missing, packaging, queryPlan, mltOptions, icol_f,
+                                true, use3d, k2keep, tokens, x, y, z, featureKnown,
+                                featureCode, probs, extValues);
+                        });
+                    });
+                });
+        });
+    if (!result.missingPackagingFeatures.empty()) {
+        warning("%s: %zu features are not present in the feature dictionary",
+            __func__, result.missingPackagingFeatures.size());
     }
+    const std::string generator = mltOptions.write_mvt_pmtiles
+        ? "punkst tile-op --annotate-pts --merge-emb --write-mvt-pmtiles"
+        : "punkst tile-op --annotate-pts --merge-emb --write-mlt-pmtiles";
+    write_point_pmtiles_archives(result, outPrefix, queryPlan.schema, geneBinsPtr, mltOptions,
+        packaging.featureDictionary.values.size(), generator, factorMetadata);
 }

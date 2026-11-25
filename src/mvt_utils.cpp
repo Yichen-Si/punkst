@@ -407,16 +407,7 @@ std::vector<uint32_t> polygon_geometry(std::vector<std::pair<int32_t, int32_t>> 
     return geom;
 }
 
-void write_layer(std::string& tileOut,
-    const FeatureTableSchema& schema,
-    LayerTable& table,
-    const std::vector<std::string>& featureMessages) {
-    std::string layer;
-    add_uint32(layer, 15, 2);
-    add_string(layer, 1, schema.layerName);
-    for (const auto& feature : featureMessages) {
-        add_bytes(layer, 2, feature);
-    }
+void append_layer_properties(std::string& layer, const FeatureTableSchema& schema, const LayerTable& table) {
     for (const auto& key : table.keys) {
         add_string(layer, 3, key);
     }
@@ -424,6 +415,15 @@ void write_layer(std::string& tileOut,
         add_bytes(layer, 4, encode_value_message(value));
     }
     add_uint32(layer, 5, schema.extent);
+}
+
+void write_layer(std::string& tileOut, const FeatureTableSchema& schema,
+    const LayerTable& table, const std::vector<std::string>& featureMessages) {
+    std::string layer;
+    add_uint32(layer, 15, 2);
+    add_string(layer, 1, schema.layerName);
+    for (const auto& feature : featureMessages) add_bytes(layer, 2, feature);
+    append_layer_properties(layer, schema, table);
     add_bytes(tileOut, 3, layer);
 }
 
@@ -439,13 +439,15 @@ std::string encode_point_tile_impl(const FeatureTableSchema& schema,
     for (const auto& col : schema.columns) {
         table.keys.push_back(col.name);
     }
-    std::vector<std::string> features;
-    features.reserve(rowCount);
+    std::string layer;
+    add_uint32(layer, 15, 2);
+    add_string(layer, 1, schema.layerName);
+    std::string feature;
     for (size_t outRow = 0; outRow < rowCount; ++outRow) {
         const size_t row = order == nullptr ? outRow : (*order)[outRow];
         const std::vector<uint32_t> tags =
             build_feature_tags(table, schema, tile.columns, stringDictionary, row);
-        std::string feature;
+        feature.clear();
         if (!tile.featureIds.empty()) {
             add_uint64(feature, 1, tile.featureIds[row]);
         }
@@ -454,11 +456,14 @@ std::string encode_point_tile_impl(const FeatureTableSchema& schema,
         }
         add_uint32(feature, 3, GEOM_POINT);
         add_packed_uint32(feature, 4, point_geometry(tile.localX[row], tile.localY[row]));
-        features.push_back(std::move(feature));
+        add_bytes(layer, 2, feature);
     }
-    std::string out;
-    write_layer(out, schema, table, features);
-    return out;
+    append_layer_properties(layer, schema, table);
+    std::string prefix;
+    write_key(prefix, 3, WT_LEN);
+    write_varint(prefix, layer.size());
+    layer.insert(0, prefix);
+    return layer;
 }
 
 std::string encode_polygon_tile_impl(const FeatureTableSchema& schema,

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <ctime>
 #include <memory>
+#include <mutex>
 
 namespace logger {
 
@@ -25,33 +26,34 @@ private:
     LogLevel level = LogLevel::NOTICE;
     bool use_color = true;
     std::ostream* out = &std::cerr;
-
-    static Logger* instance;
+    std::mutex mutex;
 
     Logger() = default;
 
 public:
     static Logger& getInstance() {
-        if (!instance) {
-            instance = new Logger();
-        }
+        static Logger* const instance = new Logger();
         return *instance;
     }
 
     void setLevel(LogLevel new_level) {
+        const std::lock_guard<std::mutex> lock(mutex);
         level = new_level;
     }
 
     void setUseColor(bool color) {
+        const std::lock_guard<std::mutex> lock(mutex);
         use_color = color;
     }
 
     void setOutputStream(std::ostream& stream) {
+        const std::lock_guard<std::mutex> lock(mutex);
         out = &stream;
     }
 
     template<typename... Args>
     void log(LogLevel msg_level, const char* format, Args... args) {
+        const std::lock_guard<std::mutex> lock(mutex);
         if (msg_level > level) return;
 
         // Format time
@@ -132,9 +134,6 @@ public:
         *out << ss.str() << std::endl;
     }
 };
-
-// Initialize the static instance
-inline Logger* Logger::instance = nullptr;
 
 // Global helper functions
 template<typename... Args>

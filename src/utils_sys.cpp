@@ -1,7 +1,10 @@
 #include "utils_sys.hpp"
 #include <unistd.h>
 #include <cerrno>
+#include <cinttypes>
+#include <fcntl.h>
 #include <limits>
+#include <sys/stat.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/task_info.h>
@@ -193,34 +196,86 @@ void write_binary(const std::filesystem::path& path, const std::string& data) {
 }
 
 RandomAccessFile::RandomAccessFile(std::filesystem::path path)
-    : path_(std::move(path)), in_(path_, std::ios::binary) {
-    if (!in_.is_open()) {
+    : path_(std::move(path)), fd_(::open(path_.c_str(), O_RDONLY | O_CLOEXEC)) {
+    if (fd_ < 0) {
         error("%s: cannot open %s", __func__, path_.string().c_str());
     }
-    in_.seekg(0, std::ios::end);
-    const std::streamoff n = in_.tellg();
-    if (n < 0) {
+    struct stat info{};
+    if (::fstat(fd_, &info) != 0 || info.st_size < 0) {
+        ::close(fd_);
         error("%s: failed sizing %s", __func__, path_.string().c_str());
     }
-    size_ = static_cast<uint64_t>(n);
-    in_.seekg(0, std::ios::beg);
+    size_ = static_cast<uint64_t>(info.st_size);
 }
 
-std::vector<uint8_t> RandomAccessFile::read(uint64_t off, size_t n) {
+RandomAccessFile::~RandomAccessFile() { ::close(fd_); }
+
+void RandomAccessFile::read_into(uint64_t off, void* data, size_t n) const {
+    if (off > size_ || static_cast<uint64_t>(n) > size_ - off) {
+        error("%s: read outside file %s", __func__, path_.string().c_str());
+    }
+    if (!read_exact_at(fd_, off, data, n)) {
+        error("%s: failed reading %s", __func__, path_.string().c_str());
+    }
+}
+
+std::vector<uint8_t> RandomAccessFile::read(uint64_t off, size_t n) const {
     if (off > size_ || static_cast<uint64_t>(n) > size_ - off) {
         error("%s: read outside file %s", __func__, path_.string().c_str());
     }
     std::vector<uint8_t> out(n);
-    if (n == 0) {
-        return out;
-    }
-    in_.clear();
-    in_.seekg(static_cast<std::streamoff>(off), std::ios::beg);
-    in_.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(n));
-    if (!in_.good()) {
-        error("%s: failed reading %s", __func__, path_.string().c_str());
-    }
+    read_into(off, out.data(), out.size());
     return out;
+}
+
+bool read_exact_at(int fd, uint64_t offset, void* buf, size_t len) {
+    const auto maxOffset = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+    if (offset > maxOffset || len > maxOffset - offset) return false;
+    auto* bytes = static_cast<char*>(buf);
+    size_t done = 0;
+    while (done < len) {
+        const size_t count = std::min(len - done, static_cast<size_t>(std::numeric_limits<ssize_t>::max()));
+        const ssize_t got = ::pread(fd, bytes + done, count, static_cast<off_t>(offset + done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        done += static_cast<size_t>(got);
+    }
+    return true;
+}
+
+std::vector<uint64_t> indexed_range_cuts(const std::string& filename,
+    uint64_t begin, uint64_t end, size_t maxChunks, uint64_t recordBytes) {
+    if (!maxChunks || end < begin || end > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
+        (recordBytes && (end - begin) % recordBytes != 0)) {
+        error("Invalid indexed byte range in %s", filename.c_str());
+    }
+    const uint64_t span = end - begin;
+    const size_t count = std::min<uint64_t>(maxChunks, 1 + (span ? (span - 1) / (1 << 20) : 0));
+    std::vector<uint64_t> cuts(count + 1, begin);
+    cuts.back() = end;
+    if (count <= 1) return cuts;
+    if (recordBytes) {
+        for (size_t i = 1; i < count; ++i) cuts[i] = begin + (span / recordBytes / count) * i * recordBytes;
+    } else {
+        std::ifstream in(filename, std::ios::binary);
+        for (size_t i = 1; i < count; ++i) {
+            const uint64_t cut = begin + (span / count) * i;
+            if (cut <= cuts[i - 1]) {
+                cuts[i] = cuts[i - 1];
+                continue;
+            }
+            in.clear();
+            in.seekg(static_cast<std::streamoff>(cut - 1));
+            if (!in) error("Cannot seek %s to byte %" PRIu64, filename.c_str(), cut);
+            const auto length = static_cast<std::streamsize>(end - cut + 1);
+            in.ignore(length, '\n');
+            if (in.bad() || (in.eof() && in.gcount() < length)) {
+                error("Indexed text input ended before the end of its byte range in %s", filename.c_str());
+            }
+            cuts[i] = cut - 1 + static_cast<uint64_t>(in.gcount());
+        }
+    }
+    return cuts;
 }
 
 uint16_t RandomAccessFile::read_u16_at(uint64_t off, bool le) {

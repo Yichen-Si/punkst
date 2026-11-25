@@ -1,4 +1,5 @@
 #include "tileoperator.hpp"
+#include "tile_work.hpp"
 #include "region_query.hpp"
 #include <cstdio>
 #include <numeric>
@@ -10,6 +11,57 @@
 #include <tbb/parallel_for.h>
 
 namespace {
+
+class MaskPathStore {
+public:
+    explicit MaskPathStore(const std::filesystem::path& parent) : scratch_(parent) {}
+
+    template<class Fragment>
+    Fragment append(const Clipper2Lib::Paths64& paths) {
+        if (paths.empty()) return {};
+        const std::lock_guard<std::mutex> lock(mutex_);
+        if (!file_.is_open()) {
+            file_.open(scratch_.path(0, 0), std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
+        }
+        file_.seekp(static_cast<std::streamoff>(offset_));
+        const uint64_t start = offset_;
+        for (const auto& path : paths) {
+            const uint64_t count = path.size();
+            file_.write(reinterpret_cast<const char*>(&count), sizeof(count));
+            file_.write(reinterpret_cast<const char*>(path.data()), count * sizeof(Clipper2Lib::Point64));
+            offset_ += sizeof(count) + count * sizeof(Clipper2Lib::Point64);
+        }
+        if (!file_) error("Factor masks: cannot write polygon fragment");
+        return Fragment{start, offset_ - start, paths.size()};
+    }
+
+    template<class Fragment>
+    void read(const Fragment& fragment, Clipper2Lib::Paths64& paths) {
+        if (fragment.paths == 0) return;
+        file_.seekg(static_cast<std::streamoff>(fragment.offset));
+        uint64_t remaining = fragment.bytes;
+        for (uint64_t i = 0; i < fragment.paths; ++i) {
+            uint64_t count = 0;
+            if (remaining < sizeof(count) || !file_.read(reinterpret_cast<char*>(&count), sizeof(count)) ||
+                count > (remaining - sizeof(count)) / sizeof(Clipper2Lib::Point64)) {
+                error("Factor masks: invalid polygon fragment");
+            }
+            remaining -= sizeof(count);
+            auto& path = paths.emplace_back(static_cast<size_t>(count));
+            const size_t bytes = count * sizeof(Clipper2Lib::Point64);
+            if (!file_.read(reinterpret_cast<char*>(path.data()), bytes)) {
+                error("Factor masks: truncated polygon fragment");
+            }
+            remaining -= bytes;
+        }
+    }
+
+private:
+    TileOutputScratch scratch_;
+    std::fstream file_;
+    std::mutex mutex_;
+    uint64_t offset_ = 0;
+};
 
 enum class TemplateGeoJSONKind {
     RootFeatureCollection,
@@ -470,18 +522,16 @@ void TileOperator::profileSoftFactorMasks(const std::string& outPrefix,
         }
     };
 
-    if (threads_ > 1 && blocks_.size() > 1) {
-        tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-        tbb::combinable<Stage1Accum> tls([&] { return Stage1Accum(K_); });
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, blocks_.size()),
-            [&](const tbb::blocked_range<size_t>& range) {
-                std::ifstream in = openTileStream();
-                auto& local = tls.local();
-                for (size_t bi = range.begin(); bi < range.end(); ++bi) {
-                    processStage1Tile(bi, in, local);
-                }
-            });
-        tls.combine_each([&](const Stage1Accum& local) {
+    {
+        TileWorkScheduler scheduler(threads_, maxRamBytes_);
+        std::mutex reduce;
+        scheduler.run(blocks_.size(), "Focal mask", [&](size_t i) {
+            return estimateRasterBytes(blocks_[i], 32, (120 + 16 * k_));
+        }, [&](size_t i, size_t) {
+            auto in = openTileStream();
+            Stage1Accum local(K_);
+            processStage1Tile(i, in, local);
+            const std::lock_guard<std::mutex> lock(reduce);
             for (size_t k = 0; k < stage1Global.histMask.size(); ++k) {
                 stage1Global.histMask[k] += local.histMask[k];
                 stage1Global.histGlobal[k] += local.histGlobal[k];
@@ -491,11 +541,6 @@ void TileOperator::profileSoftFactorMasks(const std::string& outPrefix,
             stage1Global.badFactor += local.badFactor;
             stage1Global.collisions += local.collisions;
         });
-    } else {
-        std::ifstream in = openTileStream();
-        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-            processStage1Tile(bi, in, stage1Global);
-        }
     }
     const auto tStage1 = std::chrono::steady_clock::now();
 
@@ -662,18 +707,16 @@ void TileOperator::profileSoftFactorMasks(const std::string& outPrefix,
         }
     };
 
-    if (threads_ > 1 && blocks_.size() > 1) {
-        tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-        tbb::combinable<Stage3Accum> tls([&] { return Stage3Accum(nSelected, nPairs); });
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, blocks_.size()),
-            [&](const tbb::blocked_range<size_t>& range) {
-                std::ifstream in = openTileStream();
-                auto& local = tls.local();
-                for (size_t bi = range.begin(); bi < range.end(); ++bi) {
-                    processStage3Tile(bi, in, local);
-                }
-            });
-        tls.combine_each([&](const Stage3Accum& local) {
+    {
+        TileWorkScheduler scheduler(threads_, maxRamBytes_);
+        std::mutex reduce;
+        scheduler.run(blocks_.size(), "Mask overlap", [&](size_t i) {
+            return estimateRasterBytes(blocks_[i], 32 + nSelected, (120 + 16 * k_));
+        }, [&](size_t i, size_t) {
+            auto in = openTileStream();
+            Stage3Accum local(nSelected, nPairs);
+            processStage3Tile(i, in, local);
+            const std::lock_guard<std::mutex> lock(reduce);
             for (size_t i = 0; i < nSelected; ++i) {
                 stage3Global.maskArea[i] += local.maskArea[i];
             }
@@ -683,11 +726,6 @@ void TileOperator::profileSoftFactorMasks(const std::string& outPrefix,
                 stage3Global.mass2Intersection[i] += local.mass2Intersection[i];
             }
         });
-    } else {
-        std::ifstream in = openTileStream();
-        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-            processStage3Tile(bi, in, stage3Global);
-        }
     }
     const auto tStage3 = std::chrono::steady_clock::now();
 
@@ -795,6 +833,7 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
 
     const uint32_t INVALID = std::numeric_limits<uint32_t>::max();
     const auto t0 = std::chrono::steady_clock::now();
+    MaskPathStore pathStore(tempDir_);
     std::vector<SoftMaskTileResult> perTile(blocks_.size());
     StageAccum globalAccum(K_);
 
@@ -871,11 +910,11 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
                     Clipper2Lib::Paths64 polys;
                     if (ccl.compTouchesBorder[cid]) {
                         polys = normalizeMaskPolygons(buildMaskComponentRuns(ccl, cid, tileOut.geom));
-                        factorOut.borderPolys[static_cast<size_t>(cid)] = std::move(polys);
+                        factorOut.borderPolys[static_cast<size_t>(cid)] = pathStore.append<PolygonFragment>(polys);
                     } else { // Internal: finalize (normalize + simplify)
                         polys = buildMaskComponentPolygons(ccl, cid, tileOut.geom, minHoleArea, simplifyTolerance);
                         if (!polys.empty()) {
-                            factorOut.interiorPolys.push_back(std::move(polys));
+                            factorOut.interiorPolys.push_back(pathStore.append<PolygonFragment>(polys));
                         }
                     }
                 }
@@ -904,7 +943,7 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
             }
 
             if (!skipBoundaries && !factorOut.borderCompAreas.empty()) {
-                std::vector<Clipper2Lib::Paths64> compactBorderPolys(factorOut.borderCompAreas.size());
+                std::vector<PolygonFragment> compactBorderPolys(factorOut.borderCompAreas.size());
                 for (size_t i = 0; i < borderCidOrder.size(); ++i) {
                     compactBorderPolys[i] = std::move(factorOut.borderPolys[borderCidOrder[i]]);
                 }
@@ -920,18 +959,16 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
         perTile[bi] = std::move(tileOut);
     };
 
-    if (threads_ > 1 && blocks_.size() > 1) {
-        tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-        tbb::combinable<StageAccum> tls([&] { return StageAccum(K_); });
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, blocks_.size()),
-            [&](const tbb::blocked_range<size_t>& range) {
-                std::ifstream in = openTileStream();
-                auto& local = tls.local();
-                for (size_t bi = range.begin(); bi < range.end(); ++bi) {
-                    processTile(bi, in, local);
-                }
-            });
-        tls.combine_each([&](const StageAccum& local) {
+    {
+        TileWorkScheduler scheduler(threads_, maxRamBytes_);
+        std::mutex reduce;
+        scheduler.run(blocks_.size(), "Soft factor mask", [&](size_t i) {
+            return estimateRasterBytes(blocks_[i], 48, (32 + 16 * k_));
+        }, [&](size_t i, size_t) {
+            auto in = openTileStream();
+            StageAccum local(K_);
+            processTile(i, in, local);
+            const std::lock_guard<std::mutex> lock(reduce);
             for (size_t k = 0; k < globalAccum.tileCount.size(); ++k) {
                 globalAccum.tileCount[k] += local.tileCount[k];
             }
@@ -939,15 +976,10 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
             globalAccum.badFactor += local.badFactor;
             globalAccum.collisions += local.collisions;
         });
-    } else {
-        std::ifstream in = openTileStream();
-        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-            processTile(bi, in, globalAccum);
-        }
     }
     const auto tStage1 = std::chrono::steady_clock::now();
 
-    std::vector<Clipper2Lib::Paths64> finalPathsByFactor(static_cast<size_t>(K_));
+    std::vector<std::vector<PolygonFragment>> finalPathsByFactor(static_cast<size_t>(K_));
     std::vector<uint64_t> finalArea(static_cast<size_t>(K_), 0);
     std::vector<uint64_t> finalComponents(static_cast<size_t>(K_), 0);
     std::vector<std::unordered_map<uint64_t, uint64_t>> componentHist(static_cast<size_t>(K_));
@@ -962,11 +994,8 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
                 componentHist[static_cast<size_t>(factorRes.factor)][static_cast<uint64_t>(area)] += 1;
             }
             if (!skipBoundaries) {
-                for (const auto& polys : factorRes.interiorPolys) {
-                    finalPathsByFactor[static_cast<size_t>(factorRes.factor)].insert(
-                        finalPathsByFactor[static_cast<size_t>(factorRes.factor)].end(),
-                        polys.begin(), polys.end());
-                }
+                auto& fragments = finalPathsByFactor[static_cast<size_t>(factorRes.factor)];
+                fragments.insert(fragments.end(), factorRes.interiorPolys.begin(), factorRes.interiorPolys.end());
             }
         }
     }
@@ -984,15 +1013,11 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
             if (ref.localCid >= factorRes.borderPolys.size()) {
                 continue;
             }
-            rootPaths.insert(rootPaths.end(),
-                factorRes.borderPolys[ref.localCid].begin(),
-                factorRes.borderPolys[ref.localCid].end());
+            pathStore.read(factorRes.borderPolys[ref.localCid], rootPaths);
         }
         Clipper2Lib::Paths64 merged = cleanupMaskPolygons(rootPaths, minHoleArea, simplifyTolerance);
         if (merged.empty()) continue;
-        finalPathsByFactor[static_cast<size_t>(factor)].insert(
-            finalPathsByFactor[static_cast<size_t>(factor)].end(),
-            merged.begin(), merged.end());
+        finalPathsByFactor[static_cast<size_t>(factor)].push_back(pathStore.append<PolygonFragment>(merged));
     }
     const auto tStage2 = std::chrono::steady_clock::now();
 
@@ -1009,11 +1034,21 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
         if (writeTemplateJSON) {
             templateGeoJSONData = load_template_json(templateGeoJSON);
         }
-        nlohmann::json features = nlohmann::json::array();
+        std::ofstream geojsonOut(outGeoJSON);
+        if (!geojsonOut) error("%s: Cannot open output file %s", __func__, outGeoJSON.c_str());
+        geojsonOut << "{\"type\":\"FeatureCollection\",\"features\":[";
+        bool first = true;
         for (int32_t k = 0; k < K_; ++k) {
-            if (finalPathsByFactor[static_cast<size_t>(k)].empty()) continue;
-            Clipper2Lib::Paths64 factorPaths = normalizeMaskPolygons(
-                finalPathsByFactor[static_cast<size_t>(k)]);
+            const auto& fragments = finalPathsByFactor[static_cast<size_t>(k)];
+            if (fragments.empty()) continue;
+            Clipper2Lib::Paths64 paths;
+            uint64_t bytes = 0;
+            for (const auto& frag : fragments) bytes = tile_memory_add(bytes, frag.bytes);
+            if (maxRamBytes_ && bytes > maxRamBytes_ / 4) {
+                warning("Factor masks: polygon assembly for factor %d may exceed the RAM target", k);
+            }
+            for (const auto& frag : fragments) pathStore.read(frag, paths);
+            Clipper2Lib::Paths64 factorPaths = normalizeMaskPolygons(paths);
             if (factorPaths.empty()) continue;
             nlohmann::json feature;
             feature["type"] = "Feature";
@@ -1028,19 +1063,13 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
                 const std::string outFactor = factorOutPrefix + ".k" + std::to_string(k) + ".geojson";
                 write_factor_template_geojson(outFactor, templateGeoJSONData, k, feature);
             }
-            features.push_back(std::move(feature));
+            if (!first) geojsonOut << ',';
+            first = false;
+            geojsonOut << feature.dump();
         }
-        nlohmann::json featureCollection;
-        featureCollection["type"] = "FeatureCollection";
-        featureCollection["features"] = std::move(features);
-
-        std::ofstream geojsonOut(outGeoJSON);
-        if (!geojsonOut.is_open()) {
-            error("%s: Cannot open output file %s", __func__, outGeoJSON.c_str());
-        }
-        geojsonOut << featureCollection.dump();
-        geojsonOut << "\n";
+        geojsonOut << "]}\n";
         geojsonOut.close();
+        if (!geojsonOut) error("%s: Cannot write %s", __func__, outGeoJSON.c_str());
     }
 
     const auto tDone = std::chrono::steady_clock::now();
@@ -1278,44 +1307,38 @@ void TileOperator::softMaskComposition(const std::string& outPrefix,
             return;
         }
 
-        for (const SoftMaskSparseRec& stored : tileData.records) {
-            for (size_t maskIdx : insideMasks) {
+        const size_t maskCount = insideMasks.size() + partialMasks.size();
+        const auto reduceMask = [&](size_t mi) {
+            const bool inside = mi < insideMasks.size();
+            const size_t maskIdx = inside ? insideMasks[mi] : partialMasks[mi - insideMasks.size()];
+            for (const SoftMaskSparseRec& stored : tileData.records) {
+                if (!inside) {
+                    const size_t y = stored.localIdx / tileData.geom.W;
+                    const size_t x = stored.localIdx % tileData.geom.W;
+                    const float px = (tileData.geom.pixX0 + static_cast<double>(x) + 0.5) * pixelResolution;
+                    const float py = (tileData.geom.pixY0 + static_cast<double>(y) + 0.5) * pixelResolution;
+                    if (!masks[maskIdx].region.containsPoint(px, py, &tileData.geom.key)) continue;
+                }
                 accumulateRecord(accum, maskIdx, stored.rec);
             }
-
-            if (partialMasks.empty()) {
-                continue;
-            }
-
-            const size_t localIdx = static_cast<size_t>(stored.localIdx);
-            const size_t localY = localIdx / tileData.geom.W;
-            const size_t localX = localIdx - localY * tileData.geom.W;
-            const double x = (static_cast<double>(tileData.geom.pixX0) +
-                static_cast<double>(localX) + 0.5) * pixelResolution;
-            const double y = (static_cast<double>(tileData.geom.pixY0) +
-                static_cast<double>(localY) + 0.5) * pixelResolution;
-
-            for (size_t maskIdx : partialMasks) {
-                if (masks[maskIdx].region.containsPoint(
-                        static_cast<float>(x), static_cast<float>(y), &tileData.geom.key)) {
-                    accumulateRecord(accum, maskIdx, stored.rec);
-                }
-            }
+        };
+        if (threads_ > 1 && maskCount > 1 && tileData.records.size() >= 16384) {
+            tbb::parallel_for(size_t{0}, maskCount, reduceMask);
+        } else {
+            for (size_t mi = 0; mi < maskCount; ++mi) reduceMask(mi);
         }
     };
 
-    if (threads_ > 1 && blocksToProcess.size() > 1) { // parallelize over tiles
-        tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-        tbb::combinable<StageAccum> tls([&] { return StageAccum(K_, nMasks); });
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, blocksToProcess.size()),
-            [&](const tbb::blocked_range<size_t>& range) {
-                std::ifstream in = openTileStream();
-                auto& local = tls.local();
-                for (size_t i = range.begin(); i < range.end(); ++i) {
-                    processTile(blocksToProcess[i], in, local);
-                }
-            });
-        tls.combine_each([&](const StageAccum& local) {
+    {
+        TileWorkScheduler scheduler(threads_, maxRamBytes_);
+        std::mutex reduce;
+        scheduler.run(blocksToProcess.size(), "Mask composition", [&](size_t i) {
+            return estimateRasterBytes(blocks_[blocksToProcess[i]], 4, (120 + 16 * k_)) + tile_memory_bytes(8.L * K_ * nMasks);
+        }, [&](size_t i, size_t) {
+            auto in = openTileStream();
+            StageAccum local(K_, nMasks);
+            processTile(blocksToProcess[i], in, local);
+            const std::lock_guard<std::mutex> lock(reduce);
             for (size_t i = 0; i < globalAccum.globalHist.size(); ++i) {
                 globalAccum.globalHist[i] += local.globalHist[i];
             }
@@ -1329,11 +1352,6 @@ void TileOperator::softMaskComposition(const std::string& outPrefix,
             globalAccum.badFactor += local.badFactor;
             globalAccum.collisions += local.collisions;
         });
-    } else {
-        std::ifstream in = openTileStream();
-        for (size_t bi : blocksToProcess) {
-            processTile(bi, in, globalAccum);
-        }
     }
 
     const double globalTotal = skipGlobalHistogram ? 0.0 : std::accumulate(
@@ -1406,6 +1424,8 @@ void TileOperator::hardFactorMask(const std::string& outPrefix, uint32_t minComp
         explicit StageAccum(int32_t K_) : tileCount(static_cast<size_t>(K_), 0) {}
     };
 
+    MaskPathStore pathStore(tempDir_);
+    TileOutputScratch cclScratch(tempDir_);
     std::vector<TileCCL> perTile(blocks_.size());
     StageAccum globalAccum(K_);
 
@@ -1422,7 +1442,8 @@ void TileOperator::hardFactorMask(const std::string& outPrefix, uint32_t minComp
     auto processTile = [&](size_t bi, std::ifstream& in, StageAccum& accum) {
         DenseTile dense;
         loadDenseTile(blocks_[bi], in, dense, BG, accum.outOfRange, accum.badLabel);
-        perTile[bi] = tileLocalCCL(dense, BG);
+        perTile[bi] = tileLocalCCL(dense, BG, nullptr, !skipBoundaries,
+            maxRamBytes_ && !skipBoundaries ? cclScratch.path(bi, 0) : std::filesystem::path{});
         std::vector<uint8_t> seen(static_cast<size_t>(K), 0);
         for (uint8_t lbl : dense.lab) {
             if (lbl < BG) seen[static_cast<size_t>(lbl)] = 1;
@@ -1432,33 +1453,26 @@ void TileOperator::hardFactorMask(const std::string& outPrefix, uint32_t minComp
         }
     };
 
-    if (threads_ > 1 && blocks_.size() > 1) {
-        tbb::global_control global_limit(tbb::global_control::max_allowed_parallelism, static_cast<size_t>(threads_));
-        tbb::combinable<StageAccum> tls([&] { return StageAccum(K_); });
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, blocks_.size()),
-            [&](const tbb::blocked_range<size_t>& range) {
-                std::ifstream in = openTileStream();
-                auto& local = tls.local();
-                for (size_t bi = range.begin(); bi < range.end(); ++bi) {
-                    processTile(bi, in, local);
-                }
-            });
-        tls.combine_each([&](const StageAccum& local) {
+    {
+        TileWorkScheduler scheduler(threads_, maxRamBytes_);
+        std::mutex reduce;
+        scheduler.run(blocks_.size(), "Hard factor mask", [&](size_t i) {
+            return estimateRasterBytes(blocks_[i], 48, usesRasterResolutionOverride() ? 192 : 0);
+        }, [&](size_t i, size_t) {
+            auto in = openTileStream();
+            StageAccum local(K_);
+            processTile(i, in, local);
+            const std::lock_guard<std::mutex> lock(reduce);
             for (size_t k = 0; k < globalAccum.tileCount.size(); ++k) {
                 globalAccum.tileCount[k] += local.tileCount[k];
             }
             globalAccum.outOfRange += local.outOfRange;
             globalAccum.badLabel += local.badLabel;
         });
-    } else {
-        std::ifstream in = openTileStream();
-        for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-            processTile(bi, in, globalAccum);
-        }
     }
     const auto tStage1 = std::chrono::steady_clock::now();
 
-    std::vector<Clipper2Lib::Paths64> finalPathsByFactor(static_cast<size_t>(K), Clipper2Lib::Paths64{});
+    std::vector<std::vector<PolygonFragment>> finalPathsByFactor(static_cast<size_t>(K));
     std::vector<uint64_t> finalArea(static_cast<size_t>(K), 0);
     std::vector<uint64_t> finalComponents(static_cast<size_t>(K), 0);
     std::vector<std::unordered_map<uint64_t, uint64_t>> componentHist(static_cast<size_t>(K));
@@ -1488,9 +1502,7 @@ void TileOperator::hardFactorMask(const std::string& outPrefix, uint32_t minComp
                     Clipper2Lib::Paths64 oldPolys = buildLabelComponentPolygons(
                         t.pixelCid, geom.W, oldCid, remapInfo.oldCompBox[oldCid], geom, 0, 0.0);
                     if (!oldPolys.empty()) {
-                    finalPathsByFactor[static_cast<size_t>(lbl)].insert(
-                        finalPathsByFactor[static_cast<size_t>(lbl)].end(),
-                            oldPolys.begin(), oldPolys.end());
+                    finalPathsByFactor[static_cast<size_t>(lbl)].push_back(pathStore.append<PolygonFragment>(oldPolys));
                     }
                 }
             } else if (newCid < newCidToOld.size()) {
@@ -1588,9 +1600,7 @@ void TileOperator::hardFactorMask(const std::string& outPrefix, uint32_t minComp
         }
         Clipper2Lib::Paths64 merged = cleanupMaskPolygons(rootPaths, 0, 0.0);
         if (merged.empty()) continue;
-        finalPathsByFactor[static_cast<size_t>(factor)].insert(
-            finalPathsByFactor[static_cast<size_t>(factor)].end(),
-            merged.begin(), merged.end());
+        finalPathsByFactor[static_cast<size_t>(factor)].push_back(pathStore.append<PolygonFragment>(merged));
     }
     const auto tStage2 = std::chrono::steady_clock::now();
 
@@ -1607,10 +1617,21 @@ void TileOperator::hardFactorMask(const std::string& outPrefix, uint32_t minComp
         if (writeTemplateJSON) {
             templateGeoJSONData = load_template_json(templateGeoJSON);
         }
-        nlohmann::json features = nlohmann::json::array();
+        std::ofstream geojsonOut(outGeoJSON);
+        if (!geojsonOut) error("%s: Cannot open output file %s", __func__, outGeoJSON.c_str());
+        geojsonOut << "{\"type\":\"FeatureCollection\",\"features\":[";
+        bool first = true;
         for (int32_t k = 0; k < K; ++k) {
-            if (finalPathsByFactor[static_cast<size_t>(k)].empty()) continue;
-            Clipper2Lib::Paths64 factorPaths = cleanupMaskPolygons(finalPathsByFactor[static_cast<size_t>(k)], 0, 0.0);
+            const auto& fragments = finalPathsByFactor[static_cast<size_t>(k)];
+            if (fragments.empty()) continue;
+            Clipper2Lib::Paths64 paths;
+            uint64_t bytes = 0;
+            for (const auto& frag : fragments) bytes = tile_memory_add(bytes, frag.bytes);
+            if (maxRamBytes_ && bytes > maxRamBytes_ / 4) {
+                warning("Factor masks: polygon assembly for factor %d may exceed the RAM target", k);
+            }
+            for (const auto& frag : fragments) pathStore.read(frag, paths);
+            Clipper2Lib::Paths64 factorPaths = cleanupMaskPolygons(paths, 0, 0.0);
             if (factorPaths.empty()) continue;
             nlohmann::json feature;
             feature["type"] = "Feature";
@@ -1625,18 +1646,13 @@ void TileOperator::hardFactorMask(const std::string& outPrefix, uint32_t minComp
                 const std::string outFactor = factorOutPrefix + ".k" + std::to_string(k) + ".geojson";
                 write_factor_template_geojson(outFactor, templateGeoJSONData, k, feature);
             }
-            features.push_back(std::move(feature));
+            if (!first) geojsonOut << ',';
+            first = false;
+            geojsonOut << feature.dump();
         }
-        nlohmann::json featureCollection;
-        featureCollection["type"] = "FeatureCollection";
-        featureCollection["features"] = std::move(features);
-        std::ofstream geojsonOut(outGeoJSON);
-        if (!geojsonOut.is_open()) {
-            error("%s: Cannot open output file %s", __func__, outGeoJSON.c_str());
-        }
-        geojsonOut << featureCollection.dump();
-        geojsonOut << "\n";
+        geojsonOut << "]}\n";
         geojsonOut.close();
+        if (!geojsonOut) error("%s: Cannot write %s", __func__, outGeoJSON.c_str());
     }
 
     const auto tDone = std::chrono::steady_clock::now();
