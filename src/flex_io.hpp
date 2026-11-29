@@ -13,6 +13,11 @@ namespace flexio {
 std::string normalize_uri(const std::string& uri);
 bool is_remote_uri(const std::string& uri);
 
+// Why the most recent open() or read_at() on the calling thread failed
+// (for example the libcurl error text, the HTTP status and the URL).
+// Empty when nothing has failed on this thread.
+const std::string& last_error();
+
 class FlexReader {
 public:
     virtual ~FlexReader() = default;
@@ -57,11 +62,13 @@ private:
 
     bool init_handle();
     void configure_common_options();
-    bool probe_range_support();
+    bool probe_range_support(bool reportUrl);
     bool probe_size_with_head();
+    void record_failure(int curlCode, long httpCode, bool withUrl = true) const;
 
     std::string url_;
     void* curl_ = nullptr;
+    char errbuf_[256] = {0}; // CURLOPT_ERRORBUFFER; at least CURL_ERROR_SIZE
     uint64_t size_ = 0;
     bool is_open_ = false;
     mutable std::mutex mutex_;

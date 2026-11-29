@@ -1,0 +1,274 @@
+name: Linux release
+
+# Builds the glibc 2.28 Linux tarballs (three CPU tiers) with a static
+# libcurl + OpenSSL, checks that they read https on plain Ubuntu runners, and,
+# for a pushed "v*" tag, attaches them and SHA256SUMS to the GitHub release.
+# The glibc 2.17 tarballs are not built here: they are made by hand with
+# script/package_linux_release.sh on an old native host.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version in the tarball names (default: dev-<commit>)"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+    # Build and test only, no release: a way to try the workflow from a branch
+    # (the "Run workflow" button needs this file on the default branch).
+    branches:
+      - "release-test/**"
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GLIBC_MIN: "2.28"
+
+jobs:
+  build:
+    name: build ${{ matrix.tier }}
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [x86_64, x86_64-v3, x86_64-v4]
+    env:
+      TIER: ${{ matrix.tier }}
+      INPUT_VERSION: ${{ github.event.inputs.version }}
+    steps:
+      # Without git in the image the checkout would be a plain download with
+      # no .git folder, and the submodules could not be fetched.
+      - name: Make sure git is there
+        run: |
+          if ! command -v git > /dev/null 2>&1; then
+            dnf install -y git > "$RUNNER_TEMP/git.log" 2>&1 || {
+              echo "::error title=build $TIER::git is not in the build image and dnf install git failed: $(tail -n 2 "$RUNNER_TEMP/git.log" | tr '\n' ' ' | cut -c1-300)"
+              exit 1
+            }
+          fi
+          git --version
+
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Version
+        id: version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            version="${GITHUB_REF_NAME#v}"
+          elif [ -n "${INPUT_VERSION:-}" ]; then
+            version="${INPUT_VERSION#v}"
+          else
+            version="dev-${GITHUB_SHA:0:7}"
+          fi
+          if ! [[ "$version" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]; then
+            echo "::error title=version::The version may only contain letters, digits, dot, dash and underscore."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: $version"
+
+      - name: Check out Eigen and Clipper2
+        run: |
+          {
+            # The workspace belongs to another user than the container's root.
+            git config --global --add safe.directory '*'
+            if [ ! -e .git ]; then
+              echo "ERROR: the checkout has no .git folder (git missing in the build image?)"
+              exit 1
+            fi
+            # ext/faiss is not needed: release tarballs are built without Faiss.
+            git submodule update --init ext/eigen ext/clipper2
+            git submodule status ext/eigen ext/clipper2
+          } 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+
+      - name: Install build requirements
+        run: |
+          {
+            # perl (all core modules) is for the OpenSSL build. TBB is not
+            # installed: AlmaLinux 8 has TBB 2018, so oneTBB is built from
+            # source by CMake (FETCH_TBB) and bundled into the tarball.
+            dnf install -y perl zlib-devel bzip2-devel xz-devel libpng-devel diffutils
+            missing=""
+            for tool in gcc g++ cmake make git perl curl tar patchelf readelf objdump ldd getconf awk sha256sum; do
+              command -v "$tool" >/dev/null 2>&1 || missing="$missing $tool"
+            done
+            if [ -n "$missing" ]; then
+              echo "ERROR: tools missing in the build image:$missing"
+              exit 1
+            fi
+            g++ --version | head -n 1
+            cmake --version | head -n 1
+            getconf GNU_LIBC_VERSION
+          } 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+
+      - name: Build and package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          bash script/package_linux_release.sh \
+            --version "$VERSION" \
+            --tier "$TIER" \
+            --glibc-min "$GLIBC_MIN" \
+            --jobs "$(nproc)" \
+            --build-dir "$GITHUB_WORKSPACE/build/release-$TIER" \
+            --dist-dir "$GITHUB_WORKSPACE/dist" \
+            --static-curl-prefix "$GITHUB_WORKSPACE/build/static-curl" \
+            --cmake-extra -DFETCH_TBB=ON \
+            --cmake-extra -DTBB_STRICT=OFF \
+            2>&1 | tee -a "$RUNNER_TEMP/build.log"
+
+      - name: Show what was packaged
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          {
+            base="punkst-$VERSION-linux-$TIER-glibc$GLIBC_MIN"
+            ls -l dist
+            cat "dist/$base/BUILDINFO.txt"
+            ls "dist/$base/lib"
+            cat "dist/SHA256SUMS.$base"
+          } 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+
+      - name: Read over https inside the build image
+        run: |
+          bash script/test_release_https.sh dist/*.tar.gz 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+
+      - name: Explain the failure
+        if: failure()
+        run: bash .github/scripts/annotate-failure.sh "build $TIER" "$RUNNER_TEMP/build.log"
+
+      - name: Keep the log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log-${{ matrix.tier }}
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Upload the tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: punkst-linux-${{ matrix.tier }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  test:
+    name: https test on ${{ matrix.os }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-22.04]
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the tarballs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: punkst-linux-*
+          merge-multiple: true
+          path: dist
+
+      # Nothing is installed before this step. The system CA bundle files are
+      # moved aside for part of it (and moved back) to prove that
+      # SSL_CERT_FILE alone is enough.
+      - name: Read over https with nothing installed
+        run: |
+          ls -l dist
+          bash script/test_release_https.sh --hide-system-ca dist/*.tar.gz
+
+      - name: Install a local forwarding proxy
+        run: |
+          if ! { sudo apt-get update -q && sudo apt-get install -y -q tinyproxy; } > "$RUNNER_TEMP/apt.log" 2>&1; then
+            tail -n 20 "$RUNNER_TEMP/apt.log"
+            bash .github/scripts/annotate-failure.sh "install tinyproxy" "$RUNNER_TEMP/apt.log"
+            exit 1
+          fi
+          tail -n 3 "$RUNNER_TEMP/apt.log"
+
+      - name: Read over https through the proxy
+        run: bash script/test_release_https.sh --proxy dist/*.tar.gz
+
+  release:
+    name: GitHub release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Download the tarballs
+        uses: actions/download-artifact@v8
+        with:
+          pattern: punkst-linux-*
+          merge-multiple: true
+          path: dist
+
+      - name: Create or update the release
+        working-directory: dist
+        run: |
+          fail() {
+            echo "::error title=release::$1"
+            exit 1
+          }
+          shopt -s nullglob
+          assets=(punkst-*-linux-*-glibc"$GLIBC_MIN".tar.gz)
+          if [ "${#assets[@]}" -ne 3 ]; then
+            fail "expected 3 tarballs, found ${#assets[@]}: ${assets[*]}"
+          fi
+          sha256sum "${assets[@]}" > SHA256SUMS.new
+
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # The release exists (for example with hand-made glibc 2.17
+            # tarballs): keep its other checksum lines.
+            rm -rf existing
+            gh release download "$TAG" --pattern SHA256SUMS --dir existing > /dev/null 2>&1 || true
+            if [ -f existing/SHA256SUMS ]; then
+              cp existing/SHA256SUMS SHA256SUMS
+              for asset in "${assets[@]}"; do
+                { grep -vF -- "  $asset" SHA256SUMS || true; } > SHA256SUMS.tmp
+                mv SHA256SUMS.tmp SHA256SUMS
+              done
+              cat SHA256SUMS.new >> SHA256SUMS
+            else
+              cp SHA256SUMS.new SHA256SUMS
+            fi
+            gh release upload "$TAG" "${assets[@]}" SHA256SUMS --clobber 2> gh.err ||
+              fail "gh release upload failed: $(tail -n 2 gh.err | tr '\n' ' ' | cut -c1-300)"
+          else
+            cp SHA256SUMS.new SHA256SUMS
+            flags=()
+            case "$TAG" in
+              *-*) flags+=(--prerelease) ;;
+            esac
+            notes="Linux x86_64 tarballs for glibc $GLIBC_MIN or newer, built by the linux-release workflow with a static libcurl and OpenSSL. Pick the CPU tier as described in docs/install.md. Check a download with: sha256sum -c SHA256SUMS --ignore-missing"
+            gh release create "$TAG" "${assets[@]}" SHA256SUMS \
+              --title "punkst $TAG" --notes "$notes" "${flags[@]}" 2> gh.err ||
+              fail "gh release create failed: $(tail -n 2 gh.err | tr '\n' ' ' | cut -c1-300)"
+          fi
+          cat SHA256SUMS

@@ -471,7 +471,38 @@ find_package(ZLIB REQUIRED)
 find_package(BZip2 REQUIRED)
 find_package(LibLZMA)
 option(ENABLE_REMOTE_IO "Enable libcurl-backed http(s)/s3 random-access readers" ON)
-if (ENABLE_REMOTE_IO)
+# Release tarballs link a static libcurl + OpenSSL so that https works on any
+# Linux distribution without run-time TLS plug-ins. Build the prefix with
+# script/build_static_curl.sh. Empty (the default) uses the system libcurl.
+set(PUNKST_STATIC_CURL_PREFIX "" CACHE PATH
+  "Prefix with a static libcurl and OpenSSL (see script/build_static_curl.sh); empty uses the system libcurl")
+if (ENABLE_REMOTE_IO AND PUNKST_STATIC_CURL_PREFIX)
+  foreach (required_file include/curl/curl.h lib/libcurl.a lib/libssl.a lib/libcrypto.a)
+    if (NOT EXISTS "${PUNKST_STATIC_CURL_PREFIX}/${required_file}")
+      message(FATAL_ERROR
+        "PUNKST_STATIC_CURL_PREFIX=${PUNKST_STATIC_CURL_PREFIX} has no ${required_file}. "
+        "Run script/build_static_curl.sh --prefix ${PUNKST_STATIC_CURL_PREFIX} first.")
+    endif()
+  endforeach()
+  # Full paths keep the order curl -> ssl -> crypto -> system libraries, which
+  # static linking needs.
+  add_library(punkst_static_curl INTERFACE)
+  target_include_directories(punkst_static_curl SYSTEM INTERFACE
+    "${PUNKST_STATIC_CURL_PREFIX}/include")
+  target_compile_definitions(punkst_static_curl INTERFACE CURL_STATICLIB)
+  target_link_libraries(punkst_static_curl INTERFACE
+    "${PUNKST_STATIC_CURL_PREFIX}/lib/libcurl.a"
+    "${PUNKST_STATIC_CURL_PREFIX}/lib/libssl.a"
+    "${PUNKST_STATIC_CURL_PREFIX}/lib/libcrypto.a"
+    ZLIB::ZLIB
+    Threads::Threads
+    ${CMAKE_DL_LIBS})
+  if (APPLE)
+    target_link_libraries(punkst_static_curl INTERFACE
+      "-framework CoreFoundation" "-framework CoreServices" "-framework SystemConfiguration")
+  endif()
+  message(STATUS "ENABLE_REMOTE_IO=ON: static libcurl + OpenSSL from ${PUNKST_STATIC_CURL_PREFIX}.")
+elseif (ENABLE_REMOTE_IO)
   find_package(CURL REQUIRED)
   message(STATUS "ENABLE_REMOTE_IO=ON: libcurl-backed remote readers enabled.")
 else()
@@ -593,7 +624,9 @@ if (ENABLE_IMAGE_OUTPUT)
   target_link_libraries(${APP_EXE} PRIVATE PNG::PNG)
 endif()
 
-if (ENABLE_REMOTE_IO)
+if (ENABLE_REMOTE_IO AND PUNKST_STATIC_CURL_PREFIX)
+  target_link_libraries(${APP_EXE} PRIVATE punkst_static_curl)
+elseif (ENABLE_REMOTE_IO)
   target_link_libraries(${APP_EXE} PRIVATE CURL::libcurl)
 endif()
 

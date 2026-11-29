@@ -48,6 +48,30 @@ cd punkst-*-linux-x86_64*-glibc*
 
 The tarball includes Markdown documentation under `docs/`. The latest documentation is available online at <https://yichen-si.github.io/punkst/>.
 
+## Reading Files over https
+
+Commands that take a PMTiles input also accept an `https://` or `s3://` address (a public `s3://bucket/key` is read as `https://bucket.s3.amazonaws.com/key`). The connection is made by libcurl. These environment variables are read:
+
+| Variable | Meaning |
+| :--- | :--- |
+| `CURL_CA_BUNDLE` | File with the trusted certificate authorities (PEM). Checked first. |
+| `SSL_CERT_FILE` | The same, used when `CURL_CA_BUNDLE` is not set. |
+| `SSL_CERT_DIR` | Directory of hashed certificates, used in addition to the file. |
+| `HTTPS_PROXY` or `ALL_PROXY` | Proxy to connect through, for example `http://proxy.example.org:3128`. Lower-case names work too; for plain `http://` addresses libcurl reads only lower-case `http_proxy`. |
+| `NO_PROXY` | Comma-separated hosts that must not go through the proxy. |
+
+If none of the certificate variables is set, punkst uses the certificate file libcurl was built with. If that file does not exist on your system (common for a binary built on another Linux distribution), it uses the first of these that exists: `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/ssl/cert.pem`.
+
+If your network has an https proxy that re-signs traffic with its own certificate, point `SSL_CERT_FILE` at a bundle that contains the proxy's certificate authority:
+
+```bash
+export HTTPS_PROXY=http://proxy.example.org:3128
+export SSL_CERT_FILE=/path/to/ca-bundle-with-proxy-ca.pem
+punkst export-pmtiles --in https://example.org/data.pmtiles --out out --tile-size 500
+```
+
+When a remote file cannot be opened, the error message gives the reason reported by libcurl, the HTTP status, and, for certificate problems, which certificate file was used.
+
 ## Building from Source
 
 ### Requirements
@@ -203,6 +227,17 @@ Disable remote I/O to build without libcurl. Local-file input still works.
 ```bash
 cmake .. -DENABLE_REMOTE_IO=OFF
 ```
+
+By default punkst links the libcurl of your system. For a binary that is copied to other machines, a system libcurl can fail there: it may need TLS plug-ins or libraries that are not on the other machine. A release build can instead link its own static libcurl and OpenSSL, which need nothing at run time:
+
+```bash
+# downloads pinned curl and OpenSSL releases, checks their SHA-256, builds into the prefix
+# run in the build directory, like the cmake commands above
+../script/build_static_curl.sh --prefix "$PWD/static-curl"
+cmake .. -DPUNKST_STATIC_CURL_PREFIX="$PWD/static-curl"
+```
+
+`script/package_linux_release.sh --static-curl-prefix DIR` does both steps for a release tarball. The `glibc2.28` tarballs are built this way by the GitHub Actions workflow `.github/workflows/linux-release.yml`, which also tests https reading on Ubuntu and attaches the tarballs to the release of a pushed `v*` tag. The `glibc2.17` tarballs are still built by hand with `script/package_linux_release.sh` on an old native Linux host. `script/test_release_https.sh TARBALL...` checks any release tarball on the machine where it is run.
 
 - **Faiss ANN for k-NN**
 

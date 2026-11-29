@@ -8,7 +8,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <optional>
 #include <sstream>
@@ -44,6 +48,113 @@ void ensure_curl_global_init() {
     static const CurlGlobalState state;
     (void)state;
 }
+
+thread_local std::string lastError;
+
+void set_last_error(const std::string& message) {
+    lastError = message;
+}
+
+#if PUNKST_ENABLE_REMOTE_IO
+std::string env_value(const char* name) {
+    const char* value = std::getenv(name);
+    return (value != nullptr) ? std::string(value) : std::string();
+}
+
+bool path_exists(const std::string& path) {
+    std::error_code ec;
+    return !path.empty() && std::filesystem::exists(path, ec);
+}
+
+// Which certificate authorities (CA) verify https servers. libcurl itself
+// reads no environment variable for this (only the curl tool does), and a
+// libcurl shipped in a release tarball may have been built with the CA path
+// of another Linux distribution, so the choice is made here:
+//   1. CURL_CA_BUNDLE, else SSL_CERT_FILE: a PEM bundle file
+//   2. SSL_CERT_DIR: a directory of hashed certificates
+//   3. if neither is set and libcurl's built-in bundle file does not exist,
+//      the first well-known system bundle that does
+// Otherwise libcurl's own default is left alone.
+struct CaChoice {
+    std::string file;
+    std::string dir;
+    std::string source; // human-readable origin, for error messages
+};
+
+CaChoice choose_ca() {
+    CaChoice choice;
+    for (const char* name : {"CURL_CA_BUNDLE", "SSL_CERT_FILE"}) {
+        choice.file = env_value(name);
+        if (!choice.file.empty()) {
+            choice.source = std::string("CA file ") + choice.file + " (from " + name + ")";
+            break;
+        }
+    }
+    choice.dir = env_value("SSL_CERT_DIR");
+    if (!choice.dir.empty()) {
+        if (!choice.source.empty()) {
+            choice.source += ", ";
+        }
+        choice.source += "CA directory " + choice.dir + " (from SSL_CERT_DIR)";
+    }
+    if (!choice.source.empty()) {
+        return choice;
+    }
+
+    const curl_version_info_data* info = curl_version_info(CURLVERSION_NOW);
+    const std::string backend =
+        (info != nullptr && info->ssl_version != nullptr) ? info->ssl_version : "";
+    if (backend.find("SecureTransport") != std::string::npos ||
+        backend.find("Schannel") != std::string::npos) {
+        choice.source = "the operating system's certificate store";
+        return choice;
+    }
+    bool defaultKnown = false;
+    std::string defaultFile;
+#if LIBCURL_VERSION_NUM >= 0x074600
+    if (info != nullptr && info->age >= CURLVERSION_SEVENTH) {
+        defaultKnown = true;
+        if (info->cainfo != nullptr) {
+            defaultFile = info->cainfo;
+        }
+    }
+#endif
+    if (defaultKnown && path_exists(defaultFile)) {
+        choice.source = "libcurl's default CA file " + defaultFile;
+        return choice;
+    }
+    // Either the built-in file is missing, or this libcurl is too old
+    // (< 7.70) to tell us what it is.
+    for (const char* candidate : {
+            "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Arch
+            "/etc/pki/tls/certs/ca-bundle.crt",                  // RHEL, CentOS, Fedora
+            "/etc/ssl/ca-bundle.pem",                            // openSUSE
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // RHEL 7+
+            "/etc/ssl/cert.pem"}) {                              // Alpine, macOS, BSD
+        if (path_exists(candidate)) {
+            choice.file = candidate;
+            choice.source = std::string("system CA file ") + candidate;
+            return choice;
+        }
+    }
+    choice.source = defaultFile.empty()
+        ? std::string("libcurl's default (no system CA file was found)")
+        : "libcurl's default CA file " + defaultFile + " (missing; no system CA file was found)";
+    return choice;
+}
+
+const CaChoice& ca_choice() {
+    static const CaChoice choice = choose_ca();
+    return choice;
+}
+
+bool is_certificate_error(CURLcode rc) {
+    // 60 is CURLE_SSL_CACERT in old libcurl and CURLE_PEER_FAILED_VERIFICATION
+    // since 7.62; 51 was CURLE_PEER_FAILED_VERIFICATION before that.
+    return static_cast<int>(rc) == 60 || static_cast<int>(rc) == 51 ||
+        rc == CURLE_SSL_CACERT_BADFILE;
+}
+#endif
 
 bool starts_with(const std::string& value, const char* prefix) {
     return value.rfind(prefix, 0) == 0;
@@ -98,6 +209,10 @@ std::string normalize_uri(const std::string& uri) {
     return "https://" + bucket + ".s3.amazonaws.com/" + key;
 }
 
+const std::string& last_error() {
+    return lastError;
+}
+
 bool is_remote_uri(const std::string& uri) {
     const std::string normalized = normalize_uri(uri);
     return starts_with(normalized, kHttpPrefix) || starts_with(normalized, kHttpsPrefix);
@@ -110,14 +225,17 @@ FlexFileReader::~FlexFileReader() {
 bool FlexFileReader::open(const std::string& uri) {
     close();
     path_ = uri;
+    errno = 0;
     file_.open(path_, std::ios::binary);
     if (!file_.is_open()) {
+        set_last_error(errno != 0 ? std::strerror(errno) : "cannot open file");
         return false;
     }
     file_.seekg(0, std::ios::end);
     const std::streamoff end = file_.tellg();
     if (end < 0) {
         close();
+        set_last_error("cannot determine the file size");
         return false;
     }
     size_ = static_cast<uint64_t>(end);
@@ -128,6 +246,7 @@ bool FlexFileReader::open(const std::string& uri) {
 bool FlexFileReader::read_at(uint64_t offset, uint64_t length, std::string& buffer) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!is_open()) {
+        set_last_error("the file is not open");
         return false;
     }
     if (length == 0) {
@@ -136,6 +255,8 @@ bool FlexFileReader::read_at(uint64_t offset, uint64_t length, std::string& buff
     }
     if (offset > size_ || length > size_ - offset) {
         buffer.clear();
+        set_last_error("requested bytes " + std::to_string(offset) + "+" + std::to_string(length) +
+            " are beyond the end of the file (" + std::to_string(size_) + " bytes)");
         return false;
     }
 
@@ -144,11 +265,13 @@ bool FlexFileReader::read_at(uint64_t offset, uint64_t length, std::string& buff
     file_.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
     if (!file_) {
         buffer.clear();
+        set_last_error("seek to offset " + std::to_string(offset) + " failed");
         return false;
     }
     file_.read(buffer.data(), static_cast<std::streamsize>(length));
     if (static_cast<uint64_t>(file_.gcount()) != length) {
         buffer.clear();
+        set_last_error("short read at offset " + std::to_string(offset));
         return false;
     }
     return true;
@@ -186,6 +309,7 @@ bool FlexHttpReader::init_handle() {
     ensure_curl_global_init();
     curl_ = static_cast<void*>(curl_easy_init());
     if (curl_ == nullptr) {
+        set_last_error("curl_easy_init failed");
         return false;
     }
     configure_common_options();
@@ -203,11 +327,60 @@ void FlexHttpReader::configure_common_options() {
     curl_easy_setopt(curl, CURLOPT_UNRESTRICTED_AUTH, 1L);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "identity");
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "punkst-flexio/1.0");
+    static_assert(sizeof(errbuf_) >= CURL_ERROR_SIZE, "errbuf_ is smaller than CURL_ERROR_SIZE");
+    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf_);
+    // Proxies are left to libcurl, which reads HTTPS_PROXY, ALL_PROXY and
+    // NO_PROXY (and lower-case http_proxy) from the environment.
+    const CaChoice& ca = ca_choice();
+    if (!ca.file.empty()) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, ca.file.c_str());
+    }
+    if (!ca.dir.empty()) {
+        curl_easy_setopt(curl, CURLOPT_CAPATH, ca.dir.c_str());
+    }
 #endif
 }
 
-bool FlexHttpReader::probe_range_support() {
+// Turn a failed transfer into the text returned by flexio::last_error().
+// curlCode is a CURLcode; with CURLE_OK the HTTP status was the problem.
+void FlexHttpReader::record_failure(int curlCode, long httpCode, bool withUrl) const {
+#if PUNKST_ENABLE_REMOTE_IO
+    const CURLcode rc = static_cast<CURLcode>(curlCode);
+    std::string message;
+    if (rc != CURLE_OK) {
+        const char* generic = curl_easy_strerror(rc);
+        if (errbuf_[0] != '\0') {
+            message = std::string(errbuf_) + " (curl error " + std::to_string(curlCode) + ": " + generic + ")";
+        } else {
+            message = std::string(generic) + " (curl error " + std::to_string(curlCode) + ")";
+        }
+        if (httpCode != 0) {
+            message += ", HTTP " + std::to_string(httpCode);
+        }
+    } else {
+        message = "HTTP status " + std::to_string(httpCode) +
+            " (expected 206 for a byte-range request)";
+    }
+    if (withUrl) {
+        message += "; URL " + url_;
+    }
+    if (is_certificate_error(rc)) {
+        message += "; certificates were taken from " + ca_choice().source +
+            ". Set SSL_CERT_FILE (or CURL_CA_BUNDLE) to a PEM file of the certificate"
+            " authorities to trust, for example the one of your https proxy";
+    }
+    set_last_error(message);
+#else
+    (void)curlCode;
+    (void)httpCode;
+#endif
+}
+
+// reportUrl: name the URL in the failure text (the caller already prints the
+// URI it was given, so this is only needed when s3:// was rewritten).
+bool FlexHttpReader::probe_range_support(bool reportUrl) {
 #if !PUNKST_ENABLE_REMOTE_IO
+    (void)reportUrl;
     return false;
 #else
     std::string headers;
@@ -221,10 +394,12 @@ bool FlexHttpReader::probe_range_support() {
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_to_string);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
 
+    errbuf_[0] = '\0';
     const CURLcode rc = curl_easy_perform(curl);
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     if (rc != CURLE_OK) {
+        record_failure(rc, code, reportUrl);
         return false;
     }
     if (code != 206) {
@@ -232,6 +407,7 @@ bool FlexHttpReader::probe_range_support() {
             size_ = 1;
             return true;
         }
+        record_failure(rc, code, reportUrl);
         return false;
     }
 
@@ -255,6 +431,7 @@ bool FlexHttpReader::probe_size_with_head() {
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, nullptr);
     curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
 
+    errbuf_[0] = '\0';
     const CURLcode rc = curl_easy_perform(curl);
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
@@ -291,7 +468,7 @@ bool FlexHttpReader::open(const std::string& uri) {
     if (!init_handle()) {
         return false;
     }
-    if (!probe_range_support()) {
+    if (!probe_range_support(url_ != uri)) {
         close();
         return false;
     }
@@ -303,6 +480,7 @@ bool FlexHttpReader::open(const std::string& uri) {
 bool FlexHttpReader::read_at(uint64_t offset, uint64_t length, std::string& buffer) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!is_open()) {
+        set_last_error("the remote source is not open");
         return false;
     }
     if (length == 0) {
@@ -319,6 +497,8 @@ bool FlexHttpReader::read_at(uint64_t offset, uint64_t length, std::string& buff
     return false;
 #else
     CURL* curl = static_cast<CURL*>(curl_);
+    CURLcode rc = CURLE_OK;
+    long code = 0;
     for (int32_t attempt = 0; attempt < maxAttempts; ++attempt) {
         buffer.clear();
         curl_easy_setopt(curl, CURLOPT_URL, url_.c_str());
@@ -329,8 +509,9 @@ bool FlexHttpReader::read_at(uint64_t offset, uint64_t length, std::string& buff
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_to_string);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
 
-        const CURLcode rc = curl_easy_perform(curl);
-        long code = 0;
+        errbuf_[0] = '\0';
+        rc = curl_easy_perform(curl);
+        code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         if (rc == CURLE_OK) {
             if (code == 206 && buffer.size() == length) {
@@ -345,6 +526,12 @@ bool FlexHttpReader::read_at(uint64_t offset, uint64_t length, std::string& buff
             continue;
         }
         break;
+    }
+    if (rc == CURLE_OK && code == 206) {
+        set_last_error("server returned " + std::to_string(buffer.size()) + " bytes for range " +
+            range + " (" + std::to_string(length) + " expected); URL " + url_);
+    } else {
+        record_failure(rc, code);
     }
     buffer.clear();
     return false;
