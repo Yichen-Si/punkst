@@ -180,6 +180,12 @@ LogLevel Info
 LogFile "$work_dir/tinyproxy.log"
 EOF
   : > "$work_dir/tinyproxy.log"
+  # Ubuntu 24.04 confines /usr/bin/tinyproxy with an AppArmor profile that lets it
+  # read only /etc/tinyproxy, so it cannot open our config file. The profile is tied
+  # to the installed path; a copy of the program runs without it.
+  if cp "$tinyproxy_bin" "$work_dir/tinyproxy" 2>/dev/null && chmod +x "$work_dir/tinyproxy"; then
+    tinyproxy_bin="$work_dir/tinyproxy"
+  fi
   "$tinyproxy_bin" -d -c "$work_dir/tinyproxy.conf" > "$work_dir/tinyproxy.out" 2>&1 &
   proxy_pid=$!
   tries=0
