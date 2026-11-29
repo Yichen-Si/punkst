@@ -21,7 +21,7 @@
       
       
       <link rel="icon" href="../../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.6">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.1">
     
     
       
@@ -1182,6 +1182,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#temporary-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Temporary Files
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parallel-execution" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1740,6 +1751,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#temporary-files" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Temporary Files
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parallel-execution" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2194,8 +2216,11 @@ When using <code>--in</code>, without <code>--binary</code>, the tool assumes th
 <li>direct <code>--write-mlt-pmtiles</code> and <code>--write-mvt-pmtiles</code> also use the embedded dictionary</li>
 <li>when multiple feature-bearing sources are merged together, <code>tile-op</code> first compares dictionaries and then either uses the original indices directly or remaps them through a canonical union of feature names</li>
 </ul>
+<h3 id="temporary-files">Temporary Files<a class="headerlink" href="#temporary-files" title="Permanent link">&para;</a></h3>
+<p>Use <code>--temp-dir DIR</code> to choose where <code>tile-op</code> stores temporary files. By default, it uses the output prefix's parent directory, or the current directory for a bare prefix or stdout output (<code>--out -</code>). The program removes the created temporary directory when it finishes normally, but if the program terminates with an error, the temporary directory needs to be manually cleaned up.</p>
 <h3 id="parallel-execution">Parallel Execution<a class="headerlink" href="#parallel-execution" title="Permanent link">&para;</a></h3>
-<p>Most <code>tile-op</code> subcommands accept <code>--threads N</code>. The current CLI default is <code>--threads 1</code>, which keeps all operations single-threaded unless you explicitly request more threads.</p>
+<p>Most <code>tile-op</code> subcommands accept <code>--threads N</code> (default <code>1</code>).</p>
+<p>Use <code>--max-ram-gb N</code> to set a best-effort RAM target in decimal gigabytes for the operations below. Default <code>0</code> disables the target. The scheduler uses the estimated sizes of tiles, buffers, and other work to decide how many jobs to run together. For indivisible work such as encoding one destination tile or assembling a complex polygon, <code>tile-op</code> may warn and proceed even if its estimate exceeds the target.</p>
 <p>Current commands with meaningful parallel tile-local execution include:</p>
 <ul>
 <li><code>--merge-emb</code></li>
@@ -2216,7 +2241,6 @@ When using <code>--in</code>, without <code>--binary</code>, the tool assumes th
 <ul>
 <li>PMTiles packaging paths honor <code>--threads</code>, including direct <code>--write-mlt-pmtiles</code> export and <code>--annotate-pts</code> / <code>--merge-emb + --annotate-pts</code> packaging.</li>
 <li>Some commands are only partially parallelized: tile-local work is parallel, but later reduction, polygon assembly, or final writeback is still serial.</li>
-<li><code>--merge-emb</code> and <code>--annotate-pts</code> now use the same shared tile-result pipeline in both default pixel mode and feature-specific mode. Their output tiles may appear in an arbitrary order, but indexed lookup is valid.</li>
 <li><code>--prob-dot</code> without <code>--merge-emb</code> has a serial fallback for bounded query mode and non-seekable text input such as stdin or gzipped streaming text.</li>
 </ul>
 <h3 id="raster-resolution-override">Raster Resolution Override<a class="headerlink" href="#raster-resolution-override" title="Permanent link">&para;</a></h3>
@@ -2321,6 +2345,7 @@ When using <code>--in</code>, without <code>--binary</code>, the tool assumes th
 <h3 id="write-pmtiles">Write PMTiles<a class="headerlink" href="#write-pmtiles" title="Permanent link">&para;</a></h3>
 <p><code>tile-op</code> can write point-only MLT- or MVT-backed PMTiles in EPSG:3857 coordinates. Use <code>--write-mlt-pmtiles</code> for MLT or <code>--write-mvt-pmtiles</code> for MVT.</p>
 <p>A valid <code>--pmtiles-zoom</code> in <code>[0, 31]</code> is required for all PMTiles packaging modes. For the purpose of generating a max-zoom PMTiles for building a pyramid later with <code>pmpoint</code>, a typical setting is <code>--pmtiles-zoom 18</code>.</p>
+<p>Use <code>--gzip-level N</code> to set the compression level for tile payloads in PMTiles. The default <code>-1</code> uses zlib's default <code>Z_DEFAULT_COMPRESSION</code>. Level <code>1</code> favors faster encoding, level <code>9</code> favors smaller payloads, and level <code>0</code> stores the payload in a gzip stream without compressing it.</p>
 <h4 id="direct-export-from-feature-bearing-binary-input">Direct export from feature-bearing binary input<a class="headerlink" href="#direct-export-from-feature-bearing-binary-input" title="Permanent link">&para;</a></h4>
 <p>This path is for binary feature-bearing decode output such as:</p>
 <ul>

@@ -21,7 +21,7 @@
       
       
       <link rel="icon" href="../../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.6">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.1">
     
     
       
@@ -1764,15 +1764,16 @@
 </ul>
 <h2 id="parallelism-and-memory">Parallelism and memory<a class="headerlink" href="#parallelism-and-memory" title="Permanent link">&para;</a></h2>
 <p><code>pixel-decode</code> processes the data by tiles in parallel. <code>--threads</code> sets the
-total number of threads; by default each thread works on one tile at a time so the peak memory scales with the number of threads. There are two options to separately control the number of threads and the peak memory usage:
-- <code>--max-concurrent-tiles</code> limits the number of tiles that can be processed simultaneously. For example, <code>--threads 8 --max-concurrent-tiles 2</code> allows two active
-tiles and allocate the remaining threads to within-tile parallelization.
-- <code>--max-ram-gb</code> sets a best-effort RAM target; it is <strong>not</strong> a hard limit. On Linux and macOS,
-  the scheduler samples process resident memory and increases tile estimates after an observed excess.
-  It reports the sampled peak for each phase. If RSS sampling fails, it warns and uses fixed estimates
-  for that phase. A tile whose estimate exceeds the target still runs alone, so memory use can exceed
-  the target.</p>
-<p>Both limits apply when set. For runtime overhead diagnosis, use <code>--profile-e-step</code> to profile the time spent in each inference stage.</p>
+total number of threads; by default each thread works on one tile at a time so the peak memory scales with the number of threads. There are two options to control the number of threads and the peak memory usage separately:
+- <code>--max-concurrent-tiles</code> limits the number of tiles that can be processed simultaneously. For example, <code>--threads 8 --max-concurrent-tiles 2</code> allows two active tiles and allocate the remaining threads to within-tile parallelization.
+- <code>--max-ram-gb</code> sets a best-effort RAM target; it is <strong>not</strong> a hard limit.
+  The scheduler uses indexed record counts and input bytes, model dimensions, tracked
+  allocations, and process RSS on Linux/macOS. A genuinely oversized job can still
+  run alone with a warning. If RSS queries fail, the scheduler falls back to allocation estimates.</p>
+<p>The two options are intended to be used separately, but both apply when set simultaneously.</p>
+<ul>
+<li><code>--profile-e-step</code> and <code>--profile-scheduler</code> are for developers.</li>
+</ul>
 <h2 id="required-parameters">Required Parameters<a class="headerlink" href="#required-parameters" title="Permanent link">&para;</a></h2>
 <p><code>--in-tsv</code> - Specifies the tiled data created by <code>pts2tiles</code>.</p>
 <p><code>--in-index</code> - Specifies the index file created by <code>pts2tiles</code>.</p>
@@ -1860,6 +1861,7 @@ shortest z interval used in adaptive thin 3D. Default: <code>0.95</code>.</p>
 <p><code>--threads</code> - Maximum compute threads. Default: 1.</p>
 <p><code>--max-concurrent-tiles</code> - Maximum active tiles or boundary jobs. Default: <code>--threads</code>.</p>
 <p><code>--max-ram-gb</code> - Best-effort RAM target in decimal gigabytes; not a hard limit. Unset by default.</p>
+<p><code>--profile-scheduler</code> - Write memory scheduler decisions and allocation snapshots to <code>&lt;out-pref&gt;.scheduler_profile.tsv</code>; available for both SLDA and NMF.</p>
 <p><code>--profile-e-step</code> - Write per-region SLDA stage timings to <code>&lt;out-pref&gt;.estep_profile.tsv</code>. Available for standard pixels without background and either feature-specific mode with or without background; unavailable for NMF.</p>
 <p><code>--seed</code> - Random seed for reproducibility. If not set or ≤0, a random seed will be generated.</p>
 <h3 id="output-parameters">Output Parameters<a class="headerlink" href="#output-parameters" title="Permanent link">&para;</a></h3>

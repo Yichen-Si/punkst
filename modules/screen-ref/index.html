@@ -21,7 +21,7 @@
       
       
       <link rel="icon" href="../../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.6">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.1">
     
     
       
@@ -1288,10 +1288,9 @@
 
 
 <h1 id="reference-screening">Reference screening<a class="headerlink" href="#reference-screening" title="Permanent link">&para;</a></h1>
-<p><code>punkst reference-screen</code> compares a target fitted by <code>topic-model --transform</code>
-with feature-by-label pseudobulk references. It
-reads the fitted <code>.model.tsv</code> and dense <code>.results.tsv</code>; <code>--topk-only</code> results
-are not supported yet.</p>
+<p><code>punkst reference-screen</code> compares a target fitted by <code>topic-model</code> or
+<code>lda-transform</code> with feature-by-label pseudobulk references. It reads the
+fitted <code>.model.tsv</code> and either dense or <code>--topk-only</code> <code>.results.tsv</code>.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>punkst<span class="w"> </span>reference-screen<span class="w"> </span><span class="se">\</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="w">  </span>--model<span class="w"> </span>target.model.tsv<span class="w"> </span>--results<span class="w"> </span>target.results.tsv<span class="w"> </span><span class="se">\</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="w">  </span>--references<span class="w"> </span>/path/to/ref1.pseudobulk.tsv<span class="w"> </span>/path/to/ref2.pseudobulk.tsv<span class="w"> </span><span class="se">\</span>
@@ -1299,8 +1298,9 @@ are not supported yet.</p>
 </span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="w">  </span>--reference-list<span class="w"> </span>/path/to/more_panels.tsv<span class="w"> </span><span class="se">\</span>
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="w">  </span>--tau-values<span class="w"> </span><span class="m">0</span>.8<span class="w"> </span><span class="m">1</span>.0<span class="w"> </span>--min-shared-features<span class="w"> </span><span class="m">50</span><span class="w"> </span><span class="se">\</span>
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="w">  </span>--factor-mass-threshold<span class="w"> </span><span class="m">0</span>.999<span class="w"> </span>--loading-prune-threshold<span class="w"> </span>1e-6<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="w">  </span>--out-prefix<span class="w"> </span>screen<span class="w"> </span><span class="se">\</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="w">  </span>--threads<span class="w"> </span><span class="m">12</span><span class="w"> </span>--verbose<span class="w"> </span><span class="m">50</span>
+</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="w">  </span>--min-topk-factor-units<span class="w"> </span><span class="m">10</span><span class="w"> </span><span class="se">\</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="w">  </span>--out-prefix<span class="w"> </span>screen<span class="w"> </span><span class="se">\</span>
+</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="w">  </span>--threads<span class="w"> </span><span class="m">12</span><span class="w"> </span>--verbose<span class="w"> </span><span class="m">50</span>
 </span></code></pre></div>
 <p><code>--threads</code> (default <code>1</code>) sets the total number of threads to use.</p>
 <p><code>--verbose v</code> prints a progress notice after every <code>v</code> screened panels and
@@ -1320,7 +1320,9 @@ have exactly the same number of values. Without it, direct references receive
 IDs <code>0</code>, <code>1</code>, <code>2</code>, and so on. IDs must be unique across both input options.</p>
 <p>Reference matrices have feature names in the first column and nonnegative pseudobulk counts in the remaining columns. Their column headers are used as labels and included in output <code>Reference</code> columns.</p>
 <p>Panels with malformed matrices, fewer than two label columns, or too few
-shared features are skipped with a warning; they contribute no score rows.</p>
+shared features are skipped with a warning; they contribute no score rows.
+If no panel can be scored, the command succeeds and leaves only
+<code>&lt;prefix&gt;.target_factors.tsv</code>; existing score files at that prefix are removed.</p>
 <p><strong>Filtering</strong></p>
 <ul>
 <li><code>--min-shared-features</code></li>
@@ -1334,21 +1336,45 @@ before scoring a panel (default <code>50</code>; the minimum allowed setting is 
 <p>To avoid empty or uninformative factors, we first sort target factors by the column sum
 of the input matrix and retains the shortest prefix reaching
 <code>--factor-mass-threshold</code> of total model mass (default <code>0.999</code>).
-Zero-mass factors are excluded.
-We renormalize each unit's factor loadings over the retained factors.
-Units whose retained loadings sum to <code>&lt;0.5</code> are excluded.
+Zero-mass factors are excluded. For dense results, we renormalize each unit's
+factor loadings over the retained factors. Units whose retained loadings sum
+to <code>&lt;0.5</code> are excluded.
 The factor inclusion decisions are recorded in <code>&lt;prefix&gt;.target_factors.tsv</code>.</p>
+<p>For top-k results, all units are used and <strong>recorded probabilities are never
+renormalized</strong>. Unlisted loadings are set to zero for this descriptive screen. All model
+factors contribute to the moment calculation; model-mass selection determines
+only which factors are scored. A selected factor must also appear in at least
+<code>--min-topk-factor-units</code> units' top-k entries (default <code>10</code>) and have positive
+recorded abundance. This filter applies only to top-k results.</p>
 <ul>
 <li><code>--loading-prune-threshold</code></li>
 </ul>
-<p>Normalized unit level factor loading below <code>--loading-prune-threshold</code> are clipped to zero.</p>
+<p>For dense results, normalized unit-level factor loadings at or below
+<code>--loading-prune-threshold</code> are clipped to zero, then surviving loadings are
+renormalized to sum to one. For top-k results, values at or below the threshold
+are set to zero without renormalization. Top-k occurrence counts still reflect
+the input entries.</p>
 <p><strong>Parameters</strong></p>
 <p>For each factor and threshold in <code>--tau</code>, the command fits a symmetric matrix <code>Q</code>
 with nonnegative entries, total entry mass one, and <code>trace(Q) &gt;= tau</code>. It
 minimizes the sum of normalized mean and second-moment discrepancies. The
 command reports the maximum, 90<sup>th</sup>, 75<sup>th</sup>, and 50<sup>th</sup> percentiles of fitted losses
-across retained factors, thus weighting each factor equally.
-<code>Rank</code>, <code>LowerBound</code>, and <code>UpperBound</code> are the maximum score and its rank.
+across retained factors, thus weighting each factor equally.</p>
+<p>For top-k results, let <span class="arithmatex">\(p_i\)</span> contain the printed probabilities for listed
+factors and zeros elsewhere, and let <span class="arithmatex">\(t_i=\sum_k p_{ki}\)</span>. With
+<span class="arithmatex">\(z_i=F_rp_i\)</span>, factor <span class="arithmatex">\(k\)</span>'s projected target moments are</p>
+<div class="arithmatex">\[
+\mu_{rk}^{\rm obs}=\frac{\sum_i p_{ki}z_i}{\sum_i p_{ki}t_i},\qquad
+S_{rk}^{\rm obs}=\frac{\sum_i p_{ki}z_iz_i^\top}{\sum_i p_{ki}t_i^2}.
+\]</div>
+<p>The denominators calibrate the moments for the recorded mass without
+renormalizing any unit's loading vector. The same solver and panel-specific
+loss scaling are then used as for dense input. <code>Rank</code> sorts by <code>UpperBound</code>.
+<code>LowerBound</code> and <code>UpperBound</code> bracket <strong>only the optimized observed-composition
+loss</strong> through the convex solver gap. They do not bound compatibility for
+possible unlisted loadings. <code>Gap</code> and <code>MaxGap</code> likewise measure solver
+convergence. Top-k scores are descriptive and should be interpreted with the
+observed-mass diagnostics, especially for factors with low coverage.
 Thresholds are sorted and deduplicated; the default sequence is
 <code>0.5 0.75 1.0</code>.</p>
 <p>Use <code>--max-iter</code> (default 300) and <code>--tol</code> (default <code>1e-5</code>) to control the
@@ -1365,21 +1391,21 @@ the requested relative gap tolerance.</p>
 <tbody>
 <tr>
 <td><code>&lt;prefix&gt;.reference_scores.tsv</code></td>
-<td>One row per reference and threshold, ordered by maximum score. Contains separate max, P90, P75, and P50 score bounds and ranks, feature coverage, worst retained factor, used and skipped unit counts, and convergence status.</td>
+<td>One row per reference and threshold, ordered by maximum fitted loss. Contains max, P90, P75, and P50 solver bounds and ranks, feature coverage, worst scored factor, unit counts, and convergence status.</td>
 </tr>
 <tr>
 <td><code>&lt;prefix&gt;.factor_scores.tsv</code></td>
-<td>Per-retained-factor score bounds, loss components, fitted trace, and iterations.</td>
+<td>Per-scored-factor solver bounds, loss components, fitted trace, and iterations.</td>
 </tr>
 <tr>
 <td><code>&lt;prefix&gt;.target_factors.tsv</code></td>
-<td>All target factors sorted by model mass, with inclusion flag; retained factors also have loading abundance and effective unit count.</td>
+<td>All target factors sorted by model mass, with inclusion flag. In top-k mode, <code>Abundance</code> and <code>EffectiveUnits</code> use printed probabilities; <code>TopKUnits</code> counts appearances. <code>MeanObservedMass</code> and <code>SecondObservedMass</code> are the factor-weighted means of <span class="arithmatex">\(t_i\)</span> and <span class="arithmatex">\(t_i^2\)</span>.</td>
 </tr>
 </tbody>
 </table>
-<p>A large lower bound can rule out compatibility, while a small
-one remains provisional. Scores use different gene panels across references,
-so inspect <code>TargetCoverage</code> when comparing ranks.</p>
+<p>Scores use different gene panels across references, so inspect
+<code>TargetCoverage</code> when comparing ranks. In top-k mode, <code>MeanTailMass</code> and
+<code>MaxTailMass</code> summarize <span class="arithmatex">\(\max(0,1-t_i)\)</span> across units after pruning.</p>
 
 
 
