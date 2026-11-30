@@ -10,6 +10,7 @@ import socket
 import socketserver
 import ssl
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -43,6 +44,11 @@ class ConnectProxy(socketserver.ThreadingTCPServer):
         self.target = target
         self.tls = tls
         super().__init__(("127.0.0.1", 0), ConnectHandler)
+
+    def handle_error(self, request, address):
+        # An untrusted client can close the TLS connection before CONNECT.
+        if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError)):
+            super().handle_error(request, address)
 
     def get_request(self):
         client, address = super().get_request()

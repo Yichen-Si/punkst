@@ -487,7 +487,7 @@ if (ENABLE_REMOTE_IO AND PUNKST_STATIC_CURL_PREFIX)
   # Full paths keep the order curl -> ssl -> crypto -> system libraries, which
   # static linking needs.
   add_library(punkst_static_curl INTERFACE)
-  target_include_directories(punkst_static_curl SYSTEM INTERFACE
+  target_include_directories(punkst_static_curl INTERFACE
     "${PUNKST_STATIC_CURL_PREFIX}/include")
   target_compile_definitions(punkst_static_curl INTERFACE CURL_STATICLIB)
   target_link_libraries(punkst_static_curl INTERFACE

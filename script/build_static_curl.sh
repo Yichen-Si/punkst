@@ -160,6 +160,7 @@ printf '\n===== Building OpenSSL %s =====\n' "$openssl_version"
 printf '\n===== Building curl %s =====\n' "$curl_version"
 (
   cd "$curl_src"
+  CPPFLAGS="-I$prefix/include ${CPPFLAGS:-}" \
   PKG_CONFIG_PATH="$prefix/lib/pkgconfig" LIBS="-lpthread -ldl" ./configure \
     --prefix="$prefix" \
     --libdir="$prefix/lib" \
@@ -180,8 +181,14 @@ printf '\n===== Building curl %s =====\n' "$curl_version"
     --without-apple-idn --without-nghttp2 --without-ngtcp2 --without-nghttp3 \
     --without-quiche --without-libuv --without-gssapi --without-ldap \
     --without-zsh-functions-dir --without-fish-functions-dir
-  make -j "$jobs"
-  make install
+  make_flags=()
+  if [ "$(uname -s)" = Darwin ]; then
+    # curl configure converts -I to -isystem. On Intel macOS this can let
+    # Homebrew's /usr/local/include override the matching OpenSSL headers.
+    make_flags+=("CPPFLAGS=-I$prefix/include ${CPPFLAGS:-}")
+  fi
+  make -j "$jobs" "${make_flags[@]}"
+  make "${make_flags[@]}" install
 )
 
 mkdir -p "$prefix/share/licenses"
