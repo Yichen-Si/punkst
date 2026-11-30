@@ -1012,7 +1012,8 @@ std::vector<std::unordered_map<int32_t, TileOperator::Slice>> aggOnePmtilesCdeMu
                 localReader = flexio::FlexReaderFactory::create_reader(pmtilesPath);
             }
             if (localReader == nullptr || !localReader->is_open()) {
-                error("%s: cannot open PMTiles source %s", __func__, pmtilesPath.c_str());
+                error("%s: cannot open PMTiles source %s: %s", __func__, pmtilesPath.c_str(),
+                    flexio::last_error().c_str());
             }
             reader = localReader.get();
         }

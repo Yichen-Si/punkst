@@ -18,6 +18,11 @@ Options:
   --dist-dir DIR          Output directory, default: dist
   --jobs N                Parallel build jobs, default: 4
   --cmake-extra ARGS      Extra CMake arguments, passed as one shell word
+  --static-curl-prefix DIR
+                          Link a static libcurl + OpenSSL from DIR instead of the
+                          host libcurl, building it first with
+                          script/build_static_curl.sh if DIR has none. Makes
+                          https reading independent of the host's TLS libraries.
   --clean-build           Remove the existing build and staging directories first
   --allow-newer-glibc     Allow packaging when build-host glibc is newer than --glibc-min
   --help                  Show this help
@@ -36,6 +41,7 @@ build_dir=""
 dist_dir="$repo_root/dist"
 jobs=4
 cmake_extra=()
+static_curl_prefix=""
 allow_newer_glibc=0
 clean_build=0
 
@@ -55,6 +61,8 @@ while [ "$#" -gt 0 ]; do
       jobs="${2:-}"; shift 2 ;;
     --cmake-extra)
       cmake_extra+=("${2:-}"); shift 2 ;;
+    --static-curl-prefix)
+      static_curl_prefix="${2:-}"; shift 2 ;;
     --clean-build)
       clean_build=1; shift ;;
     --allow-newer-glibc)
@@ -129,6 +137,13 @@ printf 'Packaging %s\n' "$artifact_base"
 printf 'Build directory: %s\n' "$build_dir"
 printf 'Dist directory: %s\n' "$dist_dir"
 
+if [ -n "$static_curl_prefix" ]; then
+  mkdir -p "$static_curl_prefix"
+  static_curl_prefix="$(cd "$static_curl_prefix" && pwd)"
+  bash "$repo_root/script/build_static_curl.sh" --prefix "$static_curl_prefix" --jobs "$jobs"
+  cmake_extra+=("-DPUNKST_STATIC_CURL_PREFIX=$static_curl_prefix")
+fi
+
 cmake -S "$repo_root" -B "$build_dir" \
   -DCMAKE_BUILD_TYPE=Release \
   -DPUNKST_RUNTIME_OUTPUT_DIRECTORY="$build_dir/bin" \
@@ -201,6 +216,15 @@ faiss_revision=$faiss_revision
 faiss_opt_level=${faiss_opt:-unknown}
 EOF
 
+if [ -n "$static_curl_prefix" ]; then
+  cp "$static_curl_prefix/share/licenses/LICENSE.curl" "$stage_dir/LICENSE.curl"
+  cp "$static_curl_prefix/share/licenses/LICENSE.openssl" "$stage_dir/LICENSE.openssl"
+  printf 'remote_io=static %s\n' "$(tr '\n' ' ' < "$static_curl_prefix/VERSIONS.txt" | sed 's/ *$//')" \
+    >> "$stage_dir/BUILDINFO.txt"
+else
+  printf 'remote_io=host libcurl\n' >> "$stage_dir/BUILDINFO.txt"
+fi
+
 is_system_runtime() {
   case "$1" in
     linux-vdso.so.*|ld-linux*.so.*|libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libnsl.so.*|libresolv.so.*)
@@ -243,6 +267,17 @@ while [ "$elf_index" -lt "${#elf_queue[@]}" ]; do
     /^[[:space:]]*\// { print $1 }
   ')
 done
+
+# With a static libcurl no TLS library may come in as a shared dependency.
+if [ -n "$static_curl_prefix" ]; then
+  for lib in "$stage_dir"/lib/libcurl* "$stage_dir"/lib/libssl* "$stage_dir"/lib/libcrypto* \
+             "$stage_dir"/lib/libnss* "$stage_dir"/lib/libgnutls*; do
+    [ -e "$lib" ] || continue
+    printf 'ERROR: --static-curl-prefix was given, but %s was still bundled.\n' "$(basename "$lib")" >&2
+    exit 1
+  done
+fi
+
 printf 'bundled_libraries=' >> "$stage_dir/BUILDINFO.txt"
 for lib in "$stage_dir"/lib/*; do
   [ -f "$lib" ] || continue

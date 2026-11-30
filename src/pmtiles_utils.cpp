@@ -361,12 +361,14 @@ pm_raster::EncodedRasterTileMap pm_raster::write_rgba_png_parent_zoom(uint8_t pa
 pm_core::LoadedPmtilesArchive pm_core::load_pmtiles_archive(const std::string& inFile) {
     auto reader = flexio::FlexReaderFactory::create_reader(inFile);
     if (reader == nullptr || !reader->is_open()) {
-        error("%s: cannot open PMTiles source %s", __func__, inFile.c_str());
+        error("%s: cannot open PMTiles source %s: %s", __func__, inFile.c_str(),
+            flexio::last_error().c_str());
     }
 
     std::string headerBytes(127, '\0');
     if (!reader->read_at(0, headerBytes.size(), headerBytes)) {
-        error("%s: failed to read PMTiles header from %s", __func__, inFile.c_str());
+        error("%s: failed to read PMTiles header from %s: %s", __func__, inFile.c_str(),
+            flexio::last_error().c_str());
     }
 
     LoadedPmtilesArchive out;
@@ -374,7 +376,8 @@ pm_core::LoadedPmtilesArchive pm_core::load_pmtiles_archive(const std::string& i
     out.header = pmtiles::deserialize_header(headerBytes);
     std::string directoryBytes(static_cast<size_t>(out.header.tile_data_offset), '\0');
     if (!out.reader->read_at(0, directoryBytes.size(), directoryBytes)) {
-        error("%s: failed to read PMTiles directory bytes from %s", __func__, inFile.c_str());
+        error("%s: failed to read PMTiles directory bytes from %s: %s", __func__, inFile.c_str(),
+            flexio::last_error().c_str());
     }
 
     const auto decompressFn = [](const std::string& data, uint8_t compression) {
@@ -394,8 +397,8 @@ std::string pm_core::read_pmtiles_tile_payload(flexio::FlexReader& reader,
     const pmtiles::entry_zxy& entry) {
     std::string compressed(static_cast<size_t>(entry.length), '\0');
     if (!reader.read_at(entry.offset, compressed.size(), compressed)) {
-        error("%s: failed to read PMTiles tile z=%u x=%u y=%u", __func__,
-            static_cast<unsigned>(entry.z), entry.x, entry.y);
+        error("%s: failed to read PMTiles tile z=%u x=%u y=%u: %s", __func__,
+            static_cast<unsigned>(entry.z), entry.x, entry.y, flexio::last_error().c_str());
     }
     return maybe_decompress_pmtiles_blob(compressed, header.tile_compression);
 }
