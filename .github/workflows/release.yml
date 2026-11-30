@@ -67,12 +67,24 @@ jobs:
       - name: Build and package
         run: |
           image="$IMAGE_228"
-          if [[ "$GLIBC" == 2.17 ]]; then image="$IMAGE_217"; fi
+          if [[ "$GLIBC" == 2.17 ]]; then
+            # Use manylinux's static Clang from its OCI image. Release-asset
+            # redirects for the same toolchain can expire in runner caches.
+            docker build -t punkst-manylinux217 - <<DOCKERFILE
+          FROM ghcr.io/mayeut/static-clang@sha256:f6289657b37818d247347314a7bcef6d922bdba112d8b8a6579767e6acd373ea AS clang
+          FROM $IMAGE_217
+          COPY --from=clang /opt/clang /opt/clang
+          DOCKERFILE
+            image=punkst-manylinux217
+          fi
           docker run --rm -v "$PWD:/src" -w /src -e GLIBC -e TIER -e VERSION "$image" bash -euc '
             test "$(getconf GNU_LIBC_VERSION)" = "glibc $GLIBC"
             if [[ "$GLIBC" == 2.17 ]]; then
               yum install -y perl perl-IPC-Cmd perl-Time-Piece zlib-devel bzip2-devel xz-devel libpng-devel
-              manylinux-install-clang -v v21.1.8.1 -c a6f87a4af8d72192219602f252d7debdf7c1e73ca4b28a2f99f2832a3ac0b487
+              printf "%s\n" --target=x86_64-unknown-linux-gnu \
+                "--gcc-toolchain=$DEVTOOLSET_ROOTPATH/usr" "--gcc-triple=$(gcc -dumpmachine)" \
+                > /opt/clang/bin/clang.cfg
+              cp /opt/clang/bin/clang.cfg /opt/clang/bin/clang++.cfg
               export CC=/opt/clang/bin/clang CXX=/opt/clang/bin/clang++
             else
               dnf install -y perl zlib-devel bzip2-devel xz-devel libpng-devel diffutils
