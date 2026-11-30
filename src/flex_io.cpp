@@ -334,9 +334,15 @@ void FlexHttpReader::configure_common_options() {
     const CaChoice& ca = ca_choice();
     if (!ca.file.empty()) {
         curl_easy_setopt(curl, CURLOPT_CAINFO, ca.file.c_str());
+#if LIBCURL_VERSION_NUM >= 0x073400
+        curl_easy_setopt(curl, CURLOPT_PROXY_CAINFO, ca.file.c_str());
+#endif
     }
     if (!ca.dir.empty()) {
         curl_easy_setopt(curl, CURLOPT_CAPATH, ca.dir.c_str());
+#if LIBCURL_VERSION_NUM >= 0x073400
+        curl_easy_setopt(curl, CURLOPT_PROXY_CAPATH, ca.dir.c_str());
+#endif
     }
 #endif
 }
@@ -373,6 +379,7 @@ void FlexHttpReader::record_failure(int curlCode, long httpCode, bool withUrl) c
 #else
     (void)curlCode;
     (void)httpCode;
+    (void)withUrl;
 #endif
 }
 

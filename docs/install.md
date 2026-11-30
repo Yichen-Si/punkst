@@ -1,6 +1,6 @@
 # Installation Guide for **punkst**
 
-This guide covers prebuilt Linux tarballs and source builds on Linux and macOS, including systems where you do not have root access.
+This guide covers prebuilt Linux and macOS tarballs and source builds on both platforms, including systems where you do not have root access.
 
 ## Prebuilt Linux Tarballs
 
@@ -48,6 +48,20 @@ cd punkst-*-linux-x86_64*-glibc*
 
 The tarball includes Markdown documentation under `docs/`. The latest documentation is available online at <https://yichen-si.github.io/punkst/>.
 
+## Prebuilt macOS Tarballs
+
+On macOS 15 or later, run `uname -m` and download the matching
+`punkst-<version>-macos-arm64.tar.gz` (Apple Silicon) or
+`punkst-<version>-macos-x86_64.tar.gz` (Intel) from [GitHub Releases](https://github.com/Yichen-Si/punkst/releases).
+Extract it and run `./bin/punkst --help` from inside the extracted directory.
+The packaged binary includes its non-system dependencies.
+
+Download `SHA256SUMS` from the same release. On Linux, verify the locally
+downloaded archives with `sha256sum -c SHA256SUMS --ignore-missing`. On macOS,
+select the checksum line for the archive you downloaded and verify it with
+`grep -F '  punkst-<version>-macos-arm64.tar.gz' SHA256SUMS | shasum -a 256 -c`,
+substituting your archive's exact filename.
+
 ## Reading Files over https
 
 Commands that take a PMTiles input also accept an `https://` or `s3://` address (a public `s3://bucket/key` is read as `https://bucket.s3.amazonaws.com/key`). The connection is made by libcurl. These environment variables are read:
@@ -62,7 +76,7 @@ Commands that take a PMTiles input also accept an `https://` or `s3://` address 
 
 If none of the certificate variables is set, punkst uses the certificate file libcurl was built with. If that file does not exist on your system (common for a binary built on another Linux distribution), it uses the first of these that exists: `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/ca-bundle.pem`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/ssl/cert.pem`.
 
-If your network has an https proxy that re-signs traffic with its own certificate, point `SSL_CERT_FILE` at a bundle that contains the proxy's certificate authority:
+If your proxy uses TLS itself (`https://` in `HTTPS_PROXY`) or re-signs traffic to the destination, point `SSL_CERT_FILE` at a bundle containing the CA certificates needed to verify the proxy and destination:
 
 ```bash
 export HTTPS_PROXY=http://proxy.example.org:3128
@@ -237,7 +251,7 @@ By default punkst links the libcurl of your system. For a binary that is copied 
 cmake .. -DPUNKST_STATIC_CURL_PREFIX="$PWD/static-curl"
 ```
 
-`script/package_linux_release.sh --static-curl-prefix DIR` does both steps for a release tarball. The `glibc2.28` tarballs are built this way by the GitHub Actions workflow `.github/workflows/linux-release.yml`, which also tests https reading on Ubuntu and attaches the tarballs to the release of a pushed `v*` tag. The `glibc2.17` tarballs are still built by hand with `script/package_linux_release.sh` on an old native Linux host. `script/test_release_https.sh TARBALL...` checks any release tarball on the machine where it is run.
+`script/package_linux_release.sh --static-curl-prefix DIR` does both steps for a release tarball. The release workflow builds all six Linux tarballs and both macOS tarballs with static curl and OpenSSL. It verifies that the packages can read public S3 PMTiles files before publishing a release for a pushed `v*` tag. Run the workflow manually or push a `release-test/**` branch for a build and test run without publication.
 
 - **Faiss ANN for k-NN**
 

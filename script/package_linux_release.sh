@@ -123,14 +123,12 @@ if [ -z "$build_dir" ]; then
 fi
 
 artifact_base="punkst-$version-linux-$tier-glibc$glibc_min"
-stage_dir="$dist_dir/$artifact_base"
 tarball="$dist_dir/$artifact_base.tar.gz"
 manifest="$dist_dir/$version-linux-manifest.$artifact_base.jsonl"
 checksum_file="$dist_dir/SHA256SUMS.$artifact_base"
 
 if [ "$clean_build" -eq 1 ]; then
   rm -rf "$build_dir"
-  rm -rf "$stage_dir"
 fi
 
 printf 'Packaging %s\n' "$artifact_base"
@@ -141,7 +139,6 @@ if [ -n "$static_curl_prefix" ]; then
   mkdir -p "$static_curl_prefix"
   static_curl_prefix="$(cd "$static_curl_prefix" && pwd)"
   bash "$repo_root/script/build_static_curl.sh" --prefix "$static_curl_prefix" --jobs "$jobs"
-  cmake_extra+=("-DPUNKST_STATIC_CURL_PREFIX=$static_curl_prefix")
 fi
 
 cmake -S "$repo_root" -B "$build_dir" \
@@ -150,12 +147,21 @@ cmake -S "$repo_root" -B "$build_dir" \
   -DPUNKST_USE_ORIGIN_RPATH=ON \
   "${cpu_flags[@]}" \
   ${cmake_extra[@]+"${cmake_extra[@]}"} \
+  -DENABLE_REMOTE_IO=ON \
+  -DPUNKST_STATIC_CURL_PREFIX="$static_curl_prefix" \
   -DPUNKST_ENABLE_FAISS_ANN=OFF
+
+cache="$build_dir/CMakeCache.txt"
+grep -Fxq 'ENABLE_REMOTE_IO:BOOL=ON' "$cache"
+grep -Fxq "PUNKST_STATIC_CURL_PREFIX:PATH=$static_curl_prefix" "$cache"
 
 cmake --build "$build_dir" --parallel "$jobs"
 
 mkdir -p "$dist_dir"
-rm -f "$tarball"
+dist_dir="$(cd "$dist_dir" && pwd)"
+staging_root="$(mktemp -d "$dist_dir/.stage-$artifact_base.XXXXXXXX")"
+trap 'rm -rf "$staging_root"' EXIT
+stage_dir="$staging_root/$artifact_base"
 
 mkdir -p "$stage_dir/bin" "$stage_dir/lib" "$stage_dir/docs"
 
@@ -426,16 +432,13 @@ for elf in "$stage_dir/bin/punkst" "$stage_dir"/lib/*; do
 done
 
 (
+  tar -C "$staging_root" -czf "$staging_root/$(basename "$tarball")" "$artifact_base"
+  mv "$staging_root/$(basename "$tarball")" "$tarball"
   cd "$dist_dir"
-  tar -czf "$(basename "$tarball")" "$(basename "$stage_dir")"
-  if [ -f "$checksum_file" ]; then
-    grep -v "  $(basename "$tarball")\$" "$checksum_file" > "$checksum_file.tmp" || true
-    mv "$checksum_file.tmp" "$checksum_file"
-  fi
-  sha256sum "$(basename "$tarball")" >> "$checksum_file"
-)
+  sha256sum "$(basename "$tarball")"
+) > "$checksum_file"
 
-cat >> "$manifest" <<EOF
+cat > "$manifest" <<EOF
 {"version":"$version","tier":"$tier","glibc_min":"$glibc_min","asset":"$(basename "$tarball")","sha256_file":"SHA256SUMS"}
 EOF
 

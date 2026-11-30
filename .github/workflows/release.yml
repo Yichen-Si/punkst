@@ -1,0 +1,230 @@
+name: Release binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version for preview tarballs (default dev-<commit>)
+        type: string
+  push:
+    branches: ['release-test/**']
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE_217: quay.io/pypa/manylinux2014_x86_64@sha256:e41a4e96b1e908740d0664bcaba34455a81c7219f0c0b3e093abdc058a52f551
+  IMAGE_228: quay.io/pypa/manylinux_2_28_x86_64@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="${INPUT_VERSION#v}"
+            version="${version:-dev-${GITHUB_SHA:0:7}}"
+          fi
+          [[ "$version" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Build Linux glibc ${{ matrix.glibc }} ${{ matrix.tier }}
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        glibc: ['2.17', '2.28']
+        tier: [x86_64, x86_64-v3, x86_64-v4]
+    env:
+      GLIBC: ${{ matrix.glibc }}
+      TIER: ${{ matrix.tier }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: git submodule update --init ext/eigen ext/clipper2
+      - name: Build and package
+        run: |
+          image="$IMAGE_228"
+          if [[ "$GLIBC" == 2.17 ]]; then image="$IMAGE_217"; fi
+          docker run --rm -v "$PWD:/src" -w /src -e GLIBC -e TIER -e VERSION "$image" bash -euc '
+            test "$(getconf GNU_LIBC_VERSION)" = "glibc $GLIBC"
+            if [[ "$GLIBC" == 2.17 ]]; then
+              yum install -y perl perl-IPC-Cmd perl-Time-Piece zlib-devel bzip2-devel xz-devel libpng-devel
+              manylinux-install-clang -v v21.1.8.1 -c a6f87a4af8d72192219602f252d7debdf7c1e73ca4b28a2f99f2832a3ac0b487
+              export CC=/opt/clang/bin/clang CXX=/opt/clang/bin/clang++
+            else
+              dnf install -y perl zlib-devel bzip2-devel xz-devel libpng-devel diffutils
+            fi
+            git config --global --add safe.directory /src
+            bash script/package_linux_release.sh --version "$VERSION" --tier "$TIER" --glibc-min "$GLIBC" \
+              --jobs 4 --build-dir /src/build/release --dist-dir /src/dist \
+              --static-curl-prefix /src/build/static-curl \
+              --cmake-extra -DFETCH_TBB=ON --cmake-extra -DTBB_STRICT=OFF \
+              --cmake-extra -DENABLE_LTO=OFF
+          ' 2>&1 | tee "$RUNNER_TEMP/linux-build.log"
+      - name: Explain build failure
+        if: failure()
+        run: bash .github/scripts/annotate-failure.sh "Linux $GLIBC $TIER" "$RUNNER_TEMP/linux-build.log"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-linux-${{ matrix.glibc }}-${{ matrix.tier }}
+          path: |
+            dist/*.tar.gz
+            dist/*-linux-manifest.*.jsonl
+          if-no-files-found: error
+
+  test-linux:
+    name: Test Linux glibc ${{ matrix.glibc }} on ${{ matrix.runner }}
+    needs: linux
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        glibc: ['2.17', '2.28']
+        runner: [ubuntu-22.04, ubuntu-24.04]
+    env:
+      GLIBC: ${{ matrix.glibc }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-linux-${{ matrix.glibc }}-*
+          merge-multiple: true
+          path: dist
+      - name: Run on target glibc
+        run: |
+          image="$IMAGE_228"
+          if [[ "$GLIBC" == 2.17 ]]; then image="$IMAGE_217"; fi
+          mkdir results
+          docker run --rm -v "$PWD:/src" -w /src -e GLIBC "$image" bash -euc '
+            test "$(getconf GNU_LIBC_VERSION)" = "glibc $GLIBC"
+            export PATH="/opt/python/cp312-cp312/bin:$PATH"
+            bash script/test_release_https.sh --proxy --allow-unsupported-cpu \
+              --ca-file /etc/pki/tls/certs/ca-bundle.crt --results-dir results dist/*.tar.gz
+          '
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tested-linux-${{ matrix.glibc }}-${{ matrix.runner }}
+          path: results/*.passed
+          if-no-files-found: error
+
+  macos:
+    name: Build and test macOS ${{ matrix.arch }}
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.version.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: git submodule update --init ext/eigen ext/clipper2
+      - name: Install build dependencies
+        run: brew install tbb libpng xz
+      - name: Build and package
+        run: |
+          [[ "$(uname -m)" == "$ARCH" ]]
+          bash script/build_static_curl.sh --prefix "$PWD/build/static-curl" --jobs 3
+          cmake -S . -B build/release -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="$ARCH" -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_PREFIX_PATH="$(brew --prefix tbb);$(brew --prefix libpng);$(brew --prefix xz)" \
+            -DCMAKE_EXE_LINKER_FLAGS=-Wl,-headerpad_max_install_names \
+            -DPUNKST_RUNTIME_OUTPUT_DIRECTORY="$PWD/build/release/bin" \
+            -DPUNKST_STATIC_CURL_PREFIX="$PWD/build/static-curl" \
+            -DENABLE_REMOTE_IO=ON -DENABLE_PORTABLE_BUILD=ON -DENABLE_LTO=OFF \
+            -DPUNKST_ENABLE_FAISS_ANN=OFF
+          cmake --build build/release --parallel 2
+          python3 script/package_macos_release.py --version "$VERSION" --arch "$ARCH" \
+            --binary build/release/bin/punkst --static-curl build/static-curl --dist dist
+          bash script/test_release_https.sh --proxy --ca-file /etc/ssl/cert.pem dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-macos-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  assemble:
+    needs: [version, test-linux, macos]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tested-linux-*
+          path: results
+      - name: Verify matrix and assemble release
+        run: python3 script/assemble_release.py "$VERSION" dist results release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: assemble
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: publish-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: release
+      - run: bash script/publish_release.sh "$TAG" release
