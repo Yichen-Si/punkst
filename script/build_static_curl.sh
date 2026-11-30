@@ -187,8 +187,8 @@ printf '\n===== Building curl %s =====\n' "$curl_version"
     # Homebrew's /usr/local/include override the matching OpenSSL headers.
     make_flags+=("CPPFLAGS=-I$prefix/include ${CPPFLAGS:-}")
   fi
-  make -j "$jobs" "${make_flags[@]}"
-  make "${make_flags[@]}" install
+  make -j "$jobs" ${make_flags[@]+"${make_flags[@]}"}
+  make ${make_flags[@]+"${make_flags[@]}"} install
 )
 
 mkdir -p "$prefix/share/licenses"
