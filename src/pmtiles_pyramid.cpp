@@ -643,8 +643,8 @@ std::string read_compressed_tile_blob(flexio::FlexReader& reader,
     const pmtiles::entry_zxy& entry) {
     std::string compressed(static_cast<size_t>(entry.length), '\0');
     if (!reader.read_at(entry.offset, compressed.size(), compressed)) {
-        error("%s: failed to read PMTiles tile z=%u x=%u y=%u", __func__,
-            static_cast<unsigned>(entry.z), entry.x, entry.y);
+        error("%s: failed to read PMTiles tile z=%u x=%u y=%u: %s", __func__,
+            static_cast<unsigned>(entry.z), entry.x, entry.y, flexio::last_error().c_str());
     }
     return compressed;
 }
