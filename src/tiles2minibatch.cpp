@@ -17,6 +17,19 @@
 
 namespace {
 
+// Own the sampling thread through all coordinator failure paths.
+struct RssSamplingThread {
+    std::atomic<bool>& stop;
+    std::thread thread;
+
+    void join() {
+        stop.store(true, std::memory_order_relaxed);
+        if (thread.joinable()) thread.join();
+    }
+
+    ~RssSamplingThread() { join(); }
+};
+
 template<typename CoordT>
 void append_record_bytes(std::vector<char>& bytes, const PixTopProbs<CoordT>& obj, size_t recordSize) {
     const size_t off = bytes.size();
@@ -355,16 +368,7 @@ void Tiles2MinibatchBase<T>::run() {
         std::atomic<bool> rssFailed{trackMemory && !initialRss.has_value()};
         std::atomic<bool> stopSampling{false};
         std::atomic<uint64_t> sampledPeak{currentRss}, sampledCurrent{currentRss};
-        // Own the sampling thread through all coordinator failure paths.
-        struct SamplingThread {
-            std::atomic<bool>& stop;
-            std::thread thread;
-            void join() {
-                stop.store(true, std::memory_order_relaxed);
-                if (thread.joinable()) thread.join();
-            }
-            ~SamplingThread() { join(); }
-        } sampler{stopSampling, {}};
+        RssSamplingThread sampler{stopSampling, {}};
         if (trackMemory && !rssFailed.load()) {
             sampler.thread = std::thread([&] {
                 try {
