@@ -13,6 +13,7 @@ int32_t cmdBuildPmtilesPyramid(int32_t argc, char** argv) {
     bool polygonMode = false;
     bool mixedMode = false;
     int32_t threads = 1;
+    double maxRamGb = 0.0;
     std::string polygonPriorityMode = "area";
     pmtiles_pyramid::BuildOptions options;
 
@@ -29,6 +30,8 @@ int32_t cmdBuildPmtilesPyramid(int32_t argc, char** argv) {
       .add_option("max-tile-bytes", "Maximum compressed tile bytes", options.maxTileBytes)
       .add_option("max-tile-features", "Maximum features per tile", options.maxTileFeatures)
       .add_option("scale-factor-compression", "Compression aggressiveness estimate", options.scaleFactorCompression)
+      .add_option("max-ram-gb", "Best-effort point pyramid RAM target in decimal GB (0 disables the target)", maxRamGb)
+      .add_option("temp-dir", "Point pyramid scratch base directory (default: parent of --out)", options.pointTempDir)
       .add_option("polygon-priority", "Polygon retention priority: random or area", polygonPriorityMode)
       .add_option("polygon-id-col", "Hard override polygon ID property column name for generic polygon inputs", options.polygonIdColumn)
       .add_option("polygon-source", "Optional source polygon vertex table override for generic polygon inputs", options.polygonSourcePath)
@@ -87,6 +90,14 @@ int32_t cmdBuildPmtilesPyramid(int32_t argc, char** argv) {
     }
 
     options.threads = threads;
+    if (!std::isfinite(maxRamGb) || maxRamGb < 0 ||
+        static_cast<long double>(maxRamGb) >= static_cast<long double>(UINT64_MAX) / 1e9L) {
+        error("--max-ram-gb must be finite, nonnegative, and within the supported range");
+    }
+    if (!pointMode && (maxRamGb > 0 || !options.pointTempDir.empty())) {
+        error("--max-ram-gb and --temp-dir apply to point-only pyramids");
+    }
+    options.pointMaxRamBytes = static_cast<uint64_t>(static_cast<long double>(maxRamGb) * 1e9L);
     if (!std::isnan(options.polygonSourceCoordScale) &&
         !(options.polygonSourceCoordScale > 0.0)) {
         error("%s: --polygon-source-coord-scale must be positive", __func__);

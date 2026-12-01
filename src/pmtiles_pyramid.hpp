@@ -84,6 +84,8 @@ struct BuildOptions {
     bool polygonNoClipping = false;
     bool polygonNoDuplication = false;
     bool quiet = false;
+    uint64_t pointMaxRamBytes = 0;
+    std::string pointTempDir;
 };
 
 void build_point_pmtiles_pyramid(const std::string& inPmtiles,

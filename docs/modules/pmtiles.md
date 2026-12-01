@@ -240,6 +240,10 @@ punkst build-pyramid \
 
 Use `--point-in` for point PMTiles, `--polygon-in` for simple-polygon PMTiles, or both to write one mixed point+polygon pyramid. The older `--point --in ...` and `--polygon --in ...` forms are still accepted for compatibility.
 
+For dense inputs, use `--max-ram-gb` to set a best-effort RAM target in decimal GB. It defaults to 0 (disabled). A single large parent tile can exceed the target.
+
+Use `--temp-dir` to place intermediate point pyramid files on a scratch disk. It defaults to the parent directory of `--out`.
+
 ### Point-only pyramids
 
 ```bash

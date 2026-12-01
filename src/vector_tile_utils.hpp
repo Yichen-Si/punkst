@@ -85,6 +85,8 @@ inline uint32_t encode_zigzag32(int32_t value) {
 
 int32_t remap_child_local_to_parent_local(int32_t childLocal, uint32_t childIndex,
     uint32_t extent);
+void append_point_row(const FeatureTableSchema& schema, const PointTileData& source,
+    size_t row, int32_t x, int32_t y, PointTileData& out);
 void append_child_row_to_parent_tile(const DecodedPointTile& child,
     size_t row,
     uint32_t childX,

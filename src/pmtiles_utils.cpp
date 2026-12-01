@@ -3,6 +3,7 @@
 #include "image_utils.hpp"
 #include "PMTiles/pmtiles.hpp"
 #include "utils.h"
+#include "utils_sys.hpp"
 
 #include <algorithm>
 #include <array>
@@ -493,6 +494,17 @@ void pm_core::write_pmtiles_archive_from_blob_file(const std::string& outFile,
     const std::string& blobFile,
     std::vector<StoredTilePayloadRef> tiles,
     const ArchiveOptions& options) {
+    const RandomAccessFile blob(blobFile);
+    write_pmtiles_archive_from_reader(outFile, std::move(tiles), options,
+        [&](const StoredTilePayloadRef& tile, uint64_t offset, size_t bytes, std::string& buffer) {
+            buffer.resize(bytes);
+            blob.read_into(tile.dataOffset + offset, buffer.data(), bytes);
+        });
+}
+
+void pm_core::write_pmtiles_archive_from_reader(const std::string& outFile,
+    std::vector<StoredTilePayloadRef> tiles, const ArchiveOptions& options,
+    const TilePayloadRead& read) {
     std::sort(tiles.begin(), tiles.end(), [](const StoredTilePayloadRef& lhs, const StoredTilePayloadRef& rhs) {
         return lhs.tileId < rhs.tileId;
     });
@@ -553,50 +565,51 @@ void pm_core::write_pmtiles_archive_from_blob_file(const std::string& outFile,
         header.center_lat_e7 = 0;
     }
 
-    std::ifstream blob(blobFile, std::ios::binary);
-    if (!blob.is_open()) {
-        error("%s: cannot open blob input file %s", __func__, blobFile.c_str());
-    }
     std::ofstream out(outFile, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
-        error("%s: cannot open output PMTiles file %s", __func__, outFile.c_str());
+        error("Cannot open output PMTiles file %s: %s", outFile.c_str(), std::strerror(errno));
     }
 
+    const auto write = [&](const std::string& data) {
+        errno = 0;
+        out.write(data.data(), static_cast<std::streamsize>(data.size()));
+        if (!out) {
+            error("Cannot write PMTiles file %s: %s", outFile.c_str(),
+                errno ? std::strerror(errno) : "stream write failed");
+        }
+    };
     const std::string headerBytes = header.serialize();
-    out.write(headerBytes.data(), static_cast<std::streamsize>(headerBytes.size()));
-    out.write(rootBytes.data(), static_cast<std::streamsize>(rootBytes.size()));
-    out.write(compressedMetadata.data(), static_cast<std::streamsize>(compressedMetadata.size()));
+    write(headerBytes);
+    write(rootBytes);
+    write(compressedMetadata);
     if (!leavesBytes.empty()) {
-        out.write(leavesBytes.data(), static_cast<std::streamsize>(leavesBytes.size()));
+        write(leavesBytes);
     }
 
-    std::array<char, 1 << 20> buffer{};
+    std::string buffer;
+    constexpr size_t chunkBytes = 8 << 20;
     for (const auto& tile : tiles) {
-        blob.clear();
-        blob.seekg(static_cast<std::streamoff>(tile.dataOffset), std::ios::beg);
-        if (!blob.good()) {
-            error("%s: failed to seek blob input file %s to offset %" PRIu64,
-                __func__, blobFile.c_str(), tile.dataOffset);
-        }
-        uint64_t remaining = tile.dataLength;
-        while (remaining > 0) {
-            const std::streamsize chunk = static_cast<std::streamsize>(
-                std::min<uint64_t>(remaining, buffer.size()));
-            blob.read(buffer.data(), chunk);
-            if (blob.gcount() != chunk) {
-                error("%s: failed to read %" PRIu64 " bytes from blob input file %s at offset %" PRIu64,
-                    __func__, static_cast<uint64_t>(chunk), blobFile.c_str(),
-                    tile.dataOffset + static_cast<uint64_t>(tile.dataLength) - remaining);
-            }
-            out.write(buffer.data(), chunk);
-            remaining -= static_cast<uint64_t>(chunk);
+        for (uint64_t offset = 0; offset < tile.dataLength;) {
+            const size_t chunk = std::min<uint64_t>(tile.dataLength - offset, chunkBytes);
+            read(tile, offset, chunk, buffer);
+            if (buffer.size() != chunk) error("Short read for PMTiles tile %" PRIu64, tile.tileId);
+            write(buffer);
+            offset += chunk;
         }
     }
 
-    if (!out.good()) {
-        error("%s: write failure while writing %s", __func__, outFile.c_str());
+    errno = 0;
+    out.flush();
+    if (!out) {
+        error("Cannot flush PMTiles file %s: %s", outFile.c_str(),
+            errno ? std::strerror(errno) : "stream flush failed");
     }
+    errno = 0;
     out.close();
+    if (!out) {
+        error("Cannot close PMTiles file %s: %s", outFile.c_str(),
+            errno ? std::strerror(errno) : "stream close failed");
+    }
 }
 
 nlohmann::json pm_vector::build_schema_fields_json(const FeatureTableSchema& schema) {

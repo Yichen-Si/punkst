@@ -5,6 +5,7 @@
 #include "mvt_utils.hpp"
 #include "pmtiles_utils.hpp"
 #include "simple_polygon_pmtiles.hpp"
+#include "tile_work.hpp"
 #include "utils.h"
 #include "clipper2/clipper.h"
 
@@ -24,6 +25,7 @@
 #include <queue>
 #include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <memory>
@@ -341,7 +343,6 @@ struct PointParentTileCandidate {
     pm_vector::PointTileData data;
     std::vector<uint64_t> priorities;
     uint32_t rawFeatureCount = 0;
-    size_t estimatedBytes = 0;
 };
 
 struct PolygonParentTileCandidate {
@@ -714,11 +715,22 @@ uint64_t append_priorities_to_store(int fd, std::atomic<uint64_t>& storeSize,
 }
 
 pm_vector::PointTileData make_empty_point_tile_data(
-    const pm_vector::FeatureTableSchema& schema) {
+    const pm_vector::FeatureTableSchema& schema, size_t capacity = 0) {
     pm_vector::PointTileData out;
+    out.localX.reserve(capacity);
+    out.localY.reserve(capacity);
+    if (schema.hasIdColumn) out.featureIds.reserve(capacity);
     out.columns.reserve(schema.columns.size());
     for (const auto& columnSchema : schema.columns) {
-        out.columns.emplace_back(columnSchema.type, columnSchema.nullable);
+        auto& column = out.columns.emplace_back(columnSchema.type, columnSchema.nullable);
+        if (column.nullable) column.present.reserve(capacity);
+        switch (column.type) {
+        case pm_vector::ScalarType::BOOLEAN: column.boolValues.reserve(capacity); break;
+        case pm_vector::ScalarType::INT_32: column.intValues.reserve(capacity); break;
+        case pm_vector::ScalarType::FLOAT: column.floatValues.reserve(capacity); break;
+        case pm_vector::ScalarType::STRING: column.stringValues.reserve(capacity); break;
+        default: break;
+        }
     }
     return out;
 }
@@ -774,24 +786,29 @@ size_t estimate_id_column_bytes(const std::vector<uint64_t>& featureIds,
     return estimate_stream_bytes(rowCount, payloadBytes);
 }
 
-size_t estimate_property_columns_bytes(const pm_vector::FeatureTableSchema& schema,
+struct PropertySize {
+    size_t nonNullCount = 0;
+    size_t payloadBytes = 0;
+    size_t valueBytes = 0;
+};
+
+std::vector<PropertySize> summarize_properties(const pm_vector::FeatureTableSchema& schema,
     const std::vector<pm_vector::PropertyColumn>& columns,
     const std::vector<uint32_t>* order,
-    size_t rowCount) {
+    size_t rowCount, bool honorSchemaNullability = false) {
     auto row_at = [&](size_t i) -> uint32_t {
         return order == nullptr ? static_cast<uint32_t>(i) : (*order)[i];
     };
 
-    size_t layerBytes = 0;
+    std::vector<PropertySize> sizes(schema.columns.size());
     for (size_t colIdx = 0; colIdx < schema.columns.size(); ++colIdx) {
         const auto& columnSchema = schema.columns[colIdx];
         const auto& column = columns[colIdx];
-        size_t nonNullCount = 0;
-        size_t payloadBytes = 0;
-        size_t valueBytes = 0;
+        auto& [nonNullCount, payloadBytes, valueBytes] = sizes[colIdx];
         for (size_t i = 0; i < rowCount; ++i) {
             const uint32_t row = row_at(i);
-            const bool present = column_value_present(column, row);
+            const bool present = (honorSchemaNullability && !columnSchema.nullable) ||
+                column_value_present(column, row);
             if (!present) {
                 continue;
             }
@@ -814,7 +831,16 @@ size_t estimate_property_columns_bytes(const pm_vector::FeatureTableSchema& sche
                     static_cast<int>(columnSchema.type));
             }
         }
+    }
+    return sizes;
+}
 
+size_t estimate_property_columns_bytes(const pm_vector::FeatureTableSchema& schema,
+    const std::vector<PropertySize>& sizes, size_t rowCount) {
+    size_t layerBytes = 0;
+    for (size_t colIdx = 0; colIdx < schema.columns.size(); ++colIdx) {
+        const auto& columnSchema = schema.columns[colIdx];
+        const auto& [nonNullCount, payloadBytes, valueBytes] = sizes[colIdx];
         if (columnSchema.type == pm_vector::ScalarType::STRING) {
             layerBytes += varint_size(columnSchema.nullable ? 3u : 2u);
             if (columnSchema.nullable) {
@@ -838,16 +864,10 @@ size_t estimate_property_columns_bytes(const pm_vector::FeatureTableSchema& sche
     return layerBytes;
 }
 
-size_t estimate_point_tile_bytes_impl(const pm_vector::FeatureTableSchema& schema,
-    const pm_vector::PointTileData& tile,
-    const std::vector<uint32_t>* order,
-    size_t rowCount) {
-    if (rowCount == 0) {
-        return 0;
-    }
-    auto row_at = [&](size_t i) -> uint32_t {
-        return order == nullptr ? static_cast<uint32_t>(i) : (*order)[i];
-    };
+size_t estimate_point_tile_bytes(const pm_vector::FeatureTableSchema& schema,
+    size_t rowCount, size_t vertexPayload, size_t idPayload,
+    const std::vector<PropertySize>& properties) {
+    if (rowCount == 0) return 0;
 
     size_t layerBytes = 0;
     layerBytes += varint_size(schema.layerName.size()) + schema.layerName.size();
@@ -874,34 +894,39 @@ size_t estimate_point_tile_bytes_impl(const pm_vector::FeatureTableSchema& schem
 
     layerBytes += varint_size(2u);
     layerBytes += estimate_stream_bytes(rowCount, rowCount);
+    layerBytes += estimate_stream_bytes(rowCount * 2u, vertexPayload);
+    if (schema.hasIdColumn) {
+        layerBytes += estimate_stream_bytes(rowCount, idPayload);
+    }
+    layerBytes += estimate_property_columns_bytes(schema, properties, rowCount);
+    return varint_size(1u + layerBytes) + 1u + layerBytes;
+}
+
+size_t point_id_payload(const pm_vector::FeatureTableSchema& schema,
+    const pm_vector::PointTileData& tile, size_t rowCount) {
+    size_t bytes = 0;
+    if (schema.hasIdColumn) {
+        if (tile.featureIds.size() < rowCount) error("Point pyramid: missing feature IDs");
+        for (size_t i = 0; i < rowCount; ++i) bytes += varint_size(tile.featureIds[i]);
+    }
+    return bytes;
+}
+
+size_t estimate_point_tile_bytes_prefix(const pm_vector::FeatureTableSchema& schema,
+    const pm_vector::PointTileData& tile, size_t rowCount) {
     size_t vertexPayload = 0;
     int32_t prevX = 0;
     int32_t prevY = 0;
     for (size_t i = 0; i < rowCount; ++i) {
-        const uint32_t row = row_at(i);
-        const int32_t x = tile.localX[row];
-        const int32_t y = tile.localY[row];
+        const int32_t x = tile.localX[i];
+        const int32_t y = tile.localY[i];
         vertexPayload += varint_size(pm_vector::encode_zigzag32(x - prevX));
         vertexPayload += varint_size(pm_vector::encode_zigzag32(y - prevY));
         prevX = x;
         prevY = y;
     }
-    layerBytes += estimate_stream_bytes(rowCount * 2u, vertexPayload);
-    if (schema.hasIdColumn) {
-        layerBytes += estimate_id_column_bytes(tile.featureIds, order, rowCount);
-    }
-    layerBytes += estimate_property_columns_bytes(schema, tile.columns, order, rowCount);
-    return varint_size(1u + layerBytes) + 1u + layerBytes;
-}
-
-size_t estimate_point_tile_bytes_full(const pm_vector::FeatureTableSchema& schema,
-    const pm_vector::PointTileData& tile) {
-    return estimate_point_tile_bytes_impl(schema, tile, nullptr, tile.size());
-}
-
-size_t estimate_point_tile_bytes_prefix(const pm_vector::FeatureTableSchema& schema,
-    const pm_vector::PointTileData& tile, size_t rowCount) {
-    return estimate_point_tile_bytes_impl(schema, tile, nullptr, rowCount);
+    return estimate_point_tile_bytes(schema, rowCount, vertexPayload,
+        point_id_payload(schema, tile, rowCount), summarize_properties(schema, tile.columns, nullptr, rowCount));
 }
 
 size_t estimate_polygon_tile_bytes_impl(const pm_vector::FeatureTableSchema& schema,
@@ -969,7 +994,7 @@ size_t estimate_polygon_tile_bytes_impl(const pm_vector::FeatureTableSchema& sch
     if (schema.hasIdColumn) {
         layerBytes += estimate_id_column_bytes(tile.featureIds, order, rowCount);
     }
-    layerBytes += estimate_property_columns_bytes(schema, tile.columns, order, rowCount);
+    layerBytes += estimate_property_columns_bytes(schema, summarize_properties(schema, tile.columns, order, rowCount), rowCount);
     return varint_size(1u + layerBytes) + 1u + layerBytes;
 }
 
@@ -1456,132 +1481,117 @@ void parallel_for_tiles(size_t n, int32_t threads,
     }
 }
 
-PointParentTileCandidate build_point_parent_candidate(const ParentBuildInput& input,
-    const pm_vector::FeatureTableSchema& schema,
-    int blobFd,
-    int priorityFd,
-    bool useMvt) {
-    PointParentTileCandidate candidate;
-    candidate.z = input.z;
-    candidate.x = input.x;
-    candidate.y = input.y;
-    candidate.tileId = input.tileId;
-    candidate.data = make_empty_point_tile_data(schema);
-    struct ChildSequence {
-        pm_vector::DecodedPointTile decoded;
-        std::vector<uint64_t> priorities;
-        std::vector<uint32_t> order;
-        bool useIdentityOrder = false;
-        size_t totalRows = 0;
-    };
-    std::vector<ChildSequence> children;
-    children.reserve(input.children.size());
-    size_t totalRows = 0;
-    for (const auto* child : input.children) {
-        const std::string compressed = read_stored_tile_blob(blobFd, *child);
-        const std::string raw = pm_core::gzip_decompress(compressed);
-        ChildSequence childSeq;
-        childSeq.decoded = useMvt ? mvt_pmtiles::decode_point_tile(raw) : mlt_pmtiles::decode_point_tile(raw);
-        if (useMvt) {
-            align_mvt_point_tile_to_schema(childSeq.decoded, schema);
-        }
-        validate_schema_equal(schema, childSeq.decoded.schema, "building point pyramid parent tiles");
-        childSeq.priorities = read_priority_store(priorityFd, *child);
-        childSeq.totalRows = childSeq.decoded.tile.size();
-        if (childSeq.priorities.size() != childSeq.totalRows) {
-            error("%s: priority count mismatch for child tile z=%u x=%u y=%u",
-                __func__, static_cast<unsigned>(child->z), child->x, child->y);
-        }
-        if (child->prioritiesSorted) {
-            childSeq.useIdentityOrder = true;
-        } else {
-            childSeq.order.resize(childSeq.totalRows);
-            std::iota(childSeq.order.begin(), childSeq.order.end(), 0u);
-            std::sort(childSeq.order.begin(), childSeq.order.end(),
-                [&](uint32_t lhs, uint32_t rhs) {
-                    return childSeq.priorities[lhs] < childSeq.priorities[rhs];
-                });
-        }
-        totalRows += childSeq.totalRows;
-        children.push_back(std::move(childSeq));
-    }
-    candidate.priorities.reserve(totalRows);
-    candidate.data.localX.reserve(totalRows);
-    candidate.data.localY.reserve(totalRows);
-    for (auto& column : candidate.data.columns) {
-        if (column.nullable) {
-            column.present.reserve(totalRows);
-        }
-        switch (column.type) {
-        case pm_vector::ScalarType::BOOLEAN:
-            column.boolValues.reserve(totalRows);
-            break;
-        case pm_vector::ScalarType::INT_32:
-            column.intValues.reserve(totalRows);
-            break;
-        case pm_vector::ScalarType::FLOAT:
-            column.floatValues.reserve(totalRows);
-            break;
-        case pm_vector::ScalarType::STRING:
-            column.stringValues.reserve(totalRows);
-            break;
-        default:
-            error("%s: unsupported scalar column type %d", __func__,
-                static_cast<int>(column.type));
-        }
-    }
+struct PointOrder {
+    uint64_t priority;
+    int32_t x;
+    int32_t y;
+};
 
-    struct HeapItem {
-        uint64_t priority = 0;
-        size_t childIndex = 0;
-        size_t position = 0;
-    };
-    struct HeapGreater {
-        bool operator()(const HeapItem& lhs, const HeapItem& rhs) const {
-            if (lhs.priority != rhs.priority) {
-                return lhs.priority > rhs.priority;
-            }
-            if (lhs.childIndex != rhs.childIndex) {
-                return lhs.childIndex > rhs.childIndex;
-            }
-            return lhs.position > rhs.position;
+struct PointSummary {
+    std::vector<PropertySize> properties;
+    size_t idBytes = 0;
+    std::vector<PointOrder> order;
+};
+
+struct PointParentSize {
+    uint32_t rows = 0;
+    size_t bytes = 0;
+};
+
+// Child sequences are in sampling order. Keep the same tie break as the
+// original parent merge, including the order in which children were found.
+template<class Visit>
+void visit_parent_points(const ParentBuildInput& parent, uint32_t extent,
+    const std::vector<PointSummary>& children, size_t limit, Visit visit) {
+    struct Item {
+        uint64_t priority;
+        size_t child;
+        size_t row;
+        bool operator>(const Item& rhs) const {
+            return std::tie(priority, child, row) > std::tie(rhs.priority, rhs.child, rhs.row);
         }
     };
-    auto child_row_at = [&](const ChildSequence& childSeq, size_t pos) -> uint32_t {
-        return childSeq.useIdentityOrder ? static_cast<uint32_t>(pos) : childSeq.order[pos];
-    };
-    std::priority_queue<HeapItem, std::vector<HeapItem>, HeapGreater> heap;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> heap;
     for (size_t i = 0; i < children.size(); ++i) {
-        if (children[i].totalRows == 0) {
-            continue;
-        }
-        const uint32_t row = child_row_at(children[i], 0);
-        heap.push(HeapItem{children[i].priorities[row], i, 0});
+        if (!children[i].order.empty()) heap.push({children[i].order.front().priority, i, 0});
     }
-    while (!heap.empty()) {
-        const HeapItem item = heap.top();
+    for (size_t count = 0; count < limit && !heap.empty(); ++count) {
+        const Item item = heap.top();
         heap.pop();
-        const auto* child = input.children[item.childIndex];
-        const ChildSequence& childSeq = children[item.childIndex];
-        const uint32_t row = child_row_at(childSeq, item.position);
-        pm_vector::append_child_row_to_parent_tile(
-            childSeq.decoded, row, child->x, child->y, input.x, input.y, candidate.data);
-        candidate.priorities.push_back(item.priority);
-        const size_t nextPos = item.position + 1u;
-        if (nextPos < childSeq.totalRows) {
-            const uint32_t nextRow = child_row_at(childSeq, nextPos);
-            heap.push(HeapItem{childSeq.priorities[nextRow], item.childIndex, nextPos});
+        const auto& child = *parent.children[item.child];
+        const auto& order = children[item.child].order;
+        const auto& point = order[item.row];
+        const int32_t x = pm_vector::remap_child_local_to_parent_local(point.x, child.x % 2u, extent);
+        const int32_t y = pm_vector::remap_child_local_to_parent_local(point.y, child.y % 2u, extent);
+        visit(item.child, item.row, point.priority, x, y);
+        const size_t next = item.row + 1;
+        if (next < order.size()) heap.push({order[next].priority, item.child, next});
+    }
+}
+
+PointParentSize estimate_point_parent(const ParentBuildInput& parent,
+    const pm_vector::FeatureTableSchema& schema, const std::vector<PointSummary>& children) {
+    uint64_t rows = 0;
+    size_t idBytes = 0;
+    std::vector<PropertySize> properties(schema.columns.size());
+    for (const auto& child : children) {
+        rows += child.order.size();
+        idBytes += child.idBytes;
+        for (size_t i = 0; i < properties.size(); ++i) {
+            properties[i].nonNullCount += child.properties[i].nonNullCount;
+            properties[i].payloadBytes += child.properties[i].payloadBytes;
+            properties[i].valueBytes += child.properties[i].valueBytes;
         }
     }
+    if (rows > UINT32_MAX) error("Point pyramid: too many rows in parent tile %" PRIu64, parent.tileId);
 
-    candidate.rawFeatureCount = static_cast<uint32_t>(candidate.data.size());
-    if (candidate.rawFeatureCount > 0) {
-        candidate.estimatedBytes = estimate_point_tile_bytes_full(schema, candidate.data);
-    }
+    size_t vertexBytes = 0;
+    int32_t prevX = 0, prevY = 0;
+    visit_parent_points(parent, schema.extent, children, rows,
+        [&](size_t, size_t, uint64_t, int32_t x, int32_t y) {
+            vertexBytes += varint_size(pm_vector::encode_zigzag32(x - prevX));
+            vertexBytes += varint_size(pm_vector::encode_zigzag32(y - prevY));
+            prevX = x;
+            prevY = y;
+        });
+    return {static_cast<uint32_t>(rows),
+        estimate_point_tile_bytes(schema, rows, vertexBytes, idBytes, properties)};
+}
+
+PointParentTileCandidate make_point_candidate(const ParentBuildInput& parent,
+    const pm_vector::FeatureTableSchema& schema, const std::vector<PointSummary>& children,
+    const std::vector<pm_vector::PointTileData>& prefixes, uint32_t rows, uint32_t limit) {
+    PointParentTileCandidate candidate;
+    candidate.z = parent.z;
+    candidate.x = parent.x;
+    candidate.y = parent.y;
+    candidate.tileId = parent.tileId;
+    candidate.rawFeatureCount = rows;
+    candidate.data = make_empty_point_tile_data(schema, limit);
+    candidate.priorities.reserve(limit);
+    visit_parent_points(parent, schema.extent, children, limit,
+        [&](size_t child, size_t row, uint64_t priority, int32_t x, int32_t y) {
+            pm_vector::append_point_row(schema, prefixes[child], row, x, y, candidate.data);
+            candidate.priorities.push_back(priority);
+        });
     return candidate;
 }
 
-std::optional<EncodedParentTile> encode_point_parent_candidate(
+uint32_t point_target_count(uint32_t rows, const BuildOptions& options, double levelRatio) {
+    const auto scaled = static_cast<uint32_t>(std::floor(levelRatio * static_cast<double>(rows)));
+    return std::min(rows, std::clamp<uint32_t>(scaled, 1, options.maxTileFeatures));
+}
+
+double point_level_ratio(const PointParentSize& maxSize, const BuildOptions& options) {
+    const double ratioFeatures = maxSize.rows > static_cast<uint32_t>(options.maxTileFeatures)
+        ? static_cast<double>(options.maxTileFeatures) / maxSize.rows : 1.0;
+    const double estimatedBudget = static_cast<double>(options.maxTileBytes) * options.scaleFactorCompression;
+    const double ratioBytes = estimatedBudget > 0.0 && maxSize.bytes > estimatedBudget
+        ? estimatedBudget / static_cast<double>(maxSize.bytes) : 1.0;
+    return std::min(ratioFeatures, ratioBytes);
+}
+
+std::optional<pm_core::EncodedTilePayload> encode_point_parent_candidate(
     const PointParentTileCandidate& candidate,
     const pm_vector::FeatureTableSchema& schema,
     const BuildOptions& options,
@@ -1591,13 +1601,13 @@ std::optional<EncodedParentTile> encode_point_parent_candidate(
         return std::nullopt;
     }
 
-    uint32_t targetCount = static_cast<uint32_t>(
-        std::floor(levelRatio * static_cast<double>(candidate.rawFeatureCount)));
-    targetCount = std::min<uint32_t>(targetCount, static_cast<uint32_t>(options.maxTileFeatures));
-    if (targetCount == 0) {
-        targetCount = 1;
+    uint32_t targetCount = point_target_count(candidate.rawFeatureCount, options, levelRatio);
+    if (candidate.data.size() < targetCount || candidate.priorities.size() < targetCount) {
+        error("Point pyramid: missing sampled rows for tile %" PRIu64, candidate.tileId);
     }
-    targetCount = std::min<uint32_t>(targetCount, candidate.rawFeatureCount);
+    if (!candidate.data.featureIds.empty() && candidate.data.featureIds.size() != candidate.data.size()) {
+        error("Point pyramid: inconsistent feature IDs in parent tile %" PRIu64, candidate.tileId);
+    }
 
     const size_t estimatedBudget = static_cast<size_t>(
         std::floor(static_cast<double>(options.maxTileBytes) * options.scaleFactorCompression));
@@ -1619,16 +1629,8 @@ std::optional<EncodedParentTile> encode_point_parent_candidate(
                 warning("%s: tile z=%u x=%u y=%u still exceeds --max-tile-bytes with one row (%zu bytes)",
                     __func__, static_cast<unsigned>(candidate.z), candidate.x, candidate.y, compressed.size());
             }
-            EncodedParentTile encoded;
-            encoded.payload.z = candidate.z;
-            encoded.payload.x = candidate.x;
-            encoded.payload.y = candidate.y;
-            encoded.payload.tileId = candidate.tileId;
-            encoded.payload.featureCount = targetCount;
-            encoded.payload.compressedData = std::move(compressed);
-            encoded.priorities.assign(candidate.priorities.begin(),
-                candidate.priorities.begin() + targetCount);
-            return encoded;
+            return pm_core::EncodedTilePayload{candidate.tileId, candidate.z, candidate.x, candidate.y,
+                targetCount, std::move(compressed)};
         }
         targetCount = shrink_target_count(targetCount,
             static_cast<size_t>(options.maxTileBytes), compressed.size());
@@ -2487,14 +2489,9 @@ TempStores open_temp_stores(const std::string& outPmtiles) {
     return stores;
 }
 
-void finalize_pyramid_archive(const pm_core::LoadedPmtilesArchive& archive,
-    const std::string& outPmtiles,
-    uint8_t minZoom,
-    uint8_t maxZoom,
-    const std::string& generator,
-    TempStores& stores,
-    std::vector<pm_core::StoredTilePayloadRef> allTileRefs,
-    bool quiet) {
+pm_core::ArchiveOptions pyramid_archive_options(const pm_core::LoadedPmtilesArchive& archive,
+    const std::string& outPmtiles, uint8_t minZoom, uint8_t maxZoom,
+    const std::string& generator) {
     pm_core::ArchiveOptions archiveOptions;
     archiveOptions.tileType = archive.header.tile_type;
     archiveOptions.minZoom = minZoom;
@@ -2513,6 +2510,14 @@ void finalize_pyramid_archive(const pm_core::LoadedPmtilesArchive& archive,
     archiveOptions.metadata = build_pyramid_metadata(
         archive.metadata, outPmtiles, minZoom, maxZoom, generator);
 
+    return archiveOptions;
+}
+
+void finalize_pyramid_archive(const pm_core::LoadedPmtilesArchive& archive,
+    const std::string& outPmtiles, uint8_t minZoom, uint8_t maxZoom,
+    const std::string& generator, TempStores& stores,
+    std::vector<pm_core::StoredTilePayloadRef> allTileRefs, bool quiet) {
+    const auto archiveOptions = pyramid_archive_options(archive, outPmtiles, minZoom, maxZoom, generator);
     if (!quiet) {
         notice("%s: writing %zu total tiles to %s",
             __func__, allTileRefs.size(), outPmtiles.c_str());
@@ -2526,6 +2531,306 @@ void finalize_pyramid_archive(const pm_core::LoadedPmtilesArchive& archive,
     unlink(stores.blobFile.c_str());
     unlink(stores.priorityFile.c_str());
 }
+
+class PointPyramidFile {
+public:
+    explicit PointPyramidFile(std::filesystem::path path, bool scratch = true)
+        : path_(std::move(path)), fd_(::open(path_.c_str(), O_CLOEXEC |
+            (scratch ? O_RDWR | O_CREAT | O_EXCL : O_RDONLY), 0600)) {
+        if (fd_ < 0) error("Point pyramid: cannot open %s: %s", path_.c_str(), std::strerror(errno));
+    }
+
+    PointPyramidFile(const PointPyramidFile&) = delete;
+    PointPyramidFile& operator=(const PointPyramidFile&) = delete;
+    ~PointPyramidFile() { if (fd_ >= 0) ::close(fd_); }
+
+    uint64_t append(const std::string& bytes) {
+        const uint64_t offset = size_.fetch_add(bytes.size(), std::memory_order_relaxed);
+        for (size_t n = 0; n < bytes.size();) {
+            const ssize_t count = ::pwrite(fd_, bytes.data() + n, bytes.size() - n, offset + n);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) {
+                error("Point pyramid: cannot write %s at byte %" PRIu64 ": %s",
+                    path_.c_str(), offset + n, count < 0 ? std::strerror(errno) : "short write");
+            }
+            n += count;
+        }
+        return offset;
+    }
+
+    void read(uint64_t offset, size_t bytes, std::string& buffer) const {
+        buffer.resize(bytes);
+        if (bytes == 0) return;
+        errno = 0;
+        if (!read_exact_at(fd_, offset, buffer.data(), bytes)) {
+            error("Point pyramid: cannot read %s at byte %" PRIu64 ": %s",
+                path_.c_str(), offset, errno ? std::strerror(errno) : "short read");
+        }
+    }
+
+    void close() {
+        if (fd_ >= 0 && ::close(std::exchange(fd_, -1)) != 0) {
+            error("Point pyramid: cannot close %s: %s", path_.c_str(), std::strerror(errno));
+        }
+    }
+
+    uint64_t size() const { return size_.load(std::memory_order_relaxed); }
+
+private:
+    std::filesystem::path path_;
+    int fd_;
+    std::atomic<uint64_t> size_{0};
+};
+
+class PointPyramidSource {
+public:
+    PointPyramidSource(const std::string& path, flexio::FlexReader& reader)
+        : path_(path), reader_(reader) {
+        if (dynamic_cast<flexio::FlexFileReader*>(&reader)) {
+            file_ = std::make_unique<PointPyramidFile>(path, false);
+        }
+    }
+
+    void read(uint64_t offset, size_t size, std::string& data) const {
+        if (file_) {
+            file_->read(offset, size, data);
+        } else if (!reader_.read_at(offset, size, data)) {
+            error("Point pyramid: cannot read %s at byte %" PRIu64 ": %s",
+                path_.c_str(), offset, flexio::last_error().c_str());
+        }
+    }
+
+private:
+    const std::string& path_;
+    flexio::FlexReader& reader_;
+    std::unique_ptr<PointPyramidFile> file_;
+};
+
+template<class T>
+void append_point_array(std::string& data, const T* values, size_t count) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    if (count) data.append(reinterpret_cast<const char*>(values), count * sizeof(T));
+}
+
+class PointScratchReader {
+public:
+    explicit PointScratchReader(std::string_view bytes) : bytes_(bytes) {}
+
+    std::string_view take(size_t count) {
+        if (count > bytes_.size()) error("Point pyramid: truncated scratch record");
+        const auto out = bytes_.substr(0, count);
+        bytes_.remove_prefix(count);
+        return out;
+    }
+
+    template<class T>
+    void read(T* values, size_t count) {
+        const auto bytes = take(count * sizeof(T));
+        if (!bytes.empty()) std::memcpy(values, bytes.data(), bytes.size());
+    }
+
+    template<class T>
+    void read(std::vector<T>& values, size_t count) {
+        values.resize(count);
+        read(values.data(), count);
+    }
+
+    void finish() const {
+        if (!bytes_.empty()) error("Point pyramid: unexpected bytes in scratch record");
+    }
+
+private:
+    std::string_view bytes_;
+};
+
+uint64_t store_point_summary(PointPyramidFile& file, const pm_vector::FeatureTableSchema& schema,
+    const PointParentTileCandidate& candidate, size_t rows) {
+    const auto properties = summarize_properties(schema, candidate.data.columns, nullptr, rows, true);
+    const auto ids = point_id_payload(schema, candidate.data, rows);
+    std::string data;
+    data.reserve(sizeof(ids) + properties.size() * sizeof(PropertySize) + rows * sizeof(PointOrder));
+    append_point_array(data, &ids, 1);
+    append_point_array(data, properties.data(), properties.size());
+    for (size_t i = 0; i < rows; ++i) {
+        const PointOrder point{candidate.priorities[i], candidate.data.localX[i], candidate.data.localY[i]};
+        append_point_array(data, &point, 1);
+    }
+    return file.append(data);
+}
+
+PointSummary read_point_summary(const PointPyramidFile& file, size_t columns,
+    const pm_core::StoredTilePayloadRef& tile) {
+    std::string bytes;
+    file.read(tile.priorityOffset, sizeof(size_t) + columns * sizeof(PropertySize) +
+        static_cast<size_t>(tile.featureCount) * sizeof(PointOrder), bytes);
+    PointScratchReader reader(bytes);
+    PointSummary summary;
+    reader.read(&summary.idBytes, 1);
+    reader.read(summary.properties, columns);
+    reader.read(summary.order, tile.featureCount);
+    return summary;
+}
+
+std::string serialize_point_prefix(const PointParentTileCandidate& candidate,
+    const pm_vector::FeatureTableSchema& schema) {
+    std::string data;
+    const auto& tile = candidate.data;
+    const size_t rows = tile.size();
+    const size_t idCount = tile.featureIds.size();
+    append_point_array(data, tile.localX.data(), rows);
+    append_point_array(data, tile.localY.data(), rows);
+    // Third-party MVT may contain IDs without declaring them in the metadata.
+    append_point_array(data, &idCount, 1);
+    append_point_array(data, tile.featureIds.data(), idCount);
+    append_point_array(data, candidate.priorities.data(), rows);
+    for (size_t i = 0; i < schema.columns.size(); ++i) {
+        const auto& col = tile.columns[i];
+        if (schema.columns[i].nullable) {
+            for (bool present : col.present) data.push_back(present);
+        }
+        switch (col.type) {
+        case pm_vector::ScalarType::BOOLEAN:
+            for (bool value : col.boolValues) data.push_back(value);
+            break;
+        case pm_vector::ScalarType::INT_32:
+            append_point_array(data, col.intValues.data(), rows);
+            break;
+        case pm_vector::ScalarType::FLOAT:
+            append_point_array(data, col.floatValues.data(), rows);
+            break;
+        case pm_vector::ScalarType::STRING:
+            for (const auto& value : col.stringValues) {
+                const size_t size = value.size();
+                append_point_array(data, &size, 1);
+                data.append(value);
+            }
+            break;
+        default:
+            error("Point pyramid: unsupported scratch column type");
+        }
+    }
+    return data;
+}
+
+void deserialize_point_prefix(const std::string& bytes, size_t rows,
+    const pm_vector::FeatureTableSchema& schema, PointParentTileCandidate& candidate) {
+    PointScratchReader reader(bytes);
+    auto& tile = candidate.data;
+    tile = make_empty_point_tile_data(schema);
+    reader.read(tile.localX, rows);
+    reader.read(tile.localY, rows);
+    size_t idCount;
+    reader.read(&idCount, 1);
+    if (idCount > rows) error("Point pyramid: invalid scratch feature ID count");
+    reader.read(tile.featureIds, idCount);
+    reader.read(candidate.priorities, rows);
+    const auto read_bits = [&](std::vector<bool>& bits) {
+        bits.reserve(rows);
+        for (char byte : reader.take(rows)) bits.push_back(byte != 0);
+    };
+    for (auto& col : tile.columns) {
+        if (col.nullable) read_bits(col.present);
+        switch (col.type) {
+        case pm_vector::ScalarType::BOOLEAN:
+            read_bits(col.boolValues);
+            break;
+        case pm_vector::ScalarType::INT_32:
+            reader.read(col.intValues, rows);
+            break;
+        case pm_vector::ScalarType::FLOAT:
+            reader.read(col.floatValues, rows);
+            break;
+        case pm_vector::ScalarType::STRING:
+            col.stringValues.reserve(rows);
+            for (size_t i = 0; i < rows; ++i) {
+                size_t size;
+                reader.read(&size, 1);
+                col.stringValues.emplace_back(reader.take(size));
+            }
+            break;
+        default:
+            error("Point pyramid: unsupported scratch column type");
+        }
+    }
+    reader.finish();
+}
+
+pm_vector::DecodedPointTile decode_pyramid_point(const std::string& compressed, bool useMvt) {
+    const std::string raw = pm_core::gzip_decompress(compressed);
+    return useMvt ? mvt_pmtiles::decode_point_tile(raw) : mlt_pmtiles::decode_point_tile(raw);
+}
+
+void prepare_point_child(pm_vector::DecodedPointTile& decoded,
+    const pm_vector::FeatureTableSchema& schema, bool useMvt) {
+    if (useMvt) align_mvt_point_tile_to_schema(decoded, schema);
+    validate_schema_equal(schema, decoded.schema, "building point pyramid parent tiles");
+    const auto& tile = decoded.tile;
+    if (tile.size() > UINT32_MAX || tile.localY.size() != tile.size() ||
+        ((schema.hasIdColumn || !tile.featureIds.empty()) && tile.featureIds.size() != tile.size())) {
+        error("Point pyramid: invalid child tile dimensions or inconsistent feature IDs");
+    }
+}
+
+pm_vector::PointTileData copy_point_prefix(const pm_vector::FeatureTableSchema& schema,
+    const pm_vector::PointTileData& tile, size_t count, const uint32_t* order = nullptr) {
+    auto out = make_empty_point_tile_data(schema, count);
+    for (size_t i = 0; i < count; ++i) {
+        const size_t row = order ? order[i] : i;
+        pm_vector::append_point_row(schema, tile, row, tile.localX[row], tile.localY[row], out);
+    }
+    return out;
+}
+
+class PointPyramidProgress {
+public:
+    PointPyramidProgress(std::string phase, size_t total, bool quiet)
+        : phase_(std::move(phase)), total_(total), started_(std::chrono::steady_clock::now()) {
+        if (quiet) return;
+        notice("Point pyramid %s: starting %zu tiles", phase_.c_str(), total_);
+        thread_ = std::thread([this] {
+            std::unique_lock<std::mutex> lock(mutex_);
+            while (!changed_.wait_for(lock, std::chrono::seconds(30), [&] { return stopped_; })) {
+                report("progress");
+            }
+        });
+    }
+
+    ~PointPyramidProgress() { stop(); }
+
+    void complete_tile() { completed_.fetch_add(1, std::memory_order_relaxed); }
+
+    void finish() {
+        if (!thread_.joinable()) return;
+        stop();
+        report("complete");
+    }
+
+private:
+    void report(const char* status) const {
+        const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started_).count();
+        notice("Point pyramid %s: %s, %zu/%zu tiles, %.1f s elapsed",
+            phase_.c_str(), status, completed_.load(std::memory_order_relaxed), total_, elapsed);
+    }
+
+    void stop() {
+        if (!thread_.joinable()) return;
+        {
+            const std::lock_guard<std::mutex> lock(mutex_);
+            stopped_ = true;
+        }
+        changed_.notify_one();
+        thread_.join();
+    }
+
+    std::string phase_;
+    size_t total_;
+    std::chrono::steady_clock::time_point started_;
+    std::atomic<size_t> completed_{0};
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool stopped_ = false;
+    std::thread thread_;
+};
 
 } // namespace
 
@@ -2559,153 +2864,302 @@ void build_point_pmtiles_pyramid(const std::string& inPmtiles,
         }
         return;
     }
-    TempStores stores = open_temp_stores(outPmtiles);
-    if (!options.quiet && minZoom != options.minZoom) {
-        notice("%s: clamped requested min zoom %d to %u",
-            __func__, options.minZoom, static_cast<unsigned>(minZoom));
-    }
-
+    const auto outParent = std::filesystem::path(outPmtiles).parent_path();
+    const auto outputBase = outParent.empty() ? std::filesystem::path(".") : outParent;
+    ScopedTempDir scratch(options.pointTempDir.empty() ? outputBase
+        : std::filesystem::path(options.pointTempDir));
     if (!options.quiet) {
         notice("%s: building point PMTiles pyramid from existing z%u down to z%u with %d thread(s)",
             __func__, static_cast<unsigned>(existingMinZoom), static_cast<unsigned>(minZoom), threads);
+        notice("Created point pyramid scratch directory: %s", scratch.path.c_str());
     }
 
+    PointPyramidSource source(inPmtiles, *archive.reader);
+    PointPyramidFile generated(scratch.path / "point-payloads");
+    TileWorkScheduler scheduler(threads, options.pointMaxRamBytes);
     pm_vector::FeatureTableSchema schema;
-    bool haveSchema = false;
-    std::vector<pm_core::StoredTilePayloadRef> currentLevel;
+    std::vector<pm_core::StoredTilePayloadRef> currentLevel, allTileRefs;
     currentLevel.reserve(archive.entries.size());
-    std::vector<pm_core::StoredTilePayloadRef> allTileRefs;
-    allTileRefs.reserve(archive.entries.size() * 2u);
-
+    allTileRefs.reserve(archive.entries.size());
     for (const auto& entry : archive.entries) {
         pm_core::StoredTilePayloadRef tile;
         tile.z = entry.z;
         tile.x = entry.x;
         tile.y = entry.y;
         tile.tileId = pmtiles::zxy_to_tileid(entry.z, entry.x, entry.y);
-        const std::string compressed = read_compressed_tile_blob(*archive.reader, entry);
-        tile.dataLength = static_cast<uint32_t>(compressed.size());
-        tile.dataOffset = append_blob_to_store(stores.blobFd, stores.blobSize, compressed);
-        if (entry.z == existingMinZoom) {
-            const std::string raw = pm_core::gzip_decompress(compressed);
-            pm_vector::DecodedPointTile decoded = useMvt
-                ? mvt_pmtiles::decode_point_tile(raw)
-                : mlt_pmtiles::decode_point_tile(raw);
-            if (!haveSchema) {
-                schema = decoded.schema;
-                if (useMvt) {
-                    apply_mvt_metadata_schema(schema, archive.metadata);
-                    align_mvt_point_tile_to_schema(decoded, schema);
-                }
-                haveSchema = true;
-            } else {
-                if (useMvt) {
-                    align_mvt_point_tile_to_schema(decoded, schema);
-                }
-                validate_schema_equal(schema, decoded.schema, "seeding point pyramid from existing min zoom");
-            }
-            tile.featureCount = static_cast<uint32_t>(decoded.tile.size());
-            const std::vector<uint64_t> priorities =
-                build_seed_row_priorities(tile.featureCount, tile.tileId);
-            tile.priorityCount = static_cast<uint32_t>(priorities.size());
-            tile.priorityOffset = append_priorities_to_store(
-                stores.priorityFd, stores.prioritySize, priorities);
-            tile.prioritiesSorted = false;
-            currentLevel.push_back(tile);
-        }
-        allTileRefs.push_back(std::move(tile));
+        tile.dataLength = entry.length;
+        tile.dataOffset = entry.offset;
+        if (entry.z == existingMinZoom) currentLevel.push_back(tile);
+        allTileRefs.push_back(tile);
     }
-    if (!haveSchema || currentLevel.empty()) {
+    if (currentLevel.empty()) {
         error("%s: PMTiles archive %s has no tiles at existing min zoom %u",
             __func__, inPmtiles.c_str(), static_cast<unsigned>(existingMinZoom));
     }
 
-    for (int32_t z = static_cast<int32_t>(existingMinZoom) - 1;
-        z >= static_cast<int32_t>(minZoom); --z) {
-        const std::vector<ParentBuildInput> parents = enumerate_parent_tiles(currentLevel);
-        if (parents.empty()) {
-            if (!options.quiet) {
-                notice("%s: no parent tiles found at z%d; stopping early", __func__, z);
+    // Read only the gzip trailer to get a size hint for admission. ISIZE is
+    // modulo 2^32 and is used as a hint, with compressed length as a floor.
+    std::vector<uint64_t> seedSizeHints;
+    if (options.pointMaxRamBytes) {
+        seedSizeHints.resize(currentLevel.size());
+        PointPyramidProgress hints("read tile size hints", currentLevel.size(), options.quiet);
+        scheduler.run(currentLevel.size(), "Point pyramid size hints", [](size_t) { return 0; },
+            [&](size_t i, size_t) {
+                const auto& tile = currentLevel[i];
+                uint64_t hint = tile.dataLength;
+                if (tile.dataLength >= 18) {
+                    std::string bytes;
+                    source.read(tile.dataOffset + tile.dataLength - 4, 4, bytes);
+                    const auto* b = reinterpret_cast<const unsigned char*>(bytes.data());
+                    const uint64_t raw = uint64_t{b[0]} | uint64_t{b[1]} << 8 |
+                        uint64_t{b[2]} << 16 | uint64_t{b[3]} << 24;
+                    hint = std::max(hint, raw);
+                }
+                seedSizeHints[i] = hint;
+                hints.complete_tile();
+            });
+        hints.finish();
+    }
+
+    std::unique_ptr<PointPyramidFile> childSummaries;
+    for (int z = static_cast<int>(existingMinZoom) - 1; z >= minZoom; --z) {
+        const bool seedLevel = z + 1 == existingMinZoom;
+        const auto parents = enumerate_parent_tiles(currentLevel);
+        if (parents.empty()) break;
+
+        const std::string zoomPhase = "z" + std::to_string(z);
+        PointPyramidProgress collect(zoomPhase + " collect", parents.size(), options.quiet);
+        std::optional<pm_vector::DecodedPointTile> firstSeed;
+        if (seedLevel) {
+            const auto& first = currentLevel.front();
+            std::string bytes;
+            source.read(first.dataOffset, first.dataLength, bytes);
+            firstSeed.emplace(decode_pyramid_point(bytes, useMvt));
+            schema = firstSeed->schema;
+            if (useMvt) apply_mvt_metadata_schema(schema, archive.metadata);
+        }
+        size_t rowBytes = 32;
+        for (const auto& column : schema.columns) {
+            rowBytes += column.type == pm_vector::ScalarType::STRING ? sizeof(std::string) + 32 : 8;
+        }
+
+        struct ParentStage {
+            PointParentSize size;
+            uint32_t prefixRows = 0;
+            uint64_t offset = 0;
+            size_t bytes = 0;
+        };
+        std::vector<ParentStage> stages(parents.size());
+        const auto prefixPath = scratch.path / "point-prefixes";
+        std::unique_ptr<PointPyramidFile> seedPrefixes;
+        if (seedLevel) seedPrefixes = std::make_unique<PointPyramidFile>(prefixPath);
+
+        const auto estimate_decode = [&](const ParentBuildInput& parent, uint32_t prefixRows) {
+            long double maxDecode = 0, compact = 0;
+            for (const auto* child : parent.children) {
+                if (seedLevel) {
+                    const long double raw = seedSizeHints[child - currentLevel.data()];
+                    maxDecode = std::max(maxDecode, 8.L * raw + child->dataLength);
+                    compact += 3.L * raw;
+                } else {
+                    maxDecode = std::max(maxDecode, std::max(8.L * child->dataLength,
+                        child->featureCount * (4.L * rowBytes + 128)));
+                    compact += 2.L * sizeof(PointOrder) * child->featureCount;
+                }
             }
-            break;
-        }
+            return tile_memory_bytes((16 << 20) + maxDecode + compact + 6.L * prefixRows * rowBytes);
+        };
 
-        std::vector<PointParentTileCandidate> candidates(parents.size());
-        parallel_for_tiles(parents.size(), threads, [&](size_t i) {
-            candidates[i] = build_point_parent_candidate(
-                parents[i], schema, stores.blobFd, stores.priorityFd, useMvt);
+        const auto load_summaries = [&](const ParentBuildInput& parent) {
+            std::vector<PointSummary> summaries;
+            summaries.reserve(parent.children.size());
+            for (const auto* child : parent.children) {
+                summaries.push_back(read_point_summary(*childSummaries, schema.columns.size(), *child));
+            }
+            return summaries;
+        };
+
+        scheduler.run(parents.size(), "Point pyramid collect", [&](size_t i) {
+            const auto& parent = parents[i];
+            if (seedLevel) return estimate_decode(parent, options.maxTileFeatures);
+            uint64_t rows = 0;
+            for (const auto* child : parent.children) rows += child->featureCount;
+            return tile_memory_bytes((1 << 20) + 2.L * rows * sizeof(PointOrder));
+        }, [&](size_t i, size_t) {
+            const auto& parent = parents[i];
+            auto& stage = stages[i];
+            if (seedLevel) {
+                std::vector<PointSummary> summaries;
+                std::vector<pm_vector::PointTileData> prefixes;
+                summaries.reserve(parent.children.size());
+                prefixes.reserve(parent.children.size());
+                for (const auto* child : parent.children) {
+                    pm_vector::DecodedPointTile decoded;
+                    if (child == &currentLevel.front()) {
+                        decoded = std::move(*firstSeed);
+                        firstSeed.reset();
+                    } else {
+                        std::string bytes;
+                        source.read(child->dataOffset, child->dataLength, bytes);
+                        decoded = decode_pyramid_point(bytes, useMvt);
+                    }
+                    prepare_point_child(decoded, schema, useMvt);
+                    const auto& tile = decoded.tile;
+                    const size_t rows = tile.size();
+                    const auto priorities = build_seed_row_priorities(static_cast<uint32_t>(rows), child->tileId);
+                    std::vector<uint32_t> order(rows);
+                    std::iota(order.begin(), order.end(), 0u);
+                    std::sort(order.begin(), order.end(),
+                        [&](uint32_t a, uint32_t b) { return priorities[a] < priorities[b]; });
+
+                    auto& summary = summaries.emplace_back();
+                    summary.properties = summarize_properties(schema, tile.columns, nullptr, rows, true);
+                    summary.idBytes = point_id_payload(schema, tile, rows);
+                    summary.order.reserve(rows);
+                    for (uint32_t row : order) {
+                        summary.order.push_back({priorities[row], tile.localX[row], tile.localY[row]});
+                    }
+                    prefixes.push_back(copy_point_prefix(schema, tile,
+                        std::min<size_t>(rows, options.maxTileFeatures), order.data()));
+                }
+                stage.size = estimate_point_parent(parent, schema, summaries);
+                if (stage.size.rows) {
+                    // The eventual zoom-wide ratio can only reduce this parent's local ratio.
+                    stage.prefixRows = point_target_count(stage.size.rows, options, point_level_ratio(stage.size, options));
+                    const auto candidate = make_point_candidate(parent, schema, summaries, prefixes,
+                        stage.size.rows, stage.prefixRows);
+                    const auto bytes = serialize_point_prefix(candidate, schema);
+                    stage.bytes = bytes.size();
+                    stage.offset = seedPrefixes->append(bytes);
+                }
+            } else {
+                stage.size = estimate_point_parent(parent, schema, load_summaries(parent));
+            }
+            collect.complete_tile();
         });
+        collect.finish();
 
-        uint32_t maxRawFeatures = 0;
-        size_t maxEstimatedBytes = 0;
-        for (const auto& candidate : candidates) {
-            maxRawFeatures = std::max(maxRawFeatures, candidate.rawFeatureCount);
-            maxEstimatedBytes = std::max(maxEstimatedBytes, candidate.estimatedBytes);
+        PointParentSize maxSize{};
+        for (const auto& stage : stages) {
+            maxSize.rows = std::max(maxSize.rows, stage.size.rows);
+            maxSize.bytes = std::max(maxSize.bytes, stage.size.bytes);
         }
-
-        double ratioFeatures = 1.0;
-        if (maxRawFeatures > static_cast<uint32_t>(options.maxTileFeatures)) {
-            ratioFeatures = static_cast<double>(options.maxTileFeatures) /
-                static_cast<double>(maxRawFeatures);
-        }
-        double ratioBytes = 1.0;
-        const double estimatedBudget =
-            static_cast<double>(options.maxTileBytes) * options.scaleFactorCompression;
-        if (maxEstimatedBytes > static_cast<size_t>(estimatedBudget) && estimatedBudget > 0.0) {
-            ratioBytes = estimatedBudget / static_cast<double>(maxEstimatedBytes);
-        }
-        const double levelRatio = std::min(ratioFeatures, ratioBytes);
-
+        const double levelRatio = point_level_ratio(maxSize, options);
         if (!options.quiet) {
             notice("%s: z%d parent pass: %zu tiles, max_raw=%u, max_estimated=%zu, level_ratio=%.6f",
-                __func__, z, candidates.size(), maxRawFeatures, maxEstimatedBytes, levelRatio);
+                __func__, z, parents.size(), maxSize.rows, maxSize.bytes, levelRatio);
+            if (seedPrefixes) {
+                notice("Point pyramid z%d staged %.3f GB of sampled prefixes", z, seedPrefixes->size() / 1e9);
+            }
         }
 
-        std::vector<std::optional<pm_core::StoredTilePayloadRef>> nextLevel(candidates.size());
-        parallel_for_tiles(candidates.size(), threads, [&](size_t i) {
-            std::optional<EncodedParentTile> encoded =
-                encode_point_parent_candidate(candidates[i], schema, options, levelRatio, useMvt);
-            if (!encoded.has_value()) {
-                return;
+        const auto nextSummaryPath = scratch.path / ("point-summary." + std::to_string(z));
+        std::unique_ptr<PointPyramidFile> nextSummaries;
+        if (z > minZoom) nextSummaries = std::make_unique<PointPyramidFile>(nextSummaryPath);
+        std::vector<std::optional<pm_core::StoredTilePayloadRef>> nextLevel(parents.size());
+        PointPyramidProgress encode(zoomPhase + " encode", parents.size(), options.quiet);
+        scheduler.run(parents.size(), "Point pyramid encode", [&](size_t i) {
+            if (seedLevel) return tile_memory_bytes((16 << 20) + 4.L * stages[i].bytes);
+            const auto target = point_target_count(stages[i].size.rows, options, levelRatio);
+            return estimate_decode(parents[i], target);
+        }, [&](size_t i, size_t) {
+            const auto& parent = parents[i];
+            const auto& stage = stages[i];
+            if (stage.size.rows) {
+                PointParentTileCandidate candidate;
+                if (seedLevel) {
+                    candidate.z = parent.z;
+                    candidate.x = parent.x;
+                    candidate.y = parent.y;
+                    candidate.tileId = parent.tileId;
+                    candidate.rawFeatureCount = stage.size.rows;
+                    std::string bytes;
+                    seedPrefixes->read(stage.offset, stage.bytes, bytes);
+                    deserialize_point_prefix(bytes, stage.prefixRows, schema, candidate);
+                } else {
+                    const auto summaries = load_summaries(parent);
+                    const uint32_t target = point_target_count(stage.size.rows, options, levelRatio);
+                    std::vector<size_t> selected(parent.children.size(), 0);
+                    visit_parent_points(parent, schema.extent, summaries, target,
+                        [&](size_t child, size_t, uint64_t, int32_t, int32_t) { ++selected[child]; });
+                    std::vector<pm_vector::PointTileData> prefixes(parent.children.size());
+                    for (size_t child = 0; child < parent.children.size(); ++child) {
+                        if (!selected[child]) continue;
+                        const auto& ref = *parent.children[child];
+                        std::string bytes;
+                        generated.read(ref.dataOffset, ref.dataLength, bytes);
+                        auto decoded = decode_pyramid_point(bytes, useMvt);
+                        prepare_point_child(decoded, schema, useMvt);
+                        if (decoded.tile.size() != ref.featureCount) {
+                            error("Point pyramid: generated tile row count mismatch for %" PRIu64, ref.tileId);
+                        }
+                        prefixes[child] = copy_point_prefix(schema, decoded.tile, selected[child]);
+                    }
+                    candidate = make_point_candidate(parent, schema, summaries, prefixes, stage.size.rows, target);
+                }
+
+                const auto encoded = encode_point_parent_candidate(candidate, schema, options, levelRatio, useMvt);
+                if (encoded) {
+                    const auto& payload = *encoded;
+                    if (payload.compressedData.size() > UINT32_MAX) {
+                        error("Point pyramid: tile exceeds PMTiles payload size limit");
+                    }
+                    pm_core::StoredTilePayloadRef stored;
+                    stored.tileId = payload.tileId;
+                    stored.z = payload.z;
+                    stored.x = payload.x;
+                    stored.y = payload.y;
+                    stored.featureCount = payload.featureCount;
+                    stored.dataLength = static_cast<uint32_t>(payload.compressedData.size());
+                    stored.dataOffset = generated.append(payload.compressedData);
+                    if (nextSummaries) {
+                        stored.priorityOffset = store_point_summary(*nextSummaries, schema, candidate, stored.featureCount);
+                    }
+                    nextLevel[i] = stored;
+                }
             }
-            pm_core::StoredTilePayloadRef stored;
-            stored.tileId = encoded->payload.tileId;
-            stored.z = encoded->payload.z;
-            stored.x = encoded->payload.x;
-            stored.y = encoded->payload.y;
-            stored.featureCount = encoded->payload.featureCount;
-            stored.dataLength = static_cast<uint32_t>(encoded->payload.compressedData.size());
-            stored.dataOffset = append_blob_to_store(
-                stores.blobFd, stores.blobSize, encoded->payload.compressedData);
-            stored.priorityCount = static_cast<uint32_t>(encoded->priorities.size());
-            stored.priorityOffset = append_priorities_to_store(
-                stores.priorityFd, stores.prioritySize, encoded->priorities);
-            stored.prioritiesSorted = true;
-            nextLevel[i] = stored;
+            encode.complete_tile();
         });
+        encode.finish();
+        if (seedPrefixes) {
+            seedPrefixes->close();
+            std::filesystem::remove(prefixPath);
+            seedSizeHints.clear();
+        }
+        if (childSummaries) {
+            childSummaries->close();
+            std::filesystem::remove(scratch.path / ("point-summary." + std::to_string(z + 1)));
+        }
+        childSummaries = std::move(nextSummaries);
 
         currentLevel.clear();
-        for (auto& maybeTile : nextLevel) {
-            if (!maybeTile.has_value()) {
-                continue;
-            }
-            currentLevel.push_back(*maybeTile);
-            allTileRefs.push_back(std::move(*maybeTile));
-        }
-
-        uint64_t levelFeatureCount = 0;
-        for (const auto& tile : currentLevel) {
-            levelFeatureCount += tile.featureCount;
+        uint64_t retained = 0;
+        for (const auto& tile : nextLevel) {
+            if (!tile) continue;
+            currentLevel.push_back(*tile);
+            allTileRefs.push_back(*tile);
+            retained += tile->featureCount;
         }
         if (!options.quiet) {
             notice("%s: z%d wrote %zu tiles with %llu retained features",
-                __func__, z, currentLevel.size(),
-                static_cast<unsigned long long>(levelFeatureCount));
+                __func__, z, currentLevel.size(), static_cast<unsigned long long>(retained));
         }
     }
 
-    finalize_pyramid_archive(archive, outPmtiles, minZoom, maxZoom,
-        "punkst build-pyramid --point", stores, std::move(allTileRefs), options.quiet);
+    const auto archiveOptions = pyramid_archive_options(archive, outPmtiles, minZoom, maxZoom,
+        "punkst build-pyramid --point");
+    ScopedTempDir publish(outputBase);
+    const auto stagedOutput = publish.path / "point-pyramid.pmtiles";
+    PointPyramidProgress write("write archive", allTileRefs.size(), options.quiet);
+    pm_core::write_pmtiles_archive_from_reader(stagedOutput.string(), std::move(allTileRefs), archiveOptions,
+        [&](const pm_core::StoredTilePayloadRef& tile, uint64_t offset, size_t bytes, std::string& buffer) {
+            if (tile.z >= existingMinZoom) source.read(tile.dataOffset + offset, bytes, buffer);
+            else generated.read(tile.dataOffset + offset, bytes, buffer);
+            if (offset + bytes == tile.dataLength) write.complete_tile();
+        });
+    generated.close();
+    std::filesystem::rename(stagedOutput, outPmtiles);
+    write.finish();
 }
 
 void build_polygon_pmtiles_pyramid(const std::string& inPmtiles,
