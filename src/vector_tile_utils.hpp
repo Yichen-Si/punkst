@@ -1,12 +1,31 @@
 #pragma once
 
+#include "json.hpp"
+
 #include <cstddef>
+#include <functional>
+#include <optional>
+#include <utility>
 #include <cstdint>
 #include <mlt/metadata/tileset.hpp>
 #include <string>
 #include <vector>
 
 namespace pm_vector {
+
+using LocalPoint = std::pair<int32_t, int32_t>;
+using LocalRing = std::vector<LocalPoint>;
+using LocalPolygon = std::vector<LocalRing>;
+
+struct VectorFeature {
+    std::optional<uint64_t> id;
+    std::vector<LocalPoint> points;
+    std::vector<LocalPolygon> polygons;
+    nlohmann::json properties = nlohmann::json::object();
+    size_t ordinal = 0;
+};
+
+using FeatureVisitor = std::function<void(const std::string&, uint32_t, VectorFeature&&)>;
 
 using ScalarType = mlt::metadata::tileset::ScalarType;
 

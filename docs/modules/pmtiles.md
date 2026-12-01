@@ -2,7 +2,8 @@
 
 **PMTiles utilities in `punkst` currently cover:**
 
-- [Export point-only PMTiles as TSV](#export-pmtiles-as-tsv)
+- [Extract generic vector PMTiles](#extract-generic-vector-pmtiles)
+- [Export PMTiles for TileOperator](#export-pmtiles-as-tsv)
 - [Write mono raster PMTiles from tiled counts](#write-mono-raster-pmtiles)
 - [Write single-level polygon-only PMTiles](#write-single-zoom-polygon-pmtiles)
 - [Write generic polygon PMTiles from arbitrary properties](#write-generic-polygon-pmtiles-from-arbitrary-properties)
@@ -13,6 +14,51 @@ Point and simple-polygon PMTiles support both [MLT](https://maplibre.org/maplibr
 For writing point/pixel-only PMTiles, see [tile-op](tileop.md).
 
 Acknowledgement: PMTiles support in `punkst` depends on [Clipper2](https://github.com/AngusJohnson/Clipper2) for polygon operations, borrows from [tippecanoe](https://github.com/felt/tippecanoe) (which supports MVT) and [MLT's cpp implementation](https://github.com/maplibre/maplibre-tile-spec/tree/main/cpp).
+
+## Extract generic vector PMTiles
+
+Use `export-pmtiles --generic` to decode arbitrary point and/or polygon layers.
+The input can be a local file, an HTTP(S) URL, or a public `s3://` URL.
+Generic export supports MVT and the MLT v1 encodings, with uncompressed or
+gzip-compressed PMTiles sections.
+
+```bash
+punkst export-pmtiles --generic \
+  --in s3://cartostore/path/to/cell-boundaries.pmtiles \
+  --extract-region-geojson roi.geojson \
+  --geometry polygons --roi-status --polygon-format json \
+  --polygon-margin 50 --out cells
+```
+
+- `--extract-region-geojson` specifies a GeoJSON file defining the ROI to extract from the input PMTiles. Specify all four of `--xmin`, `--xmax`, `--ymin`, and `--ymax` to extract a rectangular region. Omit the ROI to export the selected level in full. If both GeoJSON and the bounding box flags are provided, the intersection is used.
+- `--zoom Z` or `--zoom-min A --zoom-max B` for an inclusive range. The default is to extract data stored at the highest zoom level.
+- `--geometry points|polygons|both` (default `both`) specifies which types of geometries to extract.
+- `--layer NAME` specifies one or multiple layers to extract.
+- A polygon qualifies when it overlaps the ROI by positive area. By default polygons overlapping the ROI partially are exported as is. Use `--clip-to-roi` to output polygons clipped to the ROI. add `--roi-status` to record an additional field labeling each exported polygon as `inside` or `partial`.
+- `--polygon-margin` is a nonnegative distance in the coordinate units, such as
+  micrometres for tissue coordinates or degrees with `--coordinates lonlat`.
+  Because PMTiles may store each polygon only once even when it overlaps with multiple tiles, we may need to check tiles that themselves do not overlap with the ROI to ensure all relevant polygons are considered. By default, we expand the search area by one tile.
+  Use `--full-zoom-scan` to check every tile at the selected zooms, which is only necessary for unusual overhangs or disconnected fragments.
+- For polygons that are split across multiple tiles, we can merge the fragments back to the original polygon based on their unique identifier. Supply the identifier by `--id-property`, otherwise we attempt to look for archive-declared canonical IDs, `cell_id`, or `barcode`. Records without an ID and records with the same ID but conflicting properties are preserved with a warning. Use `--keep-tile-records` to request the original tile records directly.
+
+Output:
+
+Points are written to `<out>.points.tsv`. Its first columns are `x`, `y`,
+`zoom`, `layer`, `tile_x`, `tile_y`, and `feature_id`, followed by observed
+properties in sorted order. Property names that collide with these columns are
+prefixed with `property.`. Fields use standard CSV quoting with a tab delimiter.
+Missing values use `.` by default. Set `--missing-value TOKEN` to choose a
+different TSV marker. A real value equal to the marker, or beginning with
+the escape character, receives an escape prefix. The escape character is a
+backslash by default and a tilde when the marker begins with two backslashes.
+
+Polygon outputs use `--polygon-format jsonl|json|geojson`. JSONL (default)
+writes one feature per line to `<out>.polygons.jsonl`, and JSON writes a
+single array to `<out>.polygons.json`. For a cartloader UMAP point archive,
+use `--coordinates lonlat` to export the embedding axes.
+GeoJSON writes a WGS84 FeatureCollection to `<out>.polygons.geojson`.
+Polygon records include typed source properties, layer, zoom,
+stable identity, and the contributing tile records.
 
 ## Export PMTiles as TSV
 

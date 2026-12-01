@@ -108,7 +108,7 @@ int32_t main(int32_t argc, char** argv) {
         .add_command("tiles2mono", "Write monochrome raster PMTiles from pts2tiles output", cmdTiles2Mono)
         .add_command("image2pmtiles", "Write CartoScope image raster PMTiles and basemap asset JSON", cmdImage2Pmtiles)
         .add_command("build-pyramid", "Build multi-zoom MLT/MVT PMTiles pyramids", cmdBuildPmtilesPyramid)
-        .add_command("export-pmtiles", "Export MLT/MVT PMTiles to TSV", cmdExportPmtiles)
+        .add_command("export-pmtiles", "Export MLT/MVT points and polygons from PMTiles", cmdExportPmtiles)
         .add_command("deploy-cartoscope", "Package punkst workflow outputs into a minimal CartoScope deployment", cmdDeployCartoscope)
         .add_command("tile-op", "View/manipulate tiles", cmdManipulateTiles);
 

@@ -1,6 +1,8 @@
+#include <cmath>
 #include <limits>
 
 #include "punkst.h"
+#include "pmtiles_export.hpp"
 #include "tileoperator.hpp"
 
 int32_t cmdExportPmtiles(int32_t argc, char** argv) {
@@ -13,17 +15,34 @@ int32_t cmdExportPmtiles(int32_t argc, char** argv) {
     int32_t coordDigits = 2;
     std::string extractRegionGeoJSON;
     int64_t extractRegionScale = 10;
-    float xmin = 0.0f;
-    float xmax = -1.0f;
-    float ymin = 0.0f;
-    float ymax = -1.0f;
+    double xmin = 0.0f;
+    double xmax = -1.0f;
+    double ymin = 0.0f;
+    double ymax = -1.0f;
     float zmin = std::numeric_limits<float>::quiet_NaN();
     float zmax = std::numeric_limits<float>::quiet_NaN();
     int32_t zoom = -1;
 
     TileOperator::ExportPmtilesOptions options;
+    pm_export::Options genericOptions;
+    bool generic = false;
+    std::string polygonMargin;
     ParamList pl;
-    pl.add_option("in", "Input PMTiles file", inPrefix)
+    pl.add_option("generic", "Export generic vector points and polygons", generic)
+      .add_option("geometry", "Generic geometry selection: points, polygons, both", genericOptions.geometry)
+      .add_option("polygon-format", "Generic polygon output: jsonl, json, geojson", genericOptions.polygonFormat)
+      .add_option("missing-value", "Missing-value marker for the generic points TSV (default: .)", genericOptions.missingValue)
+      .add_option("coordinates", "Generic ROI and analysis coordinates: tissue, lonlat", genericOptions.coordinates)
+      .add_option("layer", "Select generic vector layer names", genericOptions.layers)
+      .add_option("zoom-min", "First zoom in an inclusive generic export range", genericOptions.zoomMin)
+      .add_option("zoom-max", "Last zoom in an inclusive generic export range", genericOptions.zoomMax)
+      .add_option("id-property", "Stable polygon identity property", genericOptions.idProperty)
+      .add_option("roi-status", "Include polygon containment status before clipping", genericOptions.roiStatus)
+      .add_option("clip-to-roi", "Clip polygons to the ROI", genericOptions.clipToRoi)
+      .add_option("keep-tile-records", "Preserve polygon records from individual tiles", genericOptions.keepTileRecords)
+      .add_option("full-zoom-scan", "Check every tile at the selected zooms", genericOptions.fullZoomScan)
+      .add_option("polygon-margin", "Search distance in ROI coordinate units (default: one adjacent tile)", polygonMargin)
+      .add_option("in", "Input PMTiles file", inPrefix)
       .add_option("in-data", "Input PMTiles file", inData)
       .add_option("out", "Output prefix", outPrefix, true)
       .add_option("polygon", "Export simple-polygon PMTiles to TSV instead of point PMTiles to TSV/index", polygon)
@@ -57,6 +76,47 @@ int32_t cmdExportPmtiles(int32_t argc, char** argv) {
     }
     if (inData.empty()) {
         error("%s: either --in or --in-data must be specified", __func__);
+    }
+
+    if (generic) {
+        for (const char* flag : {"polygon", "tile-size", "prob-digits", "coord-digits",
+                                 "extract-region-scale", "zmin", "zmax"}) {
+            if (pl.was_provided(flag)) error("--%s is a legacy export option", flag);
+        }
+        const int boundCount = pl.was_provided("xmin") + pl.was_provided("ymin") +
+            pl.was_provided("xmax") + pl.was_provided("ymax");
+        if (boundCount != 0 && boundCount != 4) error("Supply all four bounding-box coordinates");
+        if (pl.was_provided("zoom-min") != pl.was_provided("zoom-max") ||
+            (pl.was_provided("zoom") && pl.was_provided("zoom-min"))) {
+            error("Use --zoom or both --zoom-min and --zoom-max");
+        }
+        if ((pl.was_provided("zoom") && zoom < 0) ||
+            (pl.was_provided("zoom-min") && (genericOptions.zoomMin < 0 || genericOptions.zoomMax < 0))) {
+            error("Zoom must be in [0, 31]");
+        }
+        if (pl.was_provided("polygon-margin")) {
+            size_t consumed = 0;
+            try {
+                genericOptions.polygonMargin = std::stod(polygonMargin, &consumed);
+            } catch (const std::exception&) {
+                error("--polygon-margin must be a finite nonnegative coordinate distance");
+            }
+            if (consumed != polygonMargin.size() || !std::isfinite(genericOptions.polygonMargin) ||
+                genericOptions.polygonMargin < 0) {
+                error("--polygon-margin must be a finite nonnegative coordinate distance");
+            }
+        }
+        genericOptions.hasBounds = boundCount != 0;
+        genericOptions.bounds = {xmin, ymin, xmax, ymax};
+        genericOptions.zoom = zoom;
+        genericOptions.regionFile = extractRegionGeoJSON;
+        pm_export::run(inData, outPrefix, genericOptions);
+        return 0;
+    }
+    for (const char* flag : {"geometry", "polygon-format", "missing-value", "coordinates", "layer", "zoom-min",
+                             "zoom-max", "id-property", "roi-status", "clip-to-roi",
+                             "keep-tile-records", "full-zoom-scan", "polygon-margin"}) {
+        if (pl.was_provided(flag)) error("--%s requires --generic", flag);
     }
 
     options.polygon = polygon;
