@@ -34,6 +34,7 @@ Requirements and behavior:
 - use `--zoom <z>` to export a specific PMTiles zoom level; the command errors if the archive has no tiles at that zoom
 - output columns are `x`, `y`, optional `z`, then the decoded PMTiles schema columns
 - missing `K` and `P` values are rendered as `-1` and `0`; other nullable fields are rendered as `NA`
+- in an MVT archive the type of a column is decided per tile from all of its values: integers mixed with floats or doubles are read as numbers; the texts `NA`, `nan`, `NaN`, `null` and the empty text in an otherwise numeric column count as missing values; a column that also holds other text is exported as text, with its numbers written out
 
 
 Region filters are supported in this mode:

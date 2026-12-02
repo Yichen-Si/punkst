@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <unordered_map>
@@ -171,6 +173,10 @@ struct MvtValue {
     float floatValue = 0.0f;
     std::string stringValue;
     bool boolValue = false;
+    // the number as stored when the tile holds a double; used only to write
+    // the value as text without losing digits
+    double doubleValue = 0.0;
+    bool fromDouble = false;
     std::string raw;
 };
 
@@ -228,6 +234,8 @@ MvtValue decode_value_message(const std::string& raw) {
             std::memcpy(&d, &bits, sizeof(d));
             out.type = ScalarType::FLOAT;
             out.floatValue = static_cast<float>(d);
+            out.doubleValue = d;
+            out.fromDouble = true;
             seen = true;
             break;
         }
@@ -677,14 +685,75 @@ std::vector<std::pair<int32_t, int32_t>> decode_polygon_geometry(
     return ring;
 }
 
+// Text that stands for "no value" in a column of numbers, e.g. the "NA" that
+// tippecanoe keeps when one row of a numeric attribute was not a number.
+bool is_missing_text(const std::string& s) {
+    return s.empty() || s == "NA" || s == "nan" || s == "NaN" || s == "null";
+}
+
+// A number or boolean written out for a STRING column. Uses the fewest digits
+// that read back as the same number.
+std::string decoded_value_text(const MvtValue& value) {
+    switch (value.type) {
+    case ScalarType::INT_32:
+        return std::to_string(value.intValue);
+    case ScalarType::FLOAT: {
+        char buf[64];
+        if (value.fromDouble) {
+            for (int digits = 15; digits <= 17; ++digits) {
+                std::snprintf(buf, sizeof(buf), "%.*g", digits, value.doubleValue);
+                if (std::strtod(buf, nullptr) == value.doubleValue) { break; }
+            }
+        } else {
+            for (int digits = 6; digits <= 9; ++digits) {
+                std::snprintf(buf, sizeof(buf), "%.*g", digits, static_cast<double>(value.floatValue));
+                if (std::strtof(buf, nullptr) == value.floatValue) { break; }
+            }
+        }
+        return buf;
+    }
+    case ScalarType::BOOLEAN:
+        return value.boolValue ? "true" : "false";
+    case ScalarType::STRING:
+    default:
+        return value.stringValue;
+    }
+}
+
+// The column type is decided from all values of the tile, not from the first:
+//   integers with floats            -> FLOAT (the integers are converted)
+//   numbers (or booleans) with only missing-like text ("NA", ...) -> the
+//       numeric type; those features have no value in that column
+//   any other text                  -> STRING (numbers are written as text)
+//   booleans with numbers           -> STRING
+// A column whose values all have one type keeps that type.
 void initialize_decoded_schema(const DecodedLayer& layer, FeatureTableSchema& schema,
     std::vector<PropertyColumn>& columns) {
     schema.layerName = layer.name;
     schema.extent = layer.extent;
     schema.columns.clear();
     columns.clear();
-    std::vector<bool> observed(layer.keys.size(), false);
-    std::vector<ScalarType> types(layer.keys.size(), ScalarType::STRING);
+    enum : uint8_t { SEEN_INT = 1, SEEN_FLOAT = 2, SEEN_BOOL = 4, SEEN_TEXT = 8, SEEN_MISSING_TEXT = 16 };
+    std::vector<uint8_t> valueKind(layer.values.size(), 0);
+    for (size_t i = 0; i < layer.values.size(); ++i) {
+        const MvtValue& value = layer.values[i];
+        switch (value.type) {
+        case ScalarType::INT_32:
+            valueKind[i] = SEEN_INT;
+            break;
+        case ScalarType::FLOAT:
+            valueKind[i] = SEEN_FLOAT;
+            break;
+        case ScalarType::BOOLEAN:
+            valueKind[i] = SEEN_BOOL;
+            break;
+        case ScalarType::STRING:
+        default:
+            valueKind[i] = is_missing_text(value.stringValue) ? SEEN_MISSING_TEXT : SEEN_TEXT;
+            break;
+        }
+    }
+    std::vector<uint8_t> seen(layer.keys.size(), 0);
     for (const auto& feature : layer.features) {
         for (size_t i = 0; i + 1u < feature.tags.size(); i += 2u) {
             const uint32_t keyIdx = feature.tags[i];
@@ -692,12 +761,23 @@ void initialize_decoded_schema(const DecodedLayer& layer, FeatureTableSchema& sc
             if (keyIdx >= layer.keys.size() || valIdx >= layer.values.size()) {
                 error("%s: MVT tag references out-of-range key/value", __func__);
             }
-            if (!observed[keyIdx]) {
-                types[keyIdx] = layer.values[valIdx].type;
-                observed[keyIdx] = true;
-            } else if (types[keyIdx] != layer.values[valIdx].type) {
-                types[keyIdx] = ScalarType::STRING;
-            }
+            seen[keyIdx] |= valueKind[valIdx];
+        }
+    }
+    std::vector<bool> observed(layer.keys.size(), false);
+    std::vector<ScalarType> types(layer.keys.size(), ScalarType::STRING);
+    for (size_t i = 0; i < layer.keys.size(); ++i) {
+        observed[i] = seen[i] != 0;
+        const bool hasNumber = (seen[i] & (SEEN_INT | SEEN_FLOAT)) != 0;
+        const bool hasBool = (seen[i] & SEEN_BOOL) != 0;
+        if ((seen[i] & SEEN_TEXT) || (hasNumber && hasBool) || !(hasNumber || hasBool)) {
+            types[i] = ScalarType::STRING;
+        } else if (hasBool) {
+            types[i] = ScalarType::BOOLEAN;
+        } else if (seen[i] & SEEN_FLOAT) {
+            types[i] = ScalarType::FLOAT;
+        } else {
+            types[i] = ScalarType::INT_32;
         }
     }
     auto inferred_type_for_name = [](const std::string& name) {
@@ -753,31 +833,43 @@ std::vector<int32_t> feature_value_indices(const DecodedLayer& layer,
     return out;
 }
 
+// Stores one feature's value (or nullptr when the feature lacks the
+// attribute) in a column whose type was set by initialize_decoded_schema.
+// Every decoder goes through here.
+void append_decoded_value(PropertyColumn& column, const MvtValue* value) {
+    // text in a non-STRING column can only be missing-like text
+    const bool present = value != nullptr &&
+        (column.type == ScalarType::STRING || value->type != ScalarType::STRING);
+    column.present.push_back(present);
+    switch (column.type) {
+    case ScalarType::INT_32:
+        column.intValues.push_back(present ? value->intValue : 0);
+        break;
+    case ScalarType::FLOAT:
+        if (!present) {
+            column.floatValues.push_back(0.0f);
+        } else if (value->type == ScalarType::INT_32) {
+            column.floatValues.push_back(static_cast<float>(value->intValue));
+        } else {
+            column.floatValues.push_back(value->floatValue);
+        }
+        break;
+    case ScalarType::BOOLEAN:
+        column.boolValues.push_back(present ? value->boolValue : false);
+        break;
+    case ScalarType::STRING:
+    default:
+        column.stringValues.push_back(present ? decoded_value_text(*value) : std::string());
+        break;
+    }
+}
+
 void append_decoded_properties(const DecodedLayer& layer,
     const std::vector<int32_t>& valueIdx,
     std::vector<PropertyColumn>& columns) {
     for (size_t c = 0; c < columns.size(); ++c) {
-        const bool present = valueIdx[c] >= 0;
-        columns[c].present.push_back(present);
-        MvtValue value;
-        if (present) {
-            value = layer.values[static_cast<size_t>(valueIdx[c])];
-        }
-        switch (columns[c].type) {
-        case ScalarType::INT_32:
-            columns[c].intValues.push_back(present ? value.intValue : 0);
-            break;
-        case ScalarType::FLOAT:
-            columns[c].floatValues.push_back(present ? value.floatValue : 0.0f);
-            break;
-        case ScalarType::BOOLEAN:
-            columns[c].boolValues.push_back(present ? value.boolValue : false);
-            break;
-        case ScalarType::STRING:
-        default:
-            columns[c].stringValues.push_back(present ? value.stringValue : std::string());
-            break;
-        }
+        append_decoded_value(columns[c],
+            valueIdx[c] >= 0 ? &layer.values[static_cast<size_t>(valueIdx[c])] : nullptr);
     }
 }
 
@@ -907,28 +999,8 @@ DecodedPointTile decode_point_tile_select(
         const std::vector<int32_t> valueIdx = feature_value_indices(layer, feature);
         for (size_t outIdx = 0; outIdx < selectedSourceColumns.size(); ++outIdx) {
             const size_t srcIdx = selectedSourceColumns[outIdx];
-            PropertyColumn& column = out.tile.columns[outIdx];
-            const bool present = valueIdx[srcIdx] >= 0;
-            column.present.push_back(present);
-            MvtValue value;
-            if (present) {
-                value = layer.values[static_cast<size_t>(valueIdx[srcIdx])];
-            }
-            switch (column.type) {
-            case ScalarType::INT_32:
-                column.intValues.push_back(present ? value.intValue : 0);
-                break;
-            case ScalarType::FLOAT:
-                column.floatValues.push_back(present ? value.floatValue : 0.0f);
-                break;
-            case ScalarType::BOOLEAN:
-                column.boolValues.push_back(present ? value.boolValue : false);
-                break;
-            case ScalarType::STRING:
-            default:
-                column.stringValues.push_back(present ? value.stringValue : std::string());
-                break;
-            }
+            append_decoded_value(out.tile.columns[outIdx],
+                valueIdx[srcIdx] >= 0 ? &layer.values[static_cast<size_t>(valueIdx[srcIdx])] : nullptr);
         }
     }
     return out;
