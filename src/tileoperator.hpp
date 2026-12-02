@@ -86,8 +86,8 @@ public:
         float xmax = -1.0f;
         float ymin = 0.0f;
         float ymax = -1.0f;
-        float zmin = std::numeric_limits<float>::quiet_NaN();
-        float zmax = std::numeric_limits<float>::quiet_NaN();
+        double zmin = std::numeric_limits<double>::quiet_NaN();
+        double zmax = std::numeric_limits<double>::quiet_NaN();
         int32_t zoom = -1;
     };
 

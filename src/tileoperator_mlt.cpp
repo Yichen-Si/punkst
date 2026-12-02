@@ -292,8 +292,8 @@ struct ExportRegionFilter {
     bool hasPolygon = false;
     PreparedRegionMask2D polygon;
     bool hasZRange = false;
-    float zmin = std::numeric_limits<float>::quiet_NaN();
-    float zmax = std::numeric_limits<float>::quiet_NaN();
+    double zmin = std::numeric_limits<double>::quiet_NaN();
+    double zmax = std::numeric_limits<double>::quiet_NaN();
 };
 
 struct BinTileKey {
@@ -818,26 +818,49 @@ size_t find_schema_column_index(const pm_vector::FeatureTableSchema& schema,
     return schema.columns.size();
 }
 
-double export_z_value_at_row(const pm_vector::ColumnSchema& schema,
+template<class Integer>
+bool integer_z_at_least(Integer value, double bound) {
+    // Compare the integer to the integral cutoff without first rounding the value to double.
+    const double cutoff = std::ceil(bound);
+    const double limit = std::ldexp(1.0, std::numeric_limits<Integer>::digits);
+    if (cutoff >= limit) return false;
+    if (cutoff <= (std::numeric_limits<Integer>::is_signed ? -limit : 0.0)) return true;
+    return value >= static_cast<Integer>(cutoff);
+}
+
+bool export_z_in_range(const pm_vector::ColumnSchema& schema,
     const pm_vector::PropertyColumn& column,
-    size_t row, const nlohmann::json* original) {
+    size_t row, const nlohmann::json* original, const ExportRegionFilter& filter) {
     const bool present = !schema.nullable || column.present.empty() || column.present[row];
     if (!present) {
         error("%s: z column cannot be null in exported PMTiles rows", __func__);
     }
     if (original) {
+        if (original->is_number_unsigned()) {
+            const auto z = original->get<uint64_t>();
+            return integer_z_at_least(z, filter.zmin) && !integer_z_at_least(z, filter.zmax);
+        }
+        if (original->is_number_integer()) {
+            const auto z = original->get<int64_t>();
+            return integer_z_at_least(z, filter.zmin) && !integer_z_at_least(z, filter.zmax);
+        }
         if (!original->is_number()) error("%s: z column must be numeric", __func__);
-        return original->get<double>();
+        const auto z = original->get<double>();
+        return !(z < filter.zmin || z >= filter.zmax);
     }
+    double z;
     switch (schema.type) {
     case pm_vector::ScalarType::FLOAT:
-        return column.floatValues[row];
+        z = column.floatValues[row];
+        break;
     case pm_vector::ScalarType::INT_32:
-        return static_cast<float>(column.intValues[row]);
+        z = column.intValues[row];
+        break;
     default:
         error("%s: unsupported z column type %d", __func__, static_cast<int>(schema.type));
-        return 0.0;
+        return false;
     }
+    return !(z < filter.zmin || z >= filter.zmax);
 }
 
 double export_coord_scale_from_metadata(const nlohmann::json& metadata) {
@@ -2578,13 +2601,9 @@ void TileOperator::exportPMTiles(const std::string& pmtilesFile,
             if (!export_row_matches_spatial_region(xf, yf, outTile, regionFilter)) {
                 continue;
             }
-            if (regionFilter.hasZRange) {
-                const double z = export_z_value_at_row(
-                    decoded.schema.columns[zSchemaIndex],
-                    decoded.tile.columns[zSchemaIndex], row, original.at(zSchemaIndex, row));
-                if (z < regionFilter.zmin || z >= regionFilter.zmax) {
-                    continue;
-                }
+            if (regionFilter.hasZRange && !export_z_in_range(decoded.schema.columns[zSchemaIndex],
+                decoded.tile.columns[zSchemaIndex], row, original.at(zSchemaIndex, row), regionFilter)) {
+                continue;
             }
             auto [it, inserted] = tileBuckets.emplace(outTile, ExportTextTile(outTile.row, outTile.col));
             (void)inserted;

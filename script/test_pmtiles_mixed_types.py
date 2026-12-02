@@ -163,6 +163,17 @@ def z_precision_check(binary, root):
            "--zmin", "1.00000002", "--zmax", "1.00000003")
     actual = read_tsv(output.with_suffix(".tsv"))
     assert [(record["row"], record["z"]) for record in actual] == [("1", "1.0000000200")], actual
+    for values, lower, upper in [
+        ([9007199254740993, 9007199254740995, 9007199254740996], 9007199254740994, 9007199254740996),
+        ([-9007199254740999, -9007199254740997, -9007199254740996], -9007199254740998, -9007199254740996),
+    ]:
+        source.write_bytes(archive(layer("fixture", [
+            (row, False, [[(2020 + row, 2020)]], {"row": row, "z": z})
+            for row, z in enumerate(values)
+        ])))
+        export(binary, source, output, "--tile-size", "500", "--zmin", str(lower), "--zmax", str(upper))
+        actual = read_tsv(output.with_suffix(".tsv"))
+        assert [(record["row"], record["z"]) for record in actual] == [("1", str(values[1]))], actual
 
 
 def main(binary):
