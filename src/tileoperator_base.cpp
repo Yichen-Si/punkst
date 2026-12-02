@@ -181,8 +181,59 @@ void TileOperator::requireNoFeatureIndex(const char* funcName) const {
     }
 }
 
+namespace {
+class RasterStreamBuffer : public std::streambuf {
+public:
+    explicit RasterStreamBuffer(const std::string& bytes) {
+        auto* start = const_cast<char*>(bytes.data());
+        setg(start, start, start + bytes.size());
+    }
+protected:
+    pos_type seekoff(off_type off, std::ios::seekdir direction, std::ios::openmode mode) override {
+        if (!(mode & std::ios::in)) return pos_type(-1);
+        const auto base = direction == std::ios::beg ? 0 :
+            direction == std::ios::cur ? gptr() - eback() : egptr() - eback();
+        if (off < -base || off > egptr() - eback() - base) return pos_type(-1);
+        setg(eback(), eback() + base + off, egptr());
+        return pos_type(gptr() - eback());
+    }
+
+    pos_type seekpos(pos_type pos, std::ios::openmode mode) override {
+        return seekoff(off_type(pos), std::ios::beg, mode);
+    }
+};
+
+class RasterInputStream : public std::istream {
+public:
+    explicit RasterInputStream(const std::string& records) : std::istream(nullptr), buffer_(records) {
+        rdbuf(&buffer_);
+    }
+private:
+    RasterStreamBuffer buffer_;
+};
+} // namespace
+
+TileOperator::TileOperator(LoadedTileIndexData index, std::string rasterRecords,
+    std::array<int32_t, 4> pixelBounds, int32_t blockWidth, int32_t threads, std::string rasterPath)
+    : dataFile_(std::move(rasterPath)), analysisRaster_(std::move(rasterRecords)), analysisRasterBounds_(pixelBounds),
+      analysisBlockWidth_(blockWidth),
+      threads_(std::max(1, threads)) {
+    initializeIndex(index, "PMTiles analysis raster");
+}
+
+std::unique_ptr<std::istream> TileOperator::openSpatialInput() const {
+    if (analysisRasterBounds_ && dataFile_.empty()) return std::make_unique<RasterInputStream>(analysisRaster_);
+    auto in = std::make_unique<std::ifstream>(dataFile_,
+        std::ios::in | ((mode_ & 1) ? std::ios::binary : std::ios::openmode{}));
+    if (!*in) error("Cannot open spatial input %s", dataFile_.c_str());
+    return in;
+}
+
 void TileOperator::loadIndex(const std::string& indexFile) {
-    const LoadedTileIndexData loaded = loadTileIndexData(indexFile);
+    initializeIndex(loadTileIndexData(indexFile), indexFile);
+}
+
+void TileOperator::initializeIndex(const LoadedTileIndexData& loaded, const std::string& indexFile) {
     formatInfo_ = loaded.header;
     featureNames_ = loaded.featureNames;
     mode_ = formatInfo_.mode;

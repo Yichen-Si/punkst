@@ -409,6 +409,11 @@ set(SOURCE_FILES
     src/mvt_utils.cpp
     src/pmtiles_utils.hpp
     src/pmtiles_utils.cpp
+    src/pmtiles_export.cpp
+    src/pmtiles_points.cpp
+    src/pmtiles_analysis.cpp
+    src/weighted_tiles.cpp
+    src/pmtiles_raster.cpp
     src/pmtiles_pyramid.hpp
     src/pmtiles_pyramid.cpp
     src/simple_polygon_pmtiles.hpp

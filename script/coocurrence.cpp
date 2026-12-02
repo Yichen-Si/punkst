@@ -1,25 +1,150 @@
 #include "tiles2cooccurrence.hpp"
 #include <thread>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
+#include "pmtiles_points.hpp"
+
+namespace {
+
+void direct_cooccurrence(const pm_scan::PointOptions& options, const std::vector<Rectangle<double>>& rects,
+    const std::string& out, const std::string& dictionary, double radius, double halflife,
+    double minimum, bool binary, int minNeighbor, bool byCount, double sparse, int debug, int threads) {
+    if (!(radius > 0) || !std::isfinite(radius) || minNeighbor < 0) error("Invalid PMTiles neighborhood parameters");
+    using Counts = Tiles2FeatureCooccurrence::Counts;
+    using Marginals = Tiles2FeatureCooccurrence::Marginals;
+    Counts counts;
+    Marginals totals;
+    lineParserUnival parser(0, 1, 2, 3, dictionary);
+    auto& genes = parser.featureDict;
+    std::vector<pm_scan::Box> boxes;
+    for (const auto& r : rects) boxes.push_back({r.xmin, r.ymin, r.xmax, r.ymax});
+    pm_scan::PointSource source(options, true, byCount, false);
+    source.cache_tiles(64 * 1024 * 1024);
+    source.select(boxes);
+    const auto windows = source.windows();
+    size_t processed = 0;
+    tbb::task_arena arena(std::max(1, threads));
+    for (const auto& [tile, box] : windows) {
+        source.select({box}, radius);
+        struct Observation {
+            double x, y;
+            uint32_t gene;
+            uint64_t count;
+            bool anchor;
+        };
+        std::vector<Observation> observations;
+        using Cell = std::pair<int64_t, int64_t>;
+        std::map<Cell, std::vector<size_t>> spatial;
+        auto cell = [&](double x, double y) -> Cell {
+            const auto cx = std::floor(x / radius), cy = std::floor(y / radius);
+            constexpr double bound = 0x1p63;
+            if (cx <= -bound || cx >= bound || cy <= -bound || cy >= bound) {
+                error("PMTiles neighborhood grid coordinate out of range");
+            }
+            return {static_cast<int64_t>(cx), static_cast<int64_t>(cy)};
+        };
+        pm_scan::Point p;
+        while (source.next(p)) {
+            if (p.gene.empty()) continue;
+            const bool anchor = tile.x == p.tileX && tile.y == p.tileY;
+            if (!anchor && (p.x < box[0] - radius || p.x > box[2] + radius ||
+                p.y < box[1] - radius || p.y > box[3] + radius)) continue;
+            if (!rects.empty() && std::none_of(rects.begin(), rects.end(), [&](const auto& r) {
+                return p.x >= r.xmin && p.x < r.xmax && p.y >= r.ymin && p.y < r.ymax;
+            })) continue;
+            auto found = genes.find(p.gene);
+            if (found == genes.end()) {
+                if (!dictionary.empty()) continue;
+                found = genes.emplace(p.gene, genes.size()).first;
+            }
+            if (p.count >= std::ldexp(1., 64) || std::floor(p.count) != p.count) {
+                error("PMTiles co-occurrence requires integer molecule counts");
+            }
+            spatial[cell(p.x, p.y)].push_back(observations.size());
+            observations.push_back({p.x, p.y, found->second, static_cast<uint64_t>(p.count), anchor});
+        }
+        const size_t tasks = std::min<size_t>(32, 1 + observations.size() / 1024);
+        std::vector<Counts> workerCounts(tasks);
+        std::vector<Marginals> workerMarginals(tasks);
+        arena.execute([&] {
+            tbb::parallel_for(size_t{0}, tasks, [&](size_t task) {
+                for (size_t i = task * observations.size() / tasks;
+                     i < (task + 1) * observations.size() / tasks; ++i) {
+                    const auto& a = observations[i];
+                    if (!a.anchor) continue;
+                    auto& marginal = workerMarginals[task][a.gene];
+                    ++marginal[0];
+                    marginal[1] += a.count;
+                    const auto [x, y] = cell(a.x, a.y);
+                    std::vector<std::pair<size_t, double>> neighbors;
+                    for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) {
+                        const auto bin = spatial.find({x + dx, y + dy});
+                        if (bin == spatial.end()) continue;
+                        for (const auto index : bin->second) {
+                            const auto& b = observations[index];
+                            const double d = std::hypot(a.x - b.x, a.y - b.y);
+                            if (d <= radius) neighbors.emplace_back(index, d);
+                        }
+                    }
+                    if (neighbors.size() < static_cast<size_t>(minNeighbor)) continue;
+                    ++marginal[2];
+                    marginal[3] += neighbors.size();
+                    for (const auto& [index, distance] : neighbors) {
+                        const auto& b = observations[index];
+                        const double weight = byCount ? static_cast<double>(a.count) * b.count : 1;
+                        if (halflife > 0) {
+                            const auto d = distance / halflife;
+                            workerCounts[task][a.gene][b.gene] += weight * std::exp2(-d * d);
+                        } else {
+                            workerCounts[task][a.gene][b.gene] += weight;
+                        }
+                    }
+                }
+            });
+        });
+        Counts partial;
+        for (size_t task = 0; task < tasks; ++task) {
+            for (const auto& [gene, marginal] : workerMarginals[task]) {
+                for (size_t i = 0; i < marginal.size(); ++i) totals[gene][i] += marginal[i];
+            }
+            for (const auto& [a, row] : workerCounts[task]) {
+                for (const auto& [b, value] : row) partial[a][b] += value;
+            }
+        }
+        for (const auto& [a, row] : partial) {
+            for (const auto& [b, value] : row) if (value >= minimum) counts[a][b] += value;
+        }
+        if (debug > 0 && ++processed == static_cast<size_t>(debug)) break;
+    }
+    std::vector<std::string> names(genes.size());
+    for (const auto& [gene, id] : genes) names.at(id) = gene;
+    Tiles2FeatureCooccurrence(out, binary, halflife > 0, sparse).writeDirect(
+        std::move(counts), std::move(totals), names);
+}
+
+} // namespace
 
 int32_t cmdTiles2FeatureCooccurrence(int32_t argc, char** argv) {
     std::string inTsv, inIndex, outPref, dictFile;
     double radius, halflife = -1, localMin = 0;
     double sparseThr = 0.4;
     int nThreads = 1, debug = 0;
-    int icol_x, icol_y, icol_feature, icol_val;
+    int icol_x = -1, icol_y = -1, icol_feature = -1, icol_val = -1;
     bool binaryOutput = false, weightByCount = false;
     int minNeighbor = 1;
     std::vector<double> boundingBoxes;
 
+    pm_scan::PointOptions pmtiles;
     ParamList pl;
+    pmtiles.add_options(pl);
     // Input Options
-    pl.add_option("in-tsv", "Input TSV file. Header must begin with #", inTsv, true)
-        .add_option("in-index", "Input index file", inIndex, true)
-        .add_option("icol-x", "Column index for x coordinate (0-based)", icol_x, true)
-        .add_option("icol-y", "Column index for y coordinate (0-based)", icol_y, true)
-        .add_option("icol-feature", "Column index for feature (0-based)", icol_feature, true)
+    pl.add_option("in-tsv", "Input TSV file. Header must begin with #", inTsv)
+        .add_option("in-index", "Input index file", inIndex)
+        .add_option("icol-x", "Column index for x coordinate (0-based)", icol_x)
+        .add_option("icol-y", "Column index for y coordinate (0-based)", icol_y)
+        .add_option("icol-feature", "Column index for feature (0-based)", icol_feature)
         .add_option("feature-dict", "If feature column is not integer, provide a dictionary/list of all possible values", dictFile)
-        .add_option("icol-val", "Column index for the integer count (0-based)", icol_val, true)
+        .add_option("icol-val", "Column index for the integer count (0-based)", icol_val)
         .add_option("bounding-boxes", "Rectangular query regions (xmin ymin xmax ymax)*", boundingBoxes)
         .add_option("weight-by-count", "Weight co-occurrence by the product of the number of transcripts (default: false)", weightByCount)
         .add_option("radius", "Radius to count coocurrence", radius, true)
@@ -54,6 +179,15 @@ int32_t cmdTiles2FeatureCooccurrence(int32_t argc, char** argv) {
         notice("Received %d bounding boxes", nrects);
     }
 
+    if (!pmtiles.source.empty()) {
+        if (!inTsv.empty() || !inIndex.empty()) error("Use one input source for co-occurrence");
+        direct_cooccurrence(pmtiles, rects, outPref, dictFile, radius, halflife, localMin, binaryOutput,
+            minNeighbor, weightByCount, sparseThr, debug, nThreads);
+        return 0;
+    }
+    if (inTsv.empty() || inIndex.empty() || icol_x < 0 || icol_y < 0 || icol_feature < 0 || icol_val < 0) {
+        error("Indexed TSV co-occurrence requires --in-tsv, --in-index, and the four column options");
+    }
     TileReader tileReader(inTsv, inIndex, &rects);
     if (!tileReader.isValid()) {
         error("Error parsing input index file");

@@ -17,6 +17,7 @@ bool is_remote_uri(const std::string& uri);
 // (for example the libcurl error text, the HTTP status and the URL).
 // Empty when nothing has failed on this thread.
 const std::string& last_error();
+long last_http_status();
 
 class FlexReader {
 public:
@@ -69,7 +70,7 @@ private:
     std::string url_;
     void* curl_ = nullptr;
     char errbuf_[256] = {0}; // CURLOPT_ERRORBUFFER; at least CURL_ERROR_SIZE
-    uint64_t size_ = 0;
+    uint64_t size_ = 0, requests_ = 0, bytes_ = 0;
     bool is_open_ = false;
     mutable std::mutex mutex_;
 };

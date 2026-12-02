@@ -1,3 +1,4 @@
+#include "weighted_tiles.hpp"
 #include "punkst.h"
 #include "multi_cde_pixel_common.hpp"
 #include "region_query.hpp"
@@ -40,7 +41,7 @@ struct RegionTileAggLocal {
 
 int32_t cmdConditionalTestRegionPixel(int32_t argc, char** argv) {
     std::string annoPrefix, annoData, annoIndex;
-    std::string pmtilesFile;
+    std::string pmtilesFile, factorModel;
     std::string ptsPrefix;
     std::string dictFile, outPrefix;
     std::string regionNegFile, regionPosFile;
@@ -61,6 +62,7 @@ int32_t cmdConditionalTestRegionPixel(int32_t argc, char** argv) {
 
     ParamList pl;
     pl.add_option("anno-data", "Input pixel file", annoData)
+      .add_option("factor-model", "Stored model in weighted binary annotation", factorModel)
       .add_option("anno-index", "Input pixel index file", annoIndex)
       .add_option("anno", "Prefix of the input pixel data file", annoPrefix)
       .add_option("pmtiles", "Input annotated point PMTiles file (local, http(s), or s3://)", pmtilesFile)
@@ -72,6 +74,7 @@ int32_t cmdConditionalTestRegionPixel(int32_t argc, char** argv) {
       .add_option("region-label-pos", "Label for the positive/comparison region", regionLabelPos)
       .add_option("binary", "Annotation file is in binary format", isBinary)
       .add_option("K", "Number of factors in the annotation file; optional for indexed binary inputs with K in the header", K)
+      .add_option("scan-pmtiles-features", "Allow a full PMTiles scan to discover features", pmtilesOptions.scanFeatures)
       .add_option("features", "List of features to test; optional for single-molecule annotation input with embedded feature names", dictFile)
       .add_option("grid-size", "Grid size", gridSize, true)
       .add_option("pseudo-rel", "Relative pseudo count fraction w.r.t. null", testOpts.pseudoFracRel)
@@ -82,6 +85,7 @@ int32_t cmdConditionalTestRegionPixel(int32_t argc, char** argv) {
       .add_option("pmtiles-zoom", "PMTiles zoom level to read (default: archive max zoom)", pmtilesOptions.zoom)
       .add_option("pmtiles-feature-field", "PMTiles point property containing feature names", pmtilesOptions.featureField)
       .add_option("pmtiles-count-field", "PMTiles point property containing count values", pmtilesOptions.countField)
+      .add_option("pmtiles-layer", "Name of the PMTiles point layer", pmtilesOptions.layer)
       .add_option("pmtiles-factor-prefix", "PMTiles K/P column prefix selecting one factor annotation group", pmtilesOptions.factorPrefix)
       .add_option("threads", "Number of threads to use", nThreads)
       .add_option("out", "Output prefix", outPrefix, true)
@@ -131,15 +135,23 @@ int32_t cmdConditionalTestRegionPixel(int32_t argc, char** argv) {
         error("--grid-size must be positive");
     }
     std::unique_ptr<TileOperator> tileOpPtr;
+    std::unique_ptr<weighted_tiles::Reader> weighted;
+    size_t weightedModel = 0;
+    const bool useWeighted = !usePmtiles && weighted_tiles::is_index(annoIndex);
+    if (!useWeighted && !factorModel.empty()) error("--factor-model requires weighted binary input");
     bool isFeatureInput = false;
     int32_t headerK = 0;
     if (usePmtiles) {
+        if (K <= 0) error("--K is required for PMTiles input");
         const int32_t pmtilesK = inferPmtilesCdeFactorCount(pmtilesFile, pmtilesOptions);
-        if (K <= 0) {
-            K = pmtilesK;
-        } else if (pmtilesK > 0 && K != pmtilesK) {
-            warning("PMTiles input has K=%d in metadata, using explicit --K=%d", pmtilesK, K);
+        if (pmtilesK > 0 && K != pmtilesK) {
+            error("PMTiles input has K=%d in metadata, conflicting with --K=%d", pmtilesK, K);
         }
+    } else if (useWeighted) {
+        if (!ptsPrefix.empty()) error("--pts is unnecessary for weighted binary annotation input");
+        weighted = std::make_unique<weighted_tiles::Reader>(annoData, annoIndex);
+        weightedModel = weighted->model(factorModel);
+        headerK = weighted->models[weightedModel].count;
     } else {
         tileOpPtr = std::make_unique<TileOperator>(annoData, annoIndex, "", nThreads);
         isFeatureInput = tileOpPtr->hasFeatureIndex();
@@ -156,7 +168,7 @@ int32_t cmdConditionalTestRegionPixel(int32_t argc, char** argv) {
     }
 
     std::unique_ptr<TileReader> reader;
-    if (!usePmtiles && !isFeatureInput) {
+    if (!usePmtiles && !useWeighted && !isFeatureInput) {
         if (ptsPrefix.empty()) {
             error("--pts is required for pixel-mode annotation input");
         }
@@ -169,11 +181,15 @@ int32_t cmdConditionalTestRegionPixel(int32_t argc, char** argv) {
 
     std::vector<std::string> featureList;
     std::unordered_map<std::string, int32_t> featureIndex;
-    if (!dictFile.empty()) {
+    if ((usePmtiles || useWeighted) && !dictFile.empty()) {
+        featureList = loadCdeFeatureList(dictFile);
+    } else if (!dictFile.empty()) {
         lineParserUnival featureParser(icol_x, icol_y, icol_feature, icol_val, dictFile);
         featureParser.getFeatureList(featureList);
     } else if (usePmtiles) {
         featureList = loadPmtilesCdeFeatures(pmtilesFile, pmtilesOptions);
+    } else if (useWeighted) {
+        featureList = weighted->features;
     } else if (isFeatureInput) {
         featureList = tileOpPtr->getFeatureNames();
     } else {
@@ -183,7 +199,10 @@ int32_t cmdConditionalTestRegionPixel(int32_t argc, char** argv) {
     if (M == 0) {
         error("No features found");
     }
-    lineParserUnival parser(icol_x, icol_y, icol_feature, icol_val, dictFile);
+    lineParserUnival parser(icol_x, icol_y, icol_feature, icol_val, (usePmtiles || useWeighted) ? "" : dictFile);
+    if ((usePmtiles || useWeighted) && !dictFile.empty()) {
+        parser.setFeatureDict(featureList);
+    }
     for (int32_t m = 0; m < M; ++m) {
         featureIndex[featureList[m]] = m;
     }
@@ -206,7 +225,7 @@ int32_t cmdConditionalTestRegionPixel(int32_t argc, char** argv) {
         notice("Mapped %d / %zu embedded features", nMapped, annoFeatures.size());
     }
 
-    const int32_t regionTileSize = usePmtiles
+    const int32_t regionTileSize = (usePmtiles || useWeighted)
         ? std::max<int32_t>(1, static_cast<int32_t>(std::ceil(gridSize)))
         : tileOpPtr->getTileSize();
     PreparedRegionMask2D regionNeg = loadPreparedRegionGeoJSON(regionNegFile, regionTileSize, regionScale);
@@ -221,7 +240,7 @@ int32_t cmdConditionalTestRegionPixel(int32_t argc, char** argv) {
     std::vector<TileKey> tileList;
     std::unordered_map<TileKey, RegionTileState, TileKeyHash> featureTileStatesNeg;
     std::unordered_map<TileKey, RegionTileState, TileKeyHash> featureTileStatesPos;
-    if (usePmtiles) {
+    if (usePmtiles || useWeighted) {
         tileList.push_back(TileKey{0, 0});
     } else if (isFeatureInput) {
         for (const auto& tileInfo : tileOpPtr->getTileInfo()) {
@@ -249,10 +268,10 @@ int32_t cmdConditionalTestRegionPixel(int32_t argc, char** argv) {
         error("No input tiles intersect the two region bounding boxes");
     }
 
-    const float pixelResolution = (!usePmtiles && tileOpPtr->getPixelResolution() > 0.0f) ? tileOpPtr->getPixelResolution() : 1.0f;
-    const PreparedRegionRasterMask2D maskNeg = (usePmtiles || isFeatureInput) ?
+    const float pixelResolution = (!usePmtiles && !useWeighted && tileOpPtr->getPixelResolution() > 0.0f) ? tileOpPtr->getPixelResolution() : 1.0f;
+    const PreparedRegionRasterMask2D maskNeg = (usePmtiles || useWeighted || isFeatureInput) ?
         PreparedRegionRasterMask2D{} : prepareRegionRasterMask2D(regionNeg, pixelResolution);
-    const PreparedRegionRasterMask2D maskPos = (usePmtiles || isFeatureInput) ?
+    const PreparedRegionRasterMask2D maskPos = (usePmtiles || useWeighted || isFeatureInput) ?
         PreparedRegionRasterMask2D{} : prepareRegionRasterMask2D(regionPos, pixelResolution);
     const std::vector<Rectangle<float>> pixelRects = {regionNeg.bbox_f, regionPos.bbox_f};
     MultiSlicePairwiseBinom statOp(K, 2, M, minCount);
@@ -269,13 +288,15 @@ int32_t cmdConditionalTestRegionPixel(int32_t argc, char** argv) {
         ntasks = std::min<size_t>(ntasks, static_cast<size_t>(debug_ * nThreads));
     }
 
-    if (usePmtiles) {
+    if (usePmtiles || useWeighted) {
         RegionTileAggLocal local(K, M, minCount);
-        auto tileAggs = aggOnePmtilesCdeMultiRegion(
-            pmtilesFile, pmtilesOptions, featureIndex, gridSize, minProb, K,
-            std::vector<const PreparedRegionMask2D*>{&regionNeg, &regionPos},
-            std::vector<Eigen::MatrixXd*>{&local.confusion_neg, &local.confusion_pos},
-            std::vector<double*>{&local.residual_neg, &local.residual_pos});
+        const std::vector<const PreparedRegionMask2D*> regions{&regionNeg, &regionPos};
+        const std::vector<Eigen::MatrixXd*> confusions{&local.confusion_neg, &local.confusion_pos};
+        const std::vector<double*> residuals{&local.residual_neg, &local.residual_pos};
+        auto tileAggs = useWeighted
+            ? aggWeightedCde(*weighted, weightedModel, featureIndex, gridSize, minProb, regions, confusions, residuals)
+            : aggOnePmtilesCdeMultiRegion(pmtilesFile, pmtilesOptions, featureIndex, gridSize, minProb, K,
+                regions, confusions, residuals);
         mergeTileAggGeneric(tileAggs[0], 0, K, testOpts.nPerm, local);
         mergeTileAggGeneric(tileAggs[1], 1, K, testOpts.nPerm, local);
         statOp.merge_from(local.stat);

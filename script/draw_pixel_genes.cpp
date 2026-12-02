@@ -1,3 +1,4 @@
+#include "pmtiles_points.hpp"
 #include "punkst.h"
 #include "tilereader.hpp"
 #include "utils.h"
@@ -152,18 +153,20 @@ int32_t cmdDrawPixelFeatures(int32_t argc, char** argv) {
     double xmin = 0, xmax = -1, ymin = 0, ymax = -1;
     bool densityBackground = false;
     int32_t verbose = 1000000;
-    int icol_x, icol_y, icol_feature, icol_val;
+    int icol_x = -1, icol_y = -1, icol_feature = -1, icol_val = -1;
     int n_threads = 1;
 
+    pm_scan::PointOptions pmtiles;
     ParamList pl;
+    pmtiles.add_options(pl);
     pl.add_option("in-tsv", "Input TSV file from pts2tiles.", dataFile)
       .add_option("in-data", "Input TSV file from pts2tiles.", dataFile)
       .add_option("in-index", "Index file for the TSV.", indexFile)
       .add_option("in", "Input prefix (equal to --in-data <in>.tsv --in-index <in>.index)", inPrefix)
-      .add_option("icol-x", "0-based column for x-coordinate.", icol_x, true)
-      .add_option("icol-y", "0-based column for y-coordinate.", icol_y, true)
-      .add_option("icol-feature", "0-based column for feature ID/name.", icol_feature, true)
-      .add_option("icol-val", "0-based column for feature value.", icol_val, true)
+      .add_option("icol-x", "0-based column for x-coordinate.", icol_x)
+      .add_option("icol-y", "0-based column for y-coordinate.", icol_y)
+      .add_option("icol-feature", "0-based column for feature ID/name.", icol_feature)
+      .add_option("icol-val", "0-based column for feature value.", icol_val)
       .add_option("feature-dict", "Dictionary file to map feature names to integer IDs.", dictFile)
       .add_option("feature-color-map", "TSV file with feature names and hex colors.", featureColorFile)
       .add_option("feature-list", "A list of feature names to draw.", featureListStr)
@@ -200,10 +203,17 @@ int32_t cmdDrawPixelFeatures(int32_t argc, char** argv) {
 
     if (!checkOutputWritable(outFile))
         error("Output file is not writable: %s", outFile.c_str());
+    const bool remoteInput = !pmtiles.source.empty();
+    if (remoteInput) {
+        if (!inPrefix.empty() || !dataFile.empty() || !indexFile.empty()) error("Use one input source");
+        icol_x = icol_y = icol_feature = icol_val = 0;
+    } else if (icol_x < 0 || icol_y < 0 || icol_feature < 0 || icol_val < 0) {
+        error("--icol-x, --icol-y, --icol-feature, and --icol-val are required for TSV input");
+    }
     if (!inPrefix.empty()) {
         dataFile = inPrefix + ".tsv";
         indexFile = inPrefix + ".index";
-    } else if (dataFile.empty()) {
+    } else if (dataFile.empty() && !remoteInput) {
         error("One of --in or --in-tsv & --in-data pair must be specified");
     }
 
@@ -212,33 +222,46 @@ int32_t cmdDrawPixelFeatures(int32_t argc, char** argv) {
     }
     const bool manualRangeSpecified = xmin < xmax && ymin < ymax;
 
-    TileReader metaReader(dataFile, indexFile);
-    if (!metaReader.isValid()) {
-        error("Failed to initialize TileReader. Check input TSV and index files.");
-    }
-    if (!manualRangeSpecified) {
-        if (metaReader.hasGlobalBox()) {
-            const auto& globalBox = metaReader.getGlobalBox();
-            xmin = globalBox.xmin;
-            xmax = globalBox.xmax;
-            ymin = globalBox.ymin;
-            ymax = globalBox.ymax;
-            notice("Using coordinate range from index: xmin=%.2f xmax=%.2f ymin=%.2f ymax=%.2f", xmin, xmax, ymin, ymax);
-        } else {
-            error("Please set valid --range or x/y min/max options if the index does not contain global box information.");
-        }
-    }
-
+    std::unique_ptr<pm_scan::PointSource> source;
+    std::unique_ptr<TileReader> tileReader;
     std::vector<Rectangle<double>> query_rects;
-    query_rects.emplace_back(xmin, ymin, xmax, ymax);
+    if (remoteInput) {
+        source = std::make_unique<pm_scan::PointSource>(pmtiles, true, true, false);
+        if (!manualRangeSpecified) {
+            const auto box = source->bounds();
+            xmin = box[0]; ymin = box[1]; xmax = box[2]; ymax = box[3];
+        }
+        if (!(xmin < xmax && ymin < ymax)) error("PMTiles has no usable bounds; specify the drawing bounds");
+        source->select({{xmin, ymin, xmax, ymax}});
+    } else {
+        TileReader metaReader(dataFile, indexFile);
+        if (!metaReader.isValid()) {
+            error("Failed to initialize TileReader. Check input TSV and index files.");
+        }
+        if (!manualRangeSpecified) {
+            if (metaReader.hasGlobalBox()) {
+                const auto& globalBox = metaReader.getGlobalBox();
+                xmin = globalBox.xmin;
+                xmax = globalBox.xmax;
+                ymin = globalBox.ymin;
+                ymax = globalBox.ymax;
+                notice("Using coordinate range from index: xmin=%.2f xmax=%.2f ymin=%.2f ymax=%.2f", xmin, xmax, ymin, ymax);
+            } else {
+                error("Please set valid --range or x/y min/max options if the index does not contain global box information.");
+            }
+        }
 
-    TileReader tileReader(dataFile, indexFile, &query_rects);
-    if (!tileReader.isValid()) {
-        error("Failed to initialize the data loader, check input TSV and index files.");
-    }
-    if (tileReader.getNumBlocks() == 0) {
-        notice("No data overlap the requested rectangle: xmin=%.2f xmax=%.2f ymin=%.2f ymax=%.2f",
-              xmin, xmax, ymin, ymax);
+        query_rects.emplace_back(xmin, ymin, xmax, ymax);
+
+        tileReader = std::make_unique<TileReader>(dataFile, indexFile, &query_rects);
+        if (!tileReader->isValid()) {
+            error("Failed to initialize the data loader, check input TSV and index files.");
+        }
+        if (tileReader->getNumBlocks() == 0) {
+            notice("No data overlap the requested rectangle: xmin=%.2f xmax=%.2f ymin=%.2f ymax=%.2f",
+                  xmin, xmax, ymin, ymax);
+        }
+
     }
 
     std::unordered_map<uint32_t, std::vector<int32_t>> feature_color_map;
@@ -311,32 +334,64 @@ int32_t cmdDrawPixelFeatures(int32_t argc, char** argv) {
         error("Image dimensions are non-positive. Check range and scale. W=%d, H=%d", width, height);
     notice("Output image size: %d x %d", width, height);
 
-    std::vector<TileInfo> blocks;
-    tileReader.getBlockList(blocks);
-    notice("Processing %zu indexed blocks overlapping the query rectangle with %d threads...", blocks.size(), n_threads);
-
-    ThreadSafeQueue<TileInfo> tileQueue;
-    for (const auto& block : blocks) {
-        tileQueue.push(block);
-    }
-    tileQueue.set_done();
-
-    std::vector<std::thread> threads;
     std::vector<TileResult> results;
-    std::mutex results_mutex;
+    if (source) {
+        TileResult result{0, 0, Image2D<Color3f>(height, width, Color3f{0.f,0.f,0.f}),
+            Image2D<float>(height, width, 0.f), {}, 0.f};
+        if (densityBackground) result.density_accumulator = Image2D<uint32_t>(height, width, 0u);
+        pm_scan::Point p;
+        while (source->next(p)) {
+            if (p.x < xmin || p.x >= xmax || p.y < ymin || p.y >= ymax) continue;
+            const int x = (p.x - xmin) / scale, y = (p.y - ymin) / scale;
+            if (densityBackground) add_density_saturating(result.density_accumulator(y, x),
+                std::min(p.count, double(UINT32_MAX)));
+            uint32_t id;
+            if (parser.isFeatureDict) {
+                const auto found = parser.featureDict.find(p.gene);
+                if (found == parser.featureDict.end()) continue;
+                id = found->second;
+            } else if (!str2uint32(p.gene, id)) continue;
+            const auto color = feature_color_map.find(id);
+            if (color == feature_color_map.end()) continue;
+            const float weight = p.count;
+            const auto& rgb = color->second;
+            result.color_accumulator(y, x) += Color3f(rgb[0] * weight, rgb[1] * weight, rgb[2] * weight);
+            result.weight_accumulator(y, x) += weight;
+        }
+        std::vector<float> weights;
+        for (float weight : result.weight_accumulator.data()) if (weight > 0) weights.push_back(weight);
+        if (!weights.empty()) {
+            std::sort(weights.begin(), weights.end());
+            result.median_weight = (weights[weights.size() / 2] + weights[(weights.size() - 1) / 2]) / 2;
+        }
+        results.push_back(std::move(result));
+    } else {
+        std::vector<TileInfo> blocks;
+        tileReader->getBlockList(blocks);
+        notice("Processing %zu indexed blocks overlapping the query rectangle with %d threads...", blocks.size(), n_threads);
 
-    for (int i = 0; i < n_threads; ++i) {
-        threads.emplace_back(draw_worker, std::ref(tileQueue),
-            std::ref(results), std::ref(results_mutex),
-            std::cref(tileReader), std::cref(parser),
-            std::cref(feature_color_map),
-            xmin, xmax, ymin, ymax, scale, densityBackground);
+        ThreadSafeQueue<TileInfo> tileQueue;
+        for (const auto& block : blocks) {
+            tileQueue.push(block);
+        }
+        tileQueue.set_done();
+
+        std::vector<std::thread> threads;
+        std::mutex results_mutex;
+
+        for (int i = 0; i < n_threads; ++i) {
+            threads.emplace_back(draw_worker, std::ref(tileQueue),
+                std::ref(results), std::ref(results_mutex),
+                std::cref(*tileReader), std::cref(parser),
+                std::cref(feature_color_map),
+                xmin, xmax, ymin, ymax, scale, densityBackground);
+        }
+
+        for (auto& th : threads) {
+            th.join();
+        }
+
     }
-
-    for (auto& th : threads) {
-        th.join();
-    }
-
     notice("Finished processing tiles. Assembling final image from %zu tile results...", results.size());
 
     Image2D<Color3f> global_color_accumulator(height, width, Color3f{0.f, 0.f, 0.f});

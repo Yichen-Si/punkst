@@ -269,13 +269,16 @@ void decode_vertex_stream(std::vector<int32_t>& localX,
         error("%s: vertex stream must use COMPONENTWISE_DELTA, found logical technique %u",
             funcName, static_cast<unsigned>(logical1));
     }
-    int32_t prevX = 0;
-    int32_t prevY = 0;
+    int64_t prevX = 0;
+    int64_t prevY = 0;
     for (size_t row = 0; row < vertexCount; ++row) {
         const int32_t dx = decode_zigzag32(read_varint(valuePtr, valueEnd, funcName));
         const int32_t dy = decode_zigzag32(read_varint(valuePtr, valueEnd, funcName));
         prevX += dx;
         prevY += dy;
+        if (prevX < INT32_MIN || prevX > INT32_MAX || prevY < INT32_MIN || prevY > INT32_MAX) {
+            error("%s: MLT vertex out of range", funcName);
+        }
         localX.push_back(prevX);
         localY.push_back(prevY);
     }
@@ -631,8 +634,12 @@ void decode_string_column(PropertyColumn& column, const uint8_t*& ptr, const uin
     }
 }
 
-void skip_property_column(const uint8_t*& ptr, const uint8_t* end, const char* funcName) {
-    const uint64_t numStreams = read_varint(ptr, end, funcName);
+void skip_property_column(const uint8_t*& ptr, const uint8_t* end,
+    const ColumnSchema& schema, const char* funcName) {
+    // Strings encode their stream count. Fixed-width columns encode only
+    // the value stream and, for nullable columns, the presence stream.
+    const uint64_t numStreams = schema.type == ScalarType::STRING
+        ? read_varint(ptr, end, funcName) : 1 + schema.nullable;
     for (uint64_t streamIdx = 0; streamIdx < numStreams; ++streamIdx) {
         if (ptr + 2 > end) {
             error("%s: truncated property stream header", funcName);
@@ -1072,6 +1079,203 @@ std::string rewrite_point_tile_layer_name(const std::string& rawTile,
     return out;
 }
 
+void visit_features(const std::string& rawTile, const pm_vector::FeatureVisitor& visitor,
+    const std::function<bool(const std::string&)>& includeProperty) {
+    const auto* ptr = reinterpret_cast<const uint8_t*>(rawTile.data());
+    const auto* end = ptr + rawTile.size();
+    while (ptr < end) {
+        const auto length = read_varint(ptr, end, __func__);
+        const auto* limit = checked_advance(ptr, end, length, __func__);
+        if (ptr == limit || *ptr++ != 1) error("Unsupported MLT layer tag");
+        auto read_string = [&]() {
+            const auto size = read_varint(ptr, limit, __func__);
+            const auto* start = ptr;
+            ptr = checked_advance(ptr, limit, size, __func__);
+            return std::string(reinterpret_cast<const char*>(start), size);
+        };
+        const auto name = read_string();
+        const auto extent = read_varint(ptr, limit, __func__);
+        const auto columnCount = read_varint(ptr, limit, __func__);
+        if (extent == 0 || extent > UINT32_MAX || columnCount == 0 ||
+            read_varint(ptr, limit, __func__) != kGeometryColumnTypeCode) {
+            error("Invalid MLT layer extent or geometry column");
+        }
+        std::vector<std::pair<uint64_t, std::string>> columns;
+        for (uint64_t i = 1; i < columnCount; ++i) {
+            const auto code = read_varint(ptr, limit, __func__);
+            if (code == 4 || code > 29 || (code >= 5 && code < 10)) {
+                error("Unsupported MLT property column type %llu", static_cast<unsigned long long>(code));
+            }
+            columns.emplace_back(code, code < 4 ? std::string() : read_string());
+        }
+
+        std::vector<uint64_t> types, geometries, parts, rings, offsets;
+        std::vector<int32_t> xs, ys;
+        const auto streamCount = read_varint(ptr, limit, __func__);
+        for (uint64_t i = 0; i < streamCount; ++i) {
+            if (limit - ptr < 2) error("Truncated MLT geometry stream header");
+            const auto type = *ptr++;
+            const auto encoding = *ptr++;
+            const auto count = read_varint(ptr, limit, __func__);
+            const auto bytes = read_varint(ptr, limit, __func__);
+            const auto* data = ptr;
+            ptr = checked_advance(ptr, limit, bytes, __func__);
+            if (type == 0x13) {
+                if (count % 2 || count > bytes) error("Invalid MLT vertex stream count");
+                decode_vertex_stream(xs, ys, data, bytes, count / 2, encoding, __func__);
+                continue;
+            }
+            std::vector<uint64_t>* values = nullptr;
+            switch (type) {
+            case 0x10: values = &types; break;
+            case 0x31: values = &geometries; break;
+            case 0x32: values = &parts; break;
+            case 0x33: values = &rings; break;
+            case 0x22: values = &offsets; break;
+            default: error("Unsupported MLT geometry stream 0x%02x", type);
+            }
+            if (encoding != kEncodingVarint || count > bytes || !values->empty()) {
+                error("Unsupported or invalid MLT geometry stream encoding");
+            }
+            values->reserve(count);
+            for (uint64_t j = 0; j < count; ++j) values->push_back(read_varint(data, ptr, __func__));
+            if (data != ptr) error("MLT geometry stream length mismatch");
+        }
+
+        std::vector<pm_vector::VectorFeature> features(types.size());
+        auto read_presence = [&]() {
+            if (limit - ptr < 2 || *ptr != 0) error("Invalid MLT presence stream");
+            ptr += 2;
+            const auto count = read_varint(ptr, limit, __func__);
+            const auto bytes = read_varint(ptr, limit, __func__);
+            if (count != features.size()) error("Invalid MLT presence count");
+            const auto* data = ptr;
+            ptr = checked_advance(ptr, limit, bytes, __func__);
+            return decode_bool_rle(data, bytes, count);
+        };
+        for (const auto& [code, field] : columns) {
+            if (code < 4) {
+                std::vector<uint64_t> ids;
+                if (code % 2) {
+                    const auto present = read_presence();
+                    decode_id_column(ids, ptr, limit, std::count(present.begin(), present.end(), true));
+                    size_t id = 0;
+                    for (size_t i = 0; i < features.size(); ++i) {
+                        if (present[i]) features[i].id = ids[id++];
+                    }
+                } else {
+                    decode_id_column(ids, ptr, limit, features.size());
+                    for (size_t i = 0; i < ids.size(); ++i) features[i].id = ids[i];
+                }
+                continue;
+            }
+            const bool include = !includeProperty || includeProperty(field);
+            if (code == 10 || code == 11 || code == 24 || code == 25 || code >= 28) {
+                const auto schema = decode_column_type(code);
+                if (!include) {
+                    skip_property_column(ptr, limit, schema, __func__);
+                    continue;
+                }
+                PropertyColumn column(schema.type, schema.nullable);
+                if (schema.type == ScalarType::BOOLEAN) decode_boolean_column(column, ptr, limit, features.size());
+                if (schema.type == ScalarType::FLOAT) decode_float_column(column, ptr, limit, features.size());
+                if (schema.type == ScalarType::STRING) decode_string_column(column, ptr, limit, features.size());
+                for (size_t i = 0; i < features.size(); ++i) {
+                    if (!column.present.empty() && !column.present[i]) continue;
+                    auto& value = features[i].properties[field];
+                    if (schema.type == ScalarType::BOOLEAN) value = static_cast<bool>(column.boolValues[i]);
+                    if (schema.type == ScalarType::FLOAT) value = column.floatValues[i];
+                    if (schema.type == ScalarType::STRING) value = std::move(column.stringValues[i]);
+                }
+                continue;
+            }
+            const auto present = code % 2 ? read_presence() : std::vector<bool>{};
+            if (limit - ptr < 2 || *ptr++ != 0x10) error("Invalid MLT scalar data stream");
+            const auto encoding = *ptr++;
+            const auto count = read_varint(ptr, limit, __func__);
+            const auto bytes = read_varint(ptr, limit, __func__);
+            const auto* data = ptr;
+            ptr = checked_advance(ptr, limit, bytes, __func__);
+            const auto type = code & ~uint64_t{1};
+            if ((type != 26 && encoding != kEncodingVarint) ||
+                (type == 26 && (count > bytes / 8 || bytes != count * 8))) {
+                error("Unsupported MLT scalar stream encoding");
+            }
+            if (!include) continue;
+            size_t read = 0;
+            for (size_t i = 0; i < features.size(); ++i) {
+                if (!present.empty() && !present[i]) continue;
+                if (read++ >= count) error("MLT property count mismatch");
+                auto& value = features[i].properties[field];
+                if (type == 26) {
+                    uint64_t bits = 0;
+                    for (int b = 0; b < 8; ++b) bits |= uint64_t(*data++) << (8 * b);
+                    double number;
+                    std::memcpy(&number, &bits, sizeof(number));
+                    value = number;
+                } else {
+                    const auto number = read_varint(data, ptr, __func__);
+                    if (type == 12 || type == 16 || type == 20) {
+                        value = static_cast<int64_t>((number >> 1) ^ (uint64_t{0} - (number & 1)));
+                    } else {
+                        value = number;
+                    }
+                }
+            }
+            if (read != count || data != ptr) error("MLT property length mismatch");
+        }
+        if (ptr != limit) error("Unexpected trailing MLT layer data");
+
+        size_t g = 0, p = 0, r = 0, v = 0;
+        auto next = [](const auto& values, size_t& index) {
+            if (index == values.size()) error("Incomplete MLT geometry topology");
+            return values[index++];
+        };
+        auto take_vertices = [&](uint64_t count, pm_vector::LocalRing* out) {
+            const size_t available = offsets.empty() ? xs.size() : offsets.size();
+            if (count > available - v) error("MLT geometry vertex count mismatch");
+            for (uint64_t i = 0; i < count; ++i) {
+                const auto index = offsets.empty() ? v : offsets[v];
+                ++v;
+                if (index >= xs.size()) error("Invalid MLT vertex offset");
+                if (out) out->emplace_back(xs[index], ys[index]);
+            }
+        };
+        for (size_t i = 0; i < features.size(); ++i) {
+            auto& feature = features[i];
+            feature.ordinal = i;
+            const auto type = types[i];
+            const auto count = type >= 3 ? next(geometries, g) : 1;
+            if (type == 0 || type == 3) {
+                take_vertices(count, &feature.points);
+            } else if (type == 2 || type == 5) {
+                for (uint64_t j = 0; j < count; ++j) {
+                    const auto ringCount = next(parts, p);
+                    auto& polygon = feature.polygons.emplace_back();
+                    for (uint64_t k = 0; k < ringCount; ++k) {
+                        const auto vertices = next(rings, r);
+                        if (vertices < 3) error("Invalid MLT polygon ring");
+                        take_vertices(vertices, &polygon.emplace_back());
+                    }
+                }
+            } else if (type == 1 || type == 4) {
+                for (uint64_t j = 0; j < count; ++j) {
+                    take_vertices(rings.empty() ? next(parts, p) : next(rings, r), nullptr);
+                }
+            } else {
+                error("Unsupported MLT geometry type");
+            }
+            if (!feature.points.empty() || !feature.polygons.empty()) {
+                visitor(name, static_cast<uint32_t>(extent), std::move(feature));
+            }
+        }
+        if (g != geometries.size() || p != parts.size() || r != rings.size() ||
+            v != (offsets.empty() ? xs.size() : offsets.size())) {
+            error("Unexpected trailing MLT geometry data");
+        }
+    }
+}
+
 DecodedPointTile decode_point_tile(const std::string& rawTile) {
     DecodedPointTile out;
     const uint8_t* ptr = reinterpret_cast<const uint8_t*>(rawTile.data());
@@ -1199,7 +1403,8 @@ DecodedPointTile decode_point_tile(const std::string& rawTile) {
 
 DecodedPointTile decode_point_tile_select(
     const std::string& rawTile,
-    const std::vector<std::string>& includeColumns) {
+    const std::vector<std::string>& includeColumns,
+    const std::function<bool(const std::string&)>& includeProperty) {
     const std::unordered_set<std::string> include(includeColumns.begin(), includeColumns.end());
     DecodedPointTile out;
     const uint8_t* ptr = reinterpret_cast<const uint8_t*>(rawTile.data());
@@ -1267,7 +1472,7 @@ DecodedPointTile decode_point_tile_select(
         }
         src.schema.name.assign(reinterpret_cast<const char*>(ptr), static_cast<size_t>(colNameLen));
         ptr += static_cast<size_t>(colNameLen);
-        if (include.count(src.schema.name) != 0) {
+        if (include.count(src.schema.name) != 0 || (includeProperty && includeProperty(src.schema.name))) {
             src.selectedIndex = out.schema.columns.size();
             out.schema.columns.push_back(src.schema);
             out.tile.columns.emplace_back(src.schema.type, src.schema.nullable);
@@ -1309,7 +1514,7 @@ DecodedPointTile decode_point_tile_select(
 
     for (const auto& src : sourceColumns) {
         if (src.selectedIndex == static_cast<size_t>(-1)) {
-            skip_property_column(ptr, layerEnd, __func__);
+            skip_property_column(ptr, layerEnd, src.schema, __func__);
             continue;
         }
         auto& column = out.tile.columns[src.selectedIndex];

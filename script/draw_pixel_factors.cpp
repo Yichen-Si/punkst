@@ -1,3 +1,4 @@
+#include "pmtiles_points.hpp"
 #include "punkst.h"
 #include "utils_sys.hpp"
 #include "tileoperator.hpp"
@@ -21,7 +22,10 @@ int32_t cmdDrawPixelFactors(int32_t argc, char** argv) {
     int32_t resultSet = -1;
     bool suppressKpWarnings = false;
 
+    pm_scan::PointOptions pmtiles;
     ParamList pl;
+    pmtiles.add_options(pl);
+    pl.add_option("K", "Full factor count for PMTiles input", pmtiles.factorCounts);
     // Input options
     pl.add_option("in-data", "Input data file (.tsv/.tsv.gz, or '-' for stdin). Lines beginning with # are ignored", dataFile)
       .add_option("index", "Index file", indexFile)
@@ -66,10 +70,14 @@ int32_t cmdDrawPixelFactors(int32_t argc, char** argv) {
     if (!checkOutputWritable(outFile))
         error("Output file is not writable: %s", outFile.c_str());
 
+    const bool direct = !pmtiles.source.empty();
+    if (direct && (!inPrefix.empty() || !dataFile.empty() || !indexFile.empty() || isBinary || !headerFile.empty())) {
+        error("Use one input source for factor drawing");
+    }
     if (!inPrefix.empty()) {
         dataFile = inPrefix + (isBinary ? ".bin" : ".tsv");
         indexFile = inPrefix + ".index";
-    } else if (dataFile.empty()) {
+    } else if (dataFile.empty() && !direct) {
         error("One of --in or --in-tsv & --in-data pair must be specified");
     }
     const bool streamingTsv = !isBinary &&
@@ -77,45 +85,58 @@ int32_t cmdDrawPixelFactors(int32_t argc, char** argv) {
     if (filter && streamingTsv) {
         error("--filter requires seekable TSV input and is not supported for stdin or .gz input");
     }
-    if (filter && indexFile.empty())
+    if (!direct && filter && indexFile.empty())
         error("Index file is required when --filter is set");
 
     // set up reader
-    TileOperator reader(dataFile, indexFile, headerFile);
-    reader.setSuppressKpParseWarnings(suppressKpWarnings);
-    int32_t k = reader.getK();
-    std::vector<uint32_t> kvec = reader.getKvec();
-    int32_t resultOffset = 0;
-    if (k<=0) error("No factor columns found in header");
-    if (kvec.size() > 1 && resultSet < 0) {
-        error("Multiple sets of results found in header; please specify which one to use with --result-set");
-    }
-    if (resultSet >= 0) {
-        if (resultSet >= kvec.size()) {
-            error("Invalid --result-set: %d (only %zu sets available)", resultSet, kvec.size());
+    std::unique_ptr<TileOperator> reader;
+    std::unique_ptr<pm_scan::PointSource> source;
+    int32_t k = 0, resultOffset = 0;
+    if (direct) {
+        if (resultSet >= 0 || pmtiles.factors.size() > 1) error("Select one PMTiles factor group with --pmtiles-factor-prefix");
+        source = std::make_unique<pm_scan::PointSource>(pmtiles, false, false, true);
+    } else {
+        reader = std::make_unique<TileOperator>(dataFile, indexFile, headerFile);
+        reader->setSuppressKpParseWarnings(suppressKpWarnings);
+        k = reader->getK();
+        std::vector<uint32_t> kvec = reader->getKvec();
+        if (k<=0) error("No factor columns found in header");
+        if (kvec.size() > 1 && resultSet < 0) {
+            error("Multiple sets of results found in header; please specify which one to use with --result-set");
         }
-        for (int32_t s = 0; s < resultSet; ++s) {
-            resultOffset += static_cast<int32_t>(kvec[s]);
+        if (resultSet >= 0) {
+            if (resultSet >= kvec.size()) {
+                error("Invalid --result-set: %d (only %zu sets available)", resultSet, kvec.size());
+            }
+            for (int32_t s = 0; s < resultSet; ++s) {
+                resultOffset += static_cast<int32_t>(kvec[s]);
+            }
+            k = kvec[resultSet];
         }
-        k = kvec[resultSet];
     }
     if (!rangeFile.empty()) {
        readCoordRange(rangeFile, xmin, xmax, ymin, ymax);
     }
     if (xmin >= xmax || ymin >= ymax) {
-        if (!indexFile.empty() && reader.getBoundingBox(xmin, xmax, ymin, ymax)) {
+        if (direct) {
+            const auto box = source->bounds();
+            xmin = box[0]; ymin = box[1]; xmax = box[2]; ymax = box[3];
+            if (!(xmin < xmax && ymin < ymax)) error("PMTiles has no usable drawing bounds");
+        } else if (!indexFile.empty() && reader->getBoundingBox(xmin, xmax, ymin, ymax)) {
             notice("Using full data range from index: xmin=%.1f, xmax=%.1f, ymin=%.1f, ymax=%.1f", xmin, xmax, ymin, ymax);
         } else {
             error("Invalid range: xmin >= xmax or ymin >= ymax");
         }
     }
-    if (filter) {
-        int32_t ntiles = reader.query(xmin, xmax, ymin, ymax);
+    if (direct) {
+        source->select({{xmin, ymin, xmax, ymax}});
+    } else if (filter) {
+        int32_t ntiles = reader->query(xmin, xmax, ymin, ymax);
         if (ntiles <= 0)
             error("No data in the queried region");
         notice("Found %d tiles intersecting the queried region", ntiles);
     } else {
-        reader.openDataStream();
+        reader->openDataStream();
     }
 
     bool selected = !channelListStr.empty();
@@ -159,6 +180,35 @@ int32_t cmdDrawPixelFactors(int32_t argc, char** argv) {
     if (width<=1||height<=1)
         error("Image dimensions are zero; check your bounds/scale");
 
+    double rowWeight = 1;
+    auto next = [&](PixTopProbs<float>& record) -> int32_t {
+        if (!direct) return reader->next(record);
+        pm_scan::Point point;
+        while (source->next(point)) {
+            if (point.x < xmin || point.x >= xmax || point.y < ymin || point.y >= ymax ||
+                point.factors.empty() || point.factors.front().empty()) continue;
+            record.x = point.x;
+            record.y = point.y;
+            rowWeight = point.count;
+            record.ks.clear();
+            record.ps.clear();
+            const auto& weights = point.factors.front();
+            if (topOnly) {
+                const auto it = std::find_if(weights.begin(), weights.end(), [](const auto& w) { return w.first; });
+                if (it == weights.end()) continue;
+                record.ks.push_back(it->id);
+                record.ps.push_back(it->probability);
+            } else {
+                for (const auto& w : weights) {
+                    record.ks.push_back(w.id);
+                    record.ps.push_back(w.probability);
+                }
+            }
+            k = record.ks.size();
+            return 1;
+        }
+        return -1;
+    };
     if (topOnly && islandSmooth > 0) {
         Image2D<int32_t> topCh(height, width, -1); // store the top assignment
         PixTopProbs<float> rec;
@@ -182,7 +232,7 @@ int32_t cmdDrawPixelFactors(int32_t argc, char** argv) {
         Image2D<uint8_t> tot(height, width, 0);
         std::unordered_map<int, SmallCounts> extra; // only pixels with collisions end up here
         std::vector<int> coords;
-        while ((ret = reader.next(rec)) >= 0) {
+        while ((ret = next(rec)) >= 0) {
             debug("Smooth path: read record: x=%.2f, y=%.2f", rec.x, rec.y);
             if (ret==0) {
                 if (nkept>10000) {
@@ -309,11 +359,12 @@ int32_t cmdDrawPixelFactors(int32_t argc, char** argv) {
 
     // accumulators
     Image2D<Color3f> sumImg(height, width, Color3f{0.f, 0.f, 0.f});
-    Image2D<uint8_t> countImg(height, width, 0);
+    Image2D<uint8_t> countImg(direct ? 0 : height, direct ? 0 : width, 0);
+    Image2D<double> weights(direct ? height : 0, direct ? width : 0, 0);
     // read & accumulate
     PixTopProbs<float> rec;
     int32_t ret, nline=0, nskip=0, nkept=0;
-    while ((ret = reader.next(rec)) >= 0) {
+    while ((ret = next(rec)) >= 0) {
         debug("Read record: x=%.2f, y=%.2f", rec.x, rec.y);
         if (ret==0) {
             if (nkept>10000) {
@@ -334,7 +385,7 @@ int32_t cmdDrawPixelFactors(int32_t argc, char** argv) {
             }
             continue;
         }
-        if (countImg(ypix, xpix)>=255) { nskip++; continue; }
+        if (!direct && countImg(ypix, xpix)>=255) { nskip++; continue; }
 
         float R=0,G=0,B=0;
         if (topOnly || k==1) {
@@ -406,8 +457,9 @@ int32_t cmdDrawPixelFactors(int32_t argc, char** argv) {
             continue;
         }
         R /= psum; G /= psum; B /= psum;
-        sumImg(ypix, xpix) += Color3f(R, G, B);
-        countImg(ypix, xpix) += 1;
+        sumImg(ypix, xpix) += Color3f(R, G, B) * rowWeight;
+        if (direct) weights(ypix, xpix) += rowWeight;
+        else countImg(ypix, xpix) += 1;
         ++nkept;
     }
     notice("Finished reading input; building image");
@@ -416,8 +468,9 @@ int32_t cmdDrawPixelFactors(int32_t argc, char** argv) {
     Image2D<Rgb8> out(height, width, Rgb8{0, 0, 0});
     for (int y=0;y<height;++y) {
         for (int x=0;x<width;++x) {
-            if (countImg(y,x)) {
-                Color3f avg = sumImg(y,x) / static_cast<float>(countImg(y,x));
+            const auto weight = direct ? weights(y,x) : countImg(y,x);
+            if (weight) {
+                Color3f avg = sumImg(y,x) / static_cast<float>(weight);
                 out(y, x) = Rgb8{clamp_u8(avg.r), clamp_u8(avg.g), clamp_u8(avg.b)};
             }
         }

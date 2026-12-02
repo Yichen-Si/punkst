@@ -106,7 +106,7 @@ void append_geojson_polygons(const PolyPath64& node, double scale, json& multipo
 
 } // namespace
 
-void TileOperator::loadDenseTile(const TileInfo& blk, std::ifstream& in, DenseTile& out, uint8_t bg,
+void TileOperator::loadDenseTile(const TileInfo& blk, std::istream& in, DenseTile& out, uint8_t bg,
     uint64_t& nOutOfRangeIgnored, uint64_t& nBadLabelIgnored) const {
     if (coord_dim_ != 2) {
         error("%s: Only 2D records are supported", __func__);
@@ -118,7 +118,7 @@ void TileOperator::loadDenseTile(const TileInfo& blk, std::ifstream& in, DenseTi
 
     if (usesRasterResolutionOverride()) {
         std::map<std::pair<int32_t, int32_t>, TopProbs> pixelMap;
-        loadTileToMap(out.geom.key, pixelMap, nullptr, &in);
+        loadTileToMap(out.geom.key, pixelMap, nullptr, dynamic_cast<std::ifstream*>(&in));
         for (const auto& kv : pixelMap) {
             if (kv.second.ks.empty() || kv.second.ps.empty()) {
                 continue;
@@ -1102,13 +1102,20 @@ uint64_t TileOperator::estimateRasterBytes(const TileInfo& block,
 
 void TileOperator::initTileGeom(const TileInfo& blk, TileGeom& out) const {
     out.key = TileKey{blk.idx.row, blk.idx.col};
-    tile2bound(out.key, out.pixX0, out.pixX1, out.pixY0, out.pixY1, formatInfo_.tileSize);
-    if (formatInfo_.pixelResolution > 0.0f) {
-        const float res = formatInfo_.pixelResolution;
-        out.pixX0 = static_cast<int32_t>(std::floor(static_cast<float>(out.pixX0) / res));
-        out.pixX1 = static_cast<int32_t>(std::ceil(static_cast<float>(out.pixX1) / res));
-        out.pixY0 = static_cast<int32_t>(std::floor(static_cast<float>(out.pixY0) / res));
-        out.pixY1 = static_cast<int32_t>(std::ceil(static_cast<float>(out.pixY1) / res));
+    if (analysisBlockWidth_ > 0) {
+        tile2bound(out.key, out.pixX0, out.pixX1, out.pixY0, out.pixY1, analysisBlockWidth_);
+    } else if (analysisRasterBounds_) {
+        out.pixX0 = (*analysisRasterBounds_)[0]; out.pixX1 = (*analysisRasterBounds_)[2];
+        out.pixY0 = (*analysisRasterBounds_)[1]; out.pixY1 = (*analysisRasterBounds_)[3];
+    } else {
+        tile2bound(out.key, out.pixX0, out.pixX1, out.pixY0, out.pixY1, formatInfo_.tileSize);
+        if (formatInfo_.pixelResolution > 0.0f) {
+            const float res = formatInfo_.pixelResolution;
+            out.pixX0 = static_cast<int32_t>(std::floor(static_cast<float>(out.pixX0) / res));
+            out.pixX1 = static_cast<int32_t>(std::ceil(static_cast<float>(out.pixX1) / res));
+            out.pixY0 = static_cast<int32_t>(std::floor(static_cast<float>(out.pixY0) / res));
+            out.pixY1 = static_cast<int32_t>(std::ceil(static_cast<float>(out.pixY1) / res));
+        }
     }
     if (usesRasterResolutionOverride()) {
         out.pixX0 = mapPixelToRasterFloor(out.pixX0);
@@ -1126,7 +1133,49 @@ void TileOperator::initTileGeom(const TileInfo& blk, TileGeom& out) const {
     }
 }
 
-void TileOperator::loadSoftMaskTileData(const TileInfo& blk, std::ifstream& in,
+TileOperator::TileGeom TileOperator::analysisHalo(const TileGeom& core, int64_t padding) const {
+    auto window = core;
+    auto edge = [](int64_t value) {
+        if (value < INT32_MIN || value > INT32_MAX) error("PMTiles raster halo coordinate out of range");
+        return static_cast<int32_t>(value);
+    };
+    window.pixX0 = edge(core.pixX0 - padding);
+    window.pixX1 = edge(core.pixX1 + padding);
+    window.pixY0 = edge(core.pixY0 - padding);
+    window.pixY1 = edge(core.pixY1 + padding);
+    window.W = core.W + 2 * padding;
+    window.H = core.H + 2 * padding;
+    if (window.W > 65535 || window.H > 65535) error("PMTiles raster halo exceeds pixel indexing limit");
+    return window;
+}
+
+void TileOperator::visitAnalysisHalo(const TileGeom& window, std::istream& in,
+    const std::function<void(uint32_t, const TopProbs&)>& visit) const {
+    const auto block = [&](int32_t pos) {
+        return static_cast<int32_t>(std::floor(static_cast<double>(pos) / analysisBlockWidth_));
+    };
+    TopProbs values;
+    for (int32_t row = block(window.pixY0); row <= block(window.pixY1 - 1); ++row) {
+        for (int32_t col = block(window.pixX0); col <= block(window.pixX1 - 1); ++col) {
+            const auto found = tile_lookup_.find({row, col});
+            if (found == tile_lookup_.end()) continue;
+            const auto& entry = blocks_[found->second].idx;
+            if (entry.n == 0) continue;
+            in.clear();
+            in.seekg(entry.st);
+            if (!in) error("Cannot seek PMTiles analysis raster block");
+            uint64_t position = entry.st;
+            int32_t x, y;
+            while (readNextRecord2DAsPixel(in, position, entry.ed, x, y, values)) {
+                if (x < window.pixX0 || x >= window.pixX1 || y < window.pixY0 || y >= window.pixY1) continue;
+                const uint32_t pixel = static_cast<size_t>(y - window.pixY0) * window.W + (x - window.pixX0);
+                visit(pixel, values);
+            }
+        }
+    }
+}
+
+void TileOperator::loadSoftMaskTileData(const TileInfo& blk, std::istream& in,
     float minPixelProb, bool keepRecords, bool keepFactorEntries, bool keepFactorMass, SoftMaskTileData& out,
     uint64_t& nOutOfRangeIgnored, uint64_t& nBadFactorIgnored,
     uint64_t* nCollisionIgnored, std::vector<double>* histGlobal) const {
@@ -1152,7 +1201,7 @@ void TileOperator::loadSoftMaskTileData(const TileInfo& blk, std::ifstream& in,
 
     if (usesRasterResolutionOverride()) {
         std::map<std::pair<int32_t, int32_t>, TopProbs> pixelMap;
-        loadTileToMap(out.geom.key, pixelMap, nullptr, &in);
+        loadTileToMap(out.geom.key, pixelMap, nullptr, dynamic_cast<std::ifstream*>(&in));
         for (const auto& kv : pixelMap) {
             const int32_t xpix = kv.first.first;
             const int32_t ypix = kv.first.second;
@@ -1231,7 +1280,7 @@ void TileOperator::loadSoftMaskTileData(const TileInfo& blk, std::ifstream& in,
             const int32_t k = rec.ks[i];
             const float p = rec.ps[i];
             if (k < 0 || k >= K_) {
-                ++nBadFactorIgnored;
+                if (!analysisRasterBounds_ || k >= 0) ++nBadFactorIgnored;
                 continue;
             }
             if (histGlobal) {
@@ -1459,6 +1508,7 @@ TileOperator::BinaryMaskCCL TileOperator::buildBinaryMaskCCL4(std::vector<uint8_
         remap[cid] = out.ncomp++;
         out.keptArea += components.compSize[cid];
         out.compArea.push_back(components.compSize[cid]);
+        if (analysisBlockWidth_ > 0) out.compMass.push_back(amount);
         const auto& box = components.compBox[cid];
         out.compBox.push_back(box);
         out.compTouchesBorder.push_back(box.minX == 0 || box.minY == 0 ||

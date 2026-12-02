@@ -1,3 +1,5 @@
+#include "weighted_tiles.hpp"
+#include "pmtiles_analysis.hpp"
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -55,6 +57,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     int64_t extractRegionScale = 10;
     bool dumpTSV = false;
     bool probDot = false;
+    std::string factorModel;
     bool cellAnno = false;
     bool spatialMetrics = false;
     bool profileShellSurface = false;
@@ -106,7 +109,14 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
     double maxRamGb = 0;
     int32_t debug_ = 0;
 
+    pm_scan::PointOptions pmtiles;
+    std::string cellField = "cell_id", componentField, boundarySource, pmtilesPointKind = "molecule";
     ParamList pl;
+    pmtiles.add_options(pl, false);
+    pl.add_option("pmtiles-point-kind", "PMTiles raster source: molecule or pixel", pmtilesPointKind)
+      .add_option("pmtiles-cell-field", "PMTiles cell identifier field", cellField)
+      .add_option("pmtiles-component-field", "PMTiles compartment field", componentField)
+      .add_option("pmtiles-cell-boundaries", "Boundary PMTiles for spatial cell assignment", boundarySource);
     // Main input/output and runtime.
     pl.add_option("in-data", "Input data file", inData)
       .add_option("in-index", "Input index file", inIndex)
@@ -114,7 +124,7 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
       .add_option("binary", "Data file is in binary format", isBinary)
       .add_option("out", "Output prefix", outPrefix)
       .add_option("binary-out", "Output in binary format (merge only)", binaryOut)
-      .add_option("K", "Total number of factors in the data", K)
+      .add_option("K", "Total number of factors per selected model", pmtiles.factorCounts)
       .add_option("tile-size", "Tile size in the original data", tileSize)
       .add_option("pixel-res-override", "Override the pixel resolution used to map raw float coordinates to integer pixels", pixelResOverride)
       .add_option("pixel-res-z-override", "Override the z pixel resolution used to map raw float 3D coordinates to integer pixels", pixelResZOverride)
@@ -125,7 +135,8 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
       .add_option("debug", "Debug", debug_);
 
     // Basic inspection, conversion, and region query.
-    pl.add_option("print-index", "Print the index entries to stdout", printIndex)
+    pl.add_option("factor-model", "Stored model for weighted binary confusion", factorModel)
+      .add_option("print-index", "Print the index entries to stdout", printIndex)
       .add_option("dump-tsv", "Dump all records to TSV format", dumpTSV)
       .add_option("write-mlt-pmtiles", "Write MLT-backed PMTiles", mltOptions.enabled)
       .add_option("write-mvt-pmtiles", "Write MVT-backed PMTiles", mltOptions.write_mvt_pmtiles)
@@ -239,12 +250,144 @@ int32_t cmdManipulateTiles(int32_t argc, char** argv) {
         return 1;
     }
 
+    const int suppliedBounds = int(pl.was_provided("xmin")) + int(pl.was_provided("xmax")) +
+        int(pl.was_provided("ymin")) + int(pl.was_provided("ymax"));
+    if (suppliedBounds && (suppliedBounds != 4 || !std::isfinite(xmin) || !std::isfinite(xmax) ||
+        !std::isfinite(ymin) || !std::isfinite(ymax) || xmin >= xmax || ymin >= ymax)) {
+        error("Specify all four finite rectangle bounds with xmin < xmax and ymin < ymax");
+    }
+    if (!pmtiles.factorCounts.empty()) K = pmtiles.factorCounts.front();
+    if (pmtiles.source.empty() && pmtiles.factorCounts.size() > 1) error("Indexed input accepts one --K value");
+    if (!pmtiles.source.empty()) {
+        if (!factorModel.empty()) error("Use --pmtiles-factor-prefix for PMTiles input");
+        if (!inPrefix.empty() || !inData.empty() || !inIndex.empty() || isBinary || outPrefix.empty() ||
+            mltOptions.enabled || mltOptions.write_mvt_pmtiles || !inMergeEmbFiles.empty() || !inMergePtsPrefix.empty()) {
+            error("PMTiles analyses require --pmtiles and --out without other input files");
+        }
+        const int rasterOperations = int(smoothTopLabelsRounds > 0) + int(spatialMetrics) +
+            int(profileShellSurface) + int(profileOneFactorMask) + int(runSoftFactorMask) +
+            int(!softMaskCompositionGeoJSON.empty()) + int(runHardFactorMask);
+        const int operations = int(probDot) + int(confusionRes >= 0) + int(cellAnno) + rasterOperations;
+        if (operations != 1) error("Select one supported PMTiles analysis operation");
+        if (!(maxRamGb >= 0 && maxRamGb < 1.e10)) error("Invalid --max-ram-gb");
+        const auto budget = static_cast<uint64_t>(maxRamGb * 1.e9);
+        if (budget) pmtiles.decodedBatchTarget = std::min<uint64_t>(
+            pmtiles.decodedBatchTarget, std::max<uint64_t>(1, budget / 4));
+        pmtiles.zoom = pl.was_provided("pmtiles-zoom") ? mltOptions.zoom : -1;
+        const std::vector<pm_scan::Box> boxes = xmin < xmax && ymin < ymax
+            ? std::vector<pm_scan::Box>{{xmin, ymin, xmax, ymax}} : std::vector<pm_scan::Box>{};
+        auto scratch = tempDir.empty() ? std::filesystem::path(outPrefix).parent_path()
+            : std::filesystem::path(tempDir);
+        if (scratch.empty()) scratch = ".";
+        if (rasterOperations) {
+            if (pmtilesPointKind != "pixel" && pmtilesPointKind != "molecule") {
+                error("--pmtiles-point-kind must be pixel or molecule");
+            }
+            int64_t margin = 1;
+            if (smoothTopLabelsRounds > 0 && fillEmptyIslands) margin += smoothTopLabelsRounds;
+            if (profileShellSurface && !shellRadii.empty()) {
+                margin = std::max<int64_t>({margin + 1, *std::max_element(shellRadii.begin(), shellRadii.end()),
+                    static_cast<int64_t>(surfaceDmax) + 1});
+            }
+            if (runSoftFactorMask || profileOneFactorMask) {
+                margin += std::max(0, maskRadius);
+                for (const auto step : maskMorphology) margin += std::abs(static_cast<int64_t>(step)) / 2;
+            }
+            ScopedTempDir rasterScratch(scratch);
+            auto raster = pm_scan::rasterize(pmtiles, boxes, rasterPixelRes, pmtilesPointKind == "pixel",
+                runHardFactorMask || runSoftFactorMask || spatialMetrics || profileShellSurface || smoothTopLabelsRounds > 0 ||
+                    !softMaskCompositionGeoJSON.empty(),
+                margin, K, threads, budget, outPrefix, rasterScratch.path);
+            raster->setTempDir(rasterScratch.path);
+            if (smoothTopLabelsRounds > 0) {
+                raster->smoothTopLabels2D(outPrefix, smoothTopLabelsRounds, fillEmptyIslands);
+            } else if (spatialMetrics) {
+                raster->spatialMetricsBasic(outPrefix);
+            } else if (profileShellSurface) {
+                raster->profileShellAndSurface(outPrefix, shellRadii, surfaceDmax, minComponentSize, minPixPerTilePerLabel);
+            } else if (profileOneFactorMask) {
+                raster->profileSoftFactorMasks(outPrefix, focalK, maskRadius,
+                    maskThreshold, maskMinFrac, maskMinPixelProb, maskMorphology,
+                    maskMinComponentArea, skipMaskOverlap);
+            } else if (runSoftFactorMask) {
+                raster->softFactorMask(outPrefix, maskRadius, maskThreshold,
+                    maskMinPixelProb, maskMorphology, minTileFactorMass, maskMinComponentArea,
+                    maskMinHoleArea, maskSimplify, skipBoundaries, templateGeoJSON, templateOutPrefix);
+            } else if (!softMaskCompositionGeoJSON.empty()) {
+                raster->softMaskComposition(outPrefix, softMaskCompositionGeoJSON,
+                    softMaskCompositionFocal, skipSoftMaskCompositionGlobal);
+            } else {
+                raster->hardFactorMask(outPrefix, minComponentSize, skipBoundaries, templateGeoJSON, templateOutPrefix);
+            }
+        } else if (probDot) {
+            pm_scan::probability_summary(pmtiles, boxes, outPrefix, probDigits, budget, scratch, std::max(1, threads));
+        } else if (cellAnno) {
+            pm_scan::cell_summary(pmtiles, boxes, outPrefix, cellField, componentField, boundarySource, kOut);
+        } else {
+            pm_scan::confusion(pmtiles, boxes, outPrefix, confusionRes, K, probDigits, budget, scratch, std::max(1, threads));
+        }
+        return 0;
+    }
+
     if (!inPrefix.empty()) {
         inData = inPrefix + (isBinary ? ".bin" : ".tsv");
         inIndex = inPrefix + ".index";
     } else if (inData.empty() || inIndex.empty()) {
         error("Either --in or both --in-data and --in-index must be specified");
     }
+
+    if (weighted_tiles::is_index(inIndex)) {
+        const bool extract = extractRegion || (!extractRegionGeoJSON.empty() && !dumpTSV);
+        const int operations = int(extract) + int(dumpTSV) + int(probDot) + int(confusionRes >= 0);
+        if (operations != 1) error("Weighted binary supports extraction, --dump-tsv, --prob-dot, and --confusion");
+        for (const char* flag : {"merge-emb", "annotate-pts", "annotate-cell", "reorganize",
+                                 "print-index", "spatial-metrics", "shell-surface", "smooth-top-labels",
+                                 "hard-factor-mask", "soft-factor-mask", "profile-one-factor-mask",
+                                 "soft-mask-composition", "write-mlt-pmtiles", "write-mvt-pmtiles",
+                                 "pixel-res-override", "pixel-res-z-override", "raster-pixel-res", "extract-region-scale"}) {
+            if (pl.was_provided(flag)) error("--%s is unsupported for weighted binary input", flag);
+        }
+        if (outPrefix.empty() || (outPrefix == "-" && !dumpTSV)) error("Supply a concrete --out prefix");
+        if (!std::isfinite(maxRamGb) || maxRamGb < 0 || maxRamGb >= 1.e10) error("Invalid --max-ram-gb");
+        const auto budget = static_cast<uint64_t>(maxRamGb * 1.e9);
+        weighted_tiles::Reader input(inData, inIndex);
+        if ((!factorModel.empty() || K > 0) && confusionRes < 0)
+            error("--factor-model and --K are only used with weighted binary --confusion");
+        const std::vector<pm_scan::Box> boxes = suppliedBounds
+            ? std::vector<pm_scan::Box>{{xmin, ymin, xmax, ymax}} : std::vector<pm_scan::Box>{};
+        if (!std::isnan(zmin) || !std::isnan(zmax)) {
+            if (!input.hasZ || (!dumpTSV && !extract) || !std::isfinite(zmin) || !std::isfinite(zmax) || zmin >= zmax)
+                error("Z bounds require 3D weighted extraction or TSV output and finite zmin < zmax");
+        }
+        auto scratch = tempDir.empty() ? std::filesystem::path(outPrefix).parent_path() : std::filesystem::path(tempDir);
+        if (scratch.empty()) scratch = ".";
+        if (extract) {
+            if (boxes.empty() && extractRegionGeoJSON.empty()) error("Specify extraction bounds or an ROI");
+            weighted_tiles::extract(input, outPrefix, boxes, extractRegionGeoJSON, zmin, zmax);
+        } else if (dumpTSV) {
+            weighted_tiles::dump(input, outPrefix, boxes, extractRegionGeoJSON, zmin, zmax, coordDigits, probDigits);
+        } else {
+            input.select(boxes);
+            const auto next = [&](pm_scan::Point& point) { return input.next(point); };
+            if (probDot) {
+                weighted_tiles::probability_summary(input, inData, inIndex, boxes, outPrefix,
+                    probDigits, std::max(1, threads), budget, scratch);
+            } else {
+                if (input.hasZ) error("Confusion requires 2D weighted molecule data");
+                const auto model = input.model(factorModel);
+                const auto count = input.models[model].count;
+                if (K > 0 && K != count) error("--K conflicts with the selected weighted model");
+                const pm_scan::PointJobs jobs = [&](size_t slots, const pm_scan::PointWork& work,
+                                                   const pm_scan::PointCommit& commit) {
+                    weighted_tiles::parallel_ranges(input, inData, inIndex, slots, budget, work, commit);
+                };
+                pm_scan::confusion(next, model, boxes, outPrefix, confusionRes, count,
+                    probDigits, budget, scratch, std::max(1, threads), jobs);
+            }
+        }
+        return 0;
+    }
+    if (!factorModel.empty()) error("--factor-model requires indexed weighted binary input");
 
     ScopedTempDir runScratch;
     TileOperator tileOp(inData, inIndex);

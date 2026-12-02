@@ -2,7 +2,7 @@
 
 **`tiles2hex` groups tiled point data into nonoverlapping spatial units** for spot level analysis.
 
-For 2D input it creates hexagons. For 3D input it creates body-centered cubic (BCC) lattice cells with roughly equal volume. The input is the tiled data created by `pts2tiles`. The output is a plain tab-delimited text file, each line representing one unit intended for internal use. It also writes metadata to a json file and a count histogram file.
+For 2D input it creates hexagons from either indexed TSV or point PMTiles. For 3D input it creates body-centered cubic (BCC) lattice cells with roughly equal volume. The indexed TSV input is the tiled data created by `pts2tiles`. The output is a plain tab-delimited text file, each line representing one unit intended for internal use. It also writes metadata to a json file and a count histogram file.
 
 ## Basic Usage
 
@@ -15,7 +15,14 @@ punkst tiles2hex --in-tsv ${ptpref}.tsv --in-index ${ptpref}.index \
 --temp-dir ${tmpdir} --threads ${threads}
 ```
 
+For point PMTiles input, pass `--pmtiles` with `--hex-size`
+or `--hex-grid-dist` to generate hexagons. To generate square bins from
+PMTiles, set their side length with `--square-grid-size`.
+[PMTiles grid aggregation](pmtiles.md#aggregate-molecules-by-region-or-grid)
+
 ### Required Parameters (2D)
+
+These parameters apply to indexed TSV input.
 
 `--in-tsv` specifies the tiled data created by `pts2tiles`.
 

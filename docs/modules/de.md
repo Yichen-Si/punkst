@@ -105,20 +105,36 @@ Note: the intended use is when the cell type model is from external sources (e.g
 - PMTiles: provide annotated point PMTiles with `--pmtiles`; `--pts` is not used.
 
 PMTiles input may be local files, `http(s)://` URLs, or unsigned/public `s3://bucket/key` paths when remote I/O is enabled. MLT and MVT point tiles are supported; non-point layers are ignored. For pyramid PMTiles, the default is the archive max zoom; use `--pmtiles-zoom` to select a specific level.
+See [PMTiles analysis overview](pmtiles.md#run-conditional-differential-expression) for more details.
 
 **Common parameters:**
 
-`--K` - Number of factors in the selected annotation model. Optional for indexed annotation files whose headers store `K`, and optional for PMTiles that carry factor metadata. Required for older or external PMTiles without usable factor metadata. When provided, it overrides PMTiles metadata.
+`--K` - Full factor count for the selected model. Required for PMTiles input.
+Indexed annotation files can supply K in their headers.
 
-`--features` - Feature list to test. The first whitespace-delimited field on each non-comment line is used. This is preferred for PMTiles input because it avoids scanning the archive to discover features. If omitted for local `deploy-cartoscope` transcript PMTiles with `--pmtiles-feature-field gene`, the command falls back to sibling `genes_bin_counts.json`; otherwise it scans PMTiles rows. Optional for single-molecule annotation input with embedded feature names.
+`--features` - Feature list to test. A text list uses the first field of each
+non-comment line. For PMTiles input this flag also accepts a local, HTTPS,
+or public S3 CartoStore gene manifest. When omitted, gene PMTiles use a
+sibling `genes_bin_counts.json` if available. Use `--scan-pmtiles-features`
+to allow a full zoom scan for features when the manifest is missing.
 
 `--grid-size` - Grid size used to aggregate records into units.
 
 `--out` - Output prefix.
 
+Weighted molecule binary from [PMTiles export](pmtiles.md#export-molecule-annotations-to-indexed-binary)
+also uses `--anno PREFIX --binary`. For multi-dataset contrast files use the
+annotation prefix or its explicit `.bin` path and leave the `pts` cell blank.
+Use `--factor-model` if the binary stores several models. Its selected
+model supplies `K`. Counts contribute to feature totals and weighted
+factor statistics. An explicit feature list still overrides the embedded
+dictionary.
+
 **Common PMTiles options:**
 
-`--pmtiles-feature-field`, `--pmtiles-count-field` - PMTiles point property names for feature and count. Defaults: `feature`, `ct`. For `deploy-cartoscope` transcript PMTiles, use `--pmtiles-feature-field gene`.
+`--pmtiles-layer` - Point layer to use when the archive contains multiple eligible layers.
+
+`--pmtiles-feature-field`, `--pmtiles-count-field` - PMTiles point property names for feature and count. The default recognizes `gene` or `feature` for the feature and `count` or `ct` for the count.
 
 `--pmtiles-factor-prefix` - PMTiles K/P column prefix selecting one factor annotation group, for example `celltype-pixel` for columns `celltype-pixel_K1`, `celltype-pixel_P1`, etc. Optional only when the PMTiles schema contains exactly one K/P group.
 

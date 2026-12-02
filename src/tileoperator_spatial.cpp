@@ -119,6 +119,11 @@ void TileOperator::smoothTopLabels2D(const std::string& outPrefix, int32_t islan
         warning("%s: No tiles to process", __func__);
         return;
     }
+    const int32_t padding = analysisBlockWidth_ > 0 ? islandSmoothRounds : 0;
+    const auto haloWidth = static_cast<int64_t>(analysisBlockWidth_) + 2LL * padding;
+    if (padding && (haloWidth > 65535 || haloWidth * haloWidth > maxRamBytes_ / 24)) {
+        error("Smoothing halo exceeds the raster memory budget");
+    }
     std::string outFile = outPrefix + ".bin";
     std::string outIndex = outPrefix + ".index";
     int fdMain = open(outFile.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
@@ -136,6 +141,14 @@ void TileOperator::smoothTopLabels2D(const std::string& outPrefix, int32_t islan
     idxHeader.packKvec(outKvec);
     idxHeader.mode = (K_ << 16) | 0x7;
     idxHeader.pixelResolution = getRasterPixelResolution();
+    if (analysisRasterBounds_) {
+        const double worldWidth = analysisBlockWidth_ * static_cast<double>(idxHeader.pixelResolution);
+        if (worldWidth >= 1 && worldWidth <= INT32_MAX && std::floor(worldWidth) == worldWidth) {
+            idxHeader.tileSize = static_cast<int32_t>(worldWidth);
+        } else {
+            idxHeader.mode |= 0x8u;
+        }
+    }
     idxHeader.recordSize = sizeof(int32_t) * 2 + sizeof(int32_t) + sizeof(float);
     if (!write_all(fdIndex, &idxHeader, sizeof(idxHeader))) {
         close(fdMain);
@@ -157,10 +170,11 @@ void TileOperator::smoothTopLabels2D(const std::string& outPrefix, int32_t islan
     const size_t recSize = static_cast<size_t>(idxHeader.recordSize);
     const size_t chunkTileCount = scheduler.slots();
 
-    auto processTile = [&](size_t bi, std::ifstream& in, SmoothTileResult& out) {
+    auto processTile = [&](size_t bi, std::istream& in, SmoothTileResult& out) {
         const TileInfo& blk = blocks_[bi];
-        TileGeom geom;
-        initTileGeom(blk, geom);
+        TileGeom core;
+        initTileGeom(blk, core);
+        const auto geom = padding ? analysisHalo(core, padding) : core;
         out.row = geom.key.row;
         out.col = geom.key.col;
         const size_t width = geom.W;
@@ -172,9 +186,14 @@ void TileOperator::smoothTopLabels2D(const std::string& outPrefix, int32_t islan
         std::vector<int32_t> labels(nPixels, -1);
         std::vector<float> probs(nPixels, 0.0f);
 
-        if (usesRasterResolutionOverride()) {
+        if (padding) {
+            visitAnalysisHalo(geom, in, [&](uint32_t pixel, const TopProbs& rec) {
+                labels[pixel] = rec.ks.front();
+                probs[pixel] = rec.ps.front();
+            });
+        } else if (usesRasterResolutionOverride()) {
             std::map<std::pair<int32_t, int32_t>, TopProbs> pixelMap;
-            loadTileToMap(geom.key, pixelMap, nullptr, &in);
+            loadTileToMap(geom.key, pixelMap, nullptr, dynamic_cast<std::ifstream*>(&in));
             for (const auto& kv : pixelMap) {
                 if (kv.second.ks.empty() || kv.second.ps.empty()) {
                     continue;
@@ -233,25 +252,25 @@ void TileOperator::smoothTopLabels2D(const std::string& outPrefix, int32_t islan
         (void)ret;
 
         size_t nOutLocal = 0;
-        for (size_t i = 0; i < nPixels; ++i) {
-            if (labels[i] >= 0) {
-                ++nOutLocal;
-            }
+        for (size_t y = 0; y < core.H; ++y) {
+            const size_t row = (y + padding) * width + padding;
+            nOutLocal += std::count_if(labels.begin() + row, labels.begin() + row + core.W,
+                [](int32_t label) { return label >= 0; });
         }
         if (nOutLocal > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
             error("%s: Too many output records in tile (%d, %d)", __func__, geom.key.row, geom.key.col);
         }
         out.nOut = static_cast<uint32_t>(nOutLocal);
         std::array<char, 3 * sizeof(int32_t) + sizeof(float)> record;
-        for (size_t y = 0; y < height; ++y) {
-            for (size_t x = 0; x < width; ++x) {
-                const size_t idx = y * width + x;
+        for (size_t y = 0; y < core.H; ++y) {
+            for (size_t x = 0; x < core.W; ++x) {
+                const size_t idx = (y + padding) * width + x + padding;
                 const int32_t label = labels[idx];
                 if (label < 0) {
                     continue;
                 }
-                const int32_t outX = static_cast<int32_t>(x) + geom.pixX0;
-                const int32_t outY = static_cast<int32_t>(y) + geom.pixY0;
+                const int32_t outX = static_cast<int32_t>(x) + core.pixX0;
+                const int32_t outY = static_cast<int32_t>(y) + core.pixY0;
                 const float outP = probs[idx];
                 std::memcpy(record.data(), &outX, sizeof(int32_t));
                 std::memcpy(record.data() + sizeof(int32_t), &outY, sizeof(int32_t));
@@ -269,11 +288,12 @@ void TileOperator::smoothTopLabels2D(const std::string& outPrefix, int32_t islan
         const size_t chunkEnd = std::min(nTiles, chunkBegin + chunkTileCount);
         std::vector<SmoothTileResult> chunkResults(chunkEnd - chunkBegin);
         scheduler.run(chunkResults.size(), "Label smoothing", [&](size_t i) {
+            if (padding) return tile_memory_add(2 * scratch.limit(), tile_memory_bytes(24.L * haloWidth * haloWidth));
             return tile_memory_add(2 * scratch.limit(), estimateRasterBytes(blocks_[chunkBegin+i], 20,
                 usesRasterResolutionOverride() ? 192 : 0));
         }, [&](size_t i, size_t) {
-            std::ifstream in(dataFile_, std::ios::binary);
-            if (!in) error("Label smoothing: cannot open %s", dataFile_.c_str());
+            auto stream = openSpatialInput();
+            auto& in = *stream;
             processTile(chunkBegin + i, in, chunkResults[i]);
             chunkResults[i].data.seal();
         });
@@ -327,7 +347,7 @@ void TileOperator::spatialMetricsBasic(const std::string& outPrefix) {
     const int32_t K = K_;
     const uint8_t BG = static_cast<uint8_t>(K);
     auto processTile = [&](const TileInfo& blk,
-            std::ifstream& in, SpatialMetricsAccum& out,
+            std::istream& in, SpatialMetricsAccum& out,
             uint64_t& nOutOfRangeIgnored, uint64_t& nBadLabelIgnored) {
         DenseTile dense;
         loadDenseTile(blk, in, dense, BG, nOutOfRangeIgnored, nBadLabelIgnored);
@@ -363,6 +383,27 @@ void TileOperator::spatialMetricsBasic(const std::string& outPrefix) {
         } else if (groups == 1) {
             out.add(processRows(0));
         }
+        if (analysisBlockWidth_ > 0) {
+            const auto key = dense.geom.key;
+            for (const auto& direction : {TileKey{0, 1}, TileKey{1, 0}, TileKey{0, -1}, TileKey{-1, 0}}) {
+                const auto neighbor = tile_lookup_.find({key.row + direction.row, key.col + direction.col});
+                const bool horizontal = direction.col != 0;
+                const bool forward = direction.row + direction.col > 0;
+                DenseTile other;
+                if (neighbor != tile_lookup_.end()) {
+                    if (!forward) continue;
+                    uint64_t ignoredOutside = 0, ignoredBad = 0;
+                    loadDenseTile(blocks_[neighbor->second], in, other, BG, ignoredOutside, ignoredBad);
+                }
+                for (size_t i = 0; i < (horizontal ? height : width); ++i) {
+                    const size_t here = horizontal ? i * width + (forward ? width - 1 : 0)
+                        : (forward ? (height - 1) * width : 0) + i;
+                    const size_t there = horizontal ? i * width : i;
+                    const uint8_t value = other.lab.empty() ? BG : other.lab[there];
+                    spatialAccumulateEdge(out, labels[here], value);
+                }
+            }
+        }
     };
 
     SpatialMetricsAccum total(K);
@@ -371,12 +412,12 @@ void TileOperator::spatialMetricsBasic(const std::string& outPrefix) {
     TileWorkScheduler scheduler(threads_, maxRamBytes_);
     std::mutex combine;
     scheduler.run(blocks_.size(), "Spatial metrics", [&](size_t i) {
-        return tile_memory_add(estimateRasterBytes(blocks_[i], 1,
+        return tile_memory_add(estimateRasterBytes(blocks_[i], analysisBlockWidth_ > 0 ? 2 : 1,
             usesRasterResolutionOverride() ? 192 : 0),
             tile_memory_bytes(8.L * K * K * (scheduler.slots() + 1)));
     }, [&](size_t i, size_t) {
-        std::ifstream in(dataFile_, std::ios::binary);
-        if (!in) error("Spatial metrics: cannot open %s", dataFile_.c_str());
+        auto stream = openSpatialInput();
+        auto& in = *stream;
         SpatialMetricsAccum local(K);
         uint64_t outside = 0, badLabels = 0;
         processTile(blocks_[i], in, local, outside, badLabels);
@@ -500,8 +541,8 @@ void TileOperator::profileShellAndSurface(const std::string& outPrefix,
                 tile.lab.setFile(scratch.path(i, 0));
                 tile.boundary.setFile(scratch.path(i, 1));
             }
-            std::ifstream in(dataFile_, std::ios::binary);
-            if (!in) error("Shell surface: cannot open %s", dataFile_.c_str());
+            auto stream = openSpatialInput();
+            auto& in = *stream;
             uint64_t outside = 0, bad = 0;
             loadDenseTile(blocks_[i], in, tile, BG, outside, bad);
             if (tile.lab.size() > UINT32_MAX) error("Shell surface: tile exceeds local indexing limit");
@@ -637,6 +678,13 @@ void TileOperator::profileShellAndSurface(const std::string& outPrefix,
     std::array<std::mutex, 256> visitLocks;
     const size_t frontierBatch = maxRamBytes_
         ? std::clamp<uint64_t>(maxRamBytes_ / 256, 256, 16384) : 16384;
+
+    if (analysisBlockWidth_ > 0 && analysisRasterBounds_) {
+        const auto& bounds = *analysisRasterBounds_;
+        const uint64_t width = static_cast<int64_t>(bounds[2]) - bounds[0];
+        const uint64_t height = static_cast<int64_t>(bounds[3]) - bounds[1];
+        areaTot[BG] = width * height - std::accumulate(areaTot.begin(), areaTot.begin() + K, uint64_t{0});
+    }
 
     std::string outShell = outPrefix + ".shell.tsv";
     FILE* fpShell = fopen(outShell.c_str(), "w");

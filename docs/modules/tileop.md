@@ -92,6 +92,18 @@ Feature-bearing binary indexes now embed their feature dictionary directly in th
 - direct `--write-mlt-pmtiles` and `--write-mvt-pmtiles` also use the embedded dictionary
 - when multiple feature-bearing sources are merged together, `tile-op` first compares dictionaries and then either uses the original indices directly or remaps them through a canonical union of feature names
 
+### Weighted molecule binary input
+
+[Binary export from PMTiles](pmtiles.md#export-molecule-annotations-to-indexed-binary)
+can store several factor models and a positive integer count per record.
+Use `--in PREFIX --binary` with `--prob-dot`, `--confusion`,
+`--extract-region`, `--extract-region-geojson`, or `--dump-tsv`.
+The TSV inspection output includes a `count` column. Both `--prob-dot` and
+`--confusion` use `--threads` to process record ranges in parallel.
+Probability summaries include cross-model products. Choose one model with
+`--factor-model` for confusion when the input stores several. Other
+`tile-op` operations report unsupported input for this mode.
+
 ### Temporary Files
 
 Use `--temp-dir DIR` to choose where `tile-op` stores temporary files. By default, it uses the output prefix's parent directory, or the current directory for a bare prefix or stdout output (`--out -`). The program removes the created temporary directory when it finishes normally, but if the program terminates with an error, the temporary directory needs to be manually cleaned up.
@@ -102,7 +114,7 @@ Most `tile-op` subcommands accept `--threads N` (default `1`).
 
 Use `--max-ram-gb N` to set a best-effort RAM target in decimal gigabytes for the operations below. Default `0` disables the target. The scheduler uses the estimated sizes of tiles, buffers, and other work to decide how many jobs to run together. For indivisible work such as encoding one destination tile or assembling a complex polygon, `tile-op` may warn and proceed even if its estimate exceeds the target.
 
-Current commands with meaningful parallel tile-local execution include:
+The following operations parallelize tile-local work on supported indexed inputs:
 
 - `--merge-emb`
 - `--annotate-pts`
@@ -121,8 +133,16 @@ Current commands with meaningful parallel tile-local execution include:
 Notes:
 
 - PMTiles packaging paths honor `--threads`, including direct `--write-mlt-pmtiles` export and `--annotate-pts` / `--merge-emb + --annotate-pts` packaging.
-- Some commands are only partially parallelized: tile-local work is parallel, but later reduction, polygon assembly, or final writeback is still serial.
-- `--prob-dot` without `--merge-emb` has a serial fallback for bounded query mode and non-seekable text input such as stdin or gzipped streaming text.
+- Some operations perform later reduction, polygon assembly, or final writeback serially.
+- With weighted binary input, `--prob-dot` and `--confusion` parallelize
+  accumulation across record ranges. Region extraction and TSV conversion run serially.
+- With PMTiles input, `--prob-dot`, `--confusion`, and raster preparation
+  decode selected tiles and accumulate partial results in parallel. One
+  reader coalesces archive range reads and decompresses the tile payloads.
+  Punkst merges partial results in tile order. Raster kernels use the same
+  thread limit after preparation. Cell aggregation runs serially.
+- For legacy indexed input, `--prob-dot` without `--merge-emb` has a serial
+  fallback for bounded queries and non-seekable text inputs.
 
 ### Raster Resolution Override
 
@@ -508,6 +528,9 @@ The same combined workflow also supports PMTiles packaging when `--write-mlt-pmt
 
 ### Aggregate Results by Cell
 
+Use `--pmtiles` to aggregate annotated molecules with cell IDs or assign them using a polygon PMTiles archive.
+[PMTiles factor and cell summaries](pmtiles.md#summarize-factor-probabilities-and-cell-composition)
+
 This operation aggregates pixel-level inference results at cell and subcellular compartment level, based on the (tiled) transcript file that contains cell/compartment annotations per transcript/pixel.
 If your data is from CosMx, Xenium, or Visium MERSCOPE, you should have already run `punkst pts2tiles` on the raw transcript file which contains cell ID and possibly a column indicating if the transcript is nuclear or cytoplasmic. Then the tiled file should contain the necessary information.
 
@@ -551,7 +574,15 @@ A TSV file `path/cellular_results.pseudobulk.tsv` containing the sum of factor p
 
 ### Compute Joint Probability Distributions
 
-You can compute the correlations or co-occurrences between factors, either from a single model or between inference results from different models applied to the same dataset. This is approximated by the sum of products of posterior probabilities across all pixels, although for each pixel only the top-K factors are considered (those stored in the inference result file). To compute co-occurrence between factors in a single model at different spatial resolutions, see the confusion matrix operation below.
+Use `--pmtiles` to compute summaries from ranked factor annotations in a point archive.
+[PMTiles factor and cell summaries](pmtiles.md#summarize-factor-probabilities-and-cell-composition)
+
+This operation sums products of the stored top-K posterior probabilities
+within and across models. It sums over pixels for pixel-level input and over
+records for molecule-level input, including PMTiles molecule annotations.
+With PMTiles or weighted binary input, each record contributes in proportion
+to its count. To compare factors at different spatial resolutions, use the
+confusion matrix operation below.
 
 Note: the pixel level factor probabilities are not to be interpreted as full Bayesian posterior probabilities as they are from approximated computation with mean-field variational inference.
 
@@ -570,7 +601,8 @@ Output:
 
 - `path/out_prefix.joint.tsv`: Sum of products for each pair of factors.
 
-`--threads` - (Optional) Number of worker threads for the indexed / seekable-input path.
+`--threads` sets the worker limit for PMTiles and weighted binary input
+and for the parallel path on seekable indexed TSV or binary input.
 
 If the file contains multiple sets of results (e.g. a merged file), the output is the same as the multi-input case below, where it stores marginal and within-model joint output for each source separately, and produces cross-source products (e.g., `path/out_prefix.0v1.cross.tsv`).
 
@@ -600,15 +632,21 @@ Output:
 
 ### Compute Confusion Matrix
 
+Use `--pmtiles` with one factor group to compute the matrix from point annotations stored in PMTiles.
+[PMTiles factor and cell summaries](pmtiles.md#summarize-factor-probabilities-and-cell-composition)
+
 This operation computes a confusion matrix of factors at a given spatial resolution. It divides the space into squares of a specified size, then builds a matrix of co-occurrences among factors.
 
 ```bash
 punkst tile-op --confusion 10 --in path/result [--binary] --out path/out_prefix --threads 4
 ```
 
-`--confusion` - The resolution (side length of square bins in microns) for computing the confusion matrix.
+`--confusion` sets the side length of the square bins in the input's coordinate
+units. Use `--confusion 0` to sum posterior products without binning. With
+PMTiles or weighted binary input, those products are weighted by record count.
 
-`--threads` - (Optional) Number of worker threads for indexed tile-level confusion accumulation.
+`--threads` sets the worker limit for indexed input and PMTiles. With PMTiles
+or weighted binary input, it applies both with and without binning.
 
 For single-molecule input, the feature index is ignored for the confusion definition itself, but every feature-bearing record still contributes to the accumulated matrix.
 
@@ -617,6 +655,9 @@ Output:
 - `path/out_prefix.confusion.tsv`: A matrix of co-occurrence counts between factors.
 
 ### Denoise Top Labels
+
+Use `--pmtiles` to smooth labels on an analysis raster built from pixel or molecule points.
+[PMTiles raster input and resolution](pmtiles.md#analyze-raster-labels-and-factor-masks)
 
 This is a heuristic denoising operation on the top-predicted factor labels for each pixel. It replace pixels where the predicted factor differs from most of its neighbors with the majority vote among its neighbors.
 It is meant for the case where you projected categorical cell types at high resolution data where you do not expect to see much mixing of cell types at single pixel level.
@@ -636,6 +677,9 @@ Optional:
 `--raster-pixel-res` - (Optional) run smoothing on a coarser raster grid. The output header records the requested pixel resolution.
 
 ### Compute Basic Spatial Metrics
+
+Use `--pmtiles` to compute metrics on an analysis raster built from pixel or molecule points.
+[PMTiles raster input and resolution](pmtiles.md#analyze-raster-labels-and-factor-masks)
 
 This is more interpretable for cell type/cluster projection (so the labels are categorical). It is recommended to denoise and fill in scattered empty pixels first with `tile-op --smooth-top-labels r --fill-empty-islands` (see above).
 
@@ -662,6 +706,9 @@ The single-channel table includes one extra row with `#k = K`, representing empt
     - $L_{kl} / (A_k + A_l)$ (`density`)
 
 ### Shell and Surface Profiles
+
+Use `--pmtiles` to compute profiles on an analysis raster built from pixel or molecule points.
+[PMTiles raster input and resolution](pmtiles.md#analyze-raster-labels-and-factor-masks)
 
 Profile the factor composition in the immediate neighborhood of a factor, and pairwise spatial proximity between factors.
 
@@ -709,6 +756,9 @@ Output:
 
 ### Profile the area covered by one focal factor
 
+Use `--pmtiles` to profile a factor on an analysis raster built from pixel or molecule points.
+[PMTiles raster input and resolution](pmtiles.md#analyze-raster-labels-and-factor-masks)
+
 Build a raster mask for one focal factor using local neighborhood probability mass, optionally remove isolated small spots/patches, then report the factor composition inside the mask. Optionally, it then creates a soft mask for each of the factors with a high total probability mass inside the focal mask and calculate pairwise overlaps among the focal and selected factor masks.
 (It currently does not output the boundaries. See `--soft-factor-mask` below for that)
 
@@ -749,6 +799,9 @@ Output:
     - directional mass overlap fractions relative to each factor's total global mass (`mass_ovlp_f1`, `mass_ovlp_f2`)
 
 ### Soft factor mask
+
+Use `--pmtiles` to build soft masks from factor-annotated pixels or molecules.
+[PMTiles raster input and resolution](pmtiles.md#analyze-raster-labels-and-factor-masks)
 
 Build a soft binary mask for every factor, optionally remove small connected components, and write global summaries. By default this also polygonizes the kept mask and exports one GeoJSON `MultiPolygon` feature per factor; use `--skip-boundaries` to disable geometry export.
 
@@ -798,6 +851,9 @@ Output:
 
 ### Soft mask composition
 
+Use `--pmtiles` for the factor-annotated points and supply the mask GeoJSON with `--soft-mask-composition`.
+[PMTiles raster input and resolution](pmtiles.md#analyze-raster-labels-and-factor-masks)
+
 Read the joined GeoJSON produced by `--soft-factor-mask`, treat each feature as one focal-factor mask, and compute the factor composition inside each mask as well as globally over the full processed input. Masks may overlap, so one pixel can contribute to multiple focal-mask histograms.
 
 ```bash
@@ -825,6 +881,9 @@ Output:
 For the global histogram block, `k_focal` is written as `-1`. If `--soft-mask-composition-skip-global` is set, this global block is omitted.
 
 ### Hard factor mask
+
+Use `--pmtiles` to build hard masks from factor-annotated pixels or molecules.
+[PMTiles raster input and resolution](pmtiles.md#analyze-raster-labels-and-factor-masks)
 
 Build per-label hard masks from the top predicted factor at each raster pixel, merge connected components across tile boundaries, and write global summaries. By default this also writes one GeoJSON `MultiPolygon` feature per factor; use `--skip-boundaries` to disable boundary extraction and write only the summaries.
 

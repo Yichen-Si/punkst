@@ -156,13 +156,22 @@ void skip_field(const std::string& data, size_t& pos, uint32_t wireType) {
     }
 }
 
-std::vector<uint32_t> read_packed_uint32(const std::string& payload) {
-    std::vector<uint32_t> out;
-    size_t pos = 0;
-    while (pos < payload.size()) {
-        out.push_back(static_cast<uint32_t>(read_varint(payload, pos)));
+uint32_t read_uint32(const std::string& payload, size_t& pos) {
+    const auto value = read_varint(payload, pos);
+    if (value > UINT32_MAX) error("MVT unsigned integer out of range");
+    return static_cast<uint32_t>(value);
+}
+
+void append_uint32_field(const std::string& raw, size_t& pos, uint32_t wireType,
+    std::vector<uint32_t>& out) {
+    if (wireType == WT_VARINT) {
+        out.push_back(read_uint32(raw, pos));
+        return;
     }
-    return out;
+    if (wireType != WT_LEN) error("Invalid MVT repeated integer field");
+    const auto payload = read_len_payload(raw, pos);
+    size_t offset = 0;
+    while (offset < payload.size()) out.push_back(read_uint32(payload, offset));
 }
 
 struct MvtValue {
@@ -171,7 +180,6 @@ struct MvtValue {
     float floatValue = 0.0f;
     std::string stringValue;
     bool boolValue = false;
-    std::string raw;
 };
 
 std::string canonical_value_key(const MvtValue& value) {
@@ -191,9 +199,8 @@ std::string canonical_value_key(const MvtValue& value) {
     }
 }
 
-MvtValue decode_value_message(const std::string& raw) {
+MvtValue decode_value_message(const std::string& raw, nlohmann::json* exact = nullptr) {
     MvtValue out;
-    out.raw = raw;
     size_t pos = 0;
     bool seen = false;
     while (pos < raw.size()) {
@@ -205,6 +212,7 @@ MvtValue decode_value_message(const std::string& raw) {
             if (wt != WT_LEN) { error("%s: invalid string value wire type", __func__); }
             out.type = ScalarType::STRING;
             out.stringValue = read_len_payload(raw, pos);
+            if (exact) *exact = out.stringValue;
             seen = true;
             break;
         case 2: {
@@ -215,6 +223,7 @@ MvtValue decode_value_message(const std::string& raw) {
             }
             out.type = ScalarType::FLOAT;
             std::memcpy(&out.floatValue, &bits, sizeof(out.floatValue));
+            if (exact) *exact = out.floatValue;
             seen = true;
             break;
         }
@@ -228,26 +237,28 @@ MvtValue decode_value_message(const std::string& raw) {
             std::memcpy(&d, &bits, sizeof(d));
             out.type = ScalarType::FLOAT;
             out.floatValue = static_cast<float>(d);
+            if (exact) *exact = d;
             seen = true;
             break;
         }
         case 4:
-            if (wt != WT_VARINT) { error("%s: invalid int value", __func__); }
+        case 5: {
+            if (wt != WT_VARINT) { error("%s: invalid integer value", __func__); }
+            const uint64_t value = read_varint(raw, pos);
             out.type = ScalarType::INT_32;
-            out.intValue = static_cast<int32_t>(read_varint(raw, pos));
+            out.intValue = static_cast<int32_t>(value);
+            if (exact && tag == 4) *exact = static_cast<int64_t>(value);
+            if (exact && tag == 5) *exact = value;
             seen = true;
             break;
-        case 5:
-            if (wt != WT_VARINT) { error("%s: invalid uint value", __func__); }
-            out.type = ScalarType::INT_32;
-            out.intValue = static_cast<int32_t>(read_varint(raw, pos));
-            seen = true;
-            break;
+        }
         case 6: {
             if (wt != WT_VARINT) { error("%s: invalid sint value", __func__); }
             const uint64_t zz = read_varint(raw, pos);
             out.type = ScalarType::INT_32;
-            out.intValue = static_cast<int32_t>((zz >> 1u) ^ (~(zz & 1u) + 1u));
+            const auto value = static_cast<int64_t>((zz >> 1u) ^ (uint64_t{0} - (zz & 1u)));
+            out.intValue = static_cast<int32_t>(value);
+            if (exact) *exact = value;
             seen = true;
             break;
         }
@@ -255,6 +266,7 @@ MvtValue decode_value_message(const std::string& raw) {
             if (wt != WT_VARINT) { error("%s: invalid bool value", __func__); }
             out.type = ScalarType::BOOLEAN;
             out.boolValue = read_varint(raw, pos) != 0;
+            if (exact) *exact = out.boolValue;
             seen = true;
             break;
         default:
@@ -521,6 +533,7 @@ struct DecodedLayer {
     uint32_t extent = 4096;
     std::vector<std::string> keys;
     std::vector<MvtValue> values;
+    std::vector<nlohmann::json> exactValues;
     std::vector<DecodedFeature> features;
 };
 
@@ -537,13 +550,13 @@ DecodedFeature decode_feature_message(const std::string& raw) {
             out.hasId = true;
             break;
         case 2:
-            out.tags = read_packed_uint32(read_len_payload(raw, pos));
+            append_uint32_field(raw, pos, wt, out.tags);
             break;
         case 3:
             out.type = static_cast<uint32_t>(read_varint(raw, pos));
             break;
         case 4:
-            out.geometry = read_packed_uint32(read_len_payload(raw, pos));
+            append_uint32_field(raw, pos, wt, out.geometry);
             break;
         default:
             skip_field(raw, pos, wt);
@@ -553,7 +566,7 @@ DecodedFeature decode_feature_message(const std::string& raw) {
     return out;
 }
 
-DecodedLayer decode_layer_message(const std::string& raw) {
+DecodedLayer decode_layer_message(const std::string& raw, bool exact) {
     DecodedLayer out;
     size_t pos = 0;
     while (pos < raw.size()) {
@@ -571,10 +584,12 @@ DecodedLayer decode_layer_message(const std::string& raw) {
             out.keys.push_back(read_len_payload(raw, pos));
             break;
         case 4:
-            out.values.push_back(decode_value_message(read_len_payload(raw, pos)));
+            if (exact) out.exactValues.emplace_back();
+            out.values.push_back(decode_value_message(read_len_payload(raw, pos),
+                exact ? &out.exactValues.back() : nullptr));
             break;
         case 5:
-            out.extent = static_cast<uint32_t>(read_varint(raw, pos));
+            out.extent = read_uint32(raw, pos);
             break;
         default:
             skip_field(raw, pos, wt);
@@ -584,7 +599,7 @@ DecodedLayer decode_layer_message(const std::string& raw) {
     return out;
 }
 
-std::vector<DecodedLayer> decode_layers(const std::string& rawTile) {
+std::vector<DecodedLayer> decode_layers(const std::string& rawTile, bool exact = false) {
     std::vector<DecodedLayer> out;
     size_t pos = 0;
     while (pos < rawTile.size()) {
@@ -592,7 +607,7 @@ std::vector<DecodedLayer> decode_layers(const std::string& rawTile) {
         const uint32_t tag = static_cast<uint32_t>(key >> 3u);
         const uint32_t wt = static_cast<uint32_t>(key & 0x7u);
         if (tag == 3) {
-            out.push_back(decode_layer_message(read_len_payload(rawTile, pos)));
+            out.push_back(decode_layer_message(read_len_payload(rawTile, pos), exact));
         } else {
             skip_field(rawTile, pos, wt);
         }
@@ -603,14 +618,14 @@ std::vector<DecodedLayer> decode_layers(const std::string& rawTile) {
 std::vector<std::pair<int32_t, int32_t>> decode_point_geometry(
     const std::vector<uint32_t>& geom) {
     std::vector<std::pair<int32_t, int32_t>> out;
-    int32_t x = 0;
-    int32_t y = 0;
+    int64_t x = 0;
+    int64_t y = 0;
     size_t pos = 0;
     while (pos < geom.size()) {
         const uint32_t cmd = geom[pos++];
         const uint32_t id = cmd & 0x7u;
         const uint32_t count = cmd >> 3u;
-        if (id != 1u) {
+        if (id != 1u || count == 0) {
             error("%s: point geometry must contain MoveTo commands only", __func__);
         }
         for (uint32_t i = 0; i < count; ++i) {
@@ -619,6 +634,9 @@ std::vector<std::pair<int32_t, int32_t>> decode_point_geometry(
             }
             x += decode_zigzag32(geom[pos++]);
             y += decode_zigzag32(geom[pos++]);
+            if (x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX) {
+                error("MVT point coordinate out of range");
+            }
             out.emplace_back(x, y);
         }
     }
@@ -683,8 +701,38 @@ void initialize_decoded_schema(const DecodedLayer& layer, FeatureTableSchema& sc
     schema.extent = layer.extent;
     schema.columns.clear();
     columns.clear();
-    std::vector<bool> observed(layer.keys.size(), false);
-    std::vector<ScalarType> types(layer.keys.size(), ScalarType::STRING);
+    enum : uint8_t { Integer = 1, Float = 2, Boolean = 4, Text = 8, MissingText = 16 };
+    const bool normalizeMixedProperties = !layer.exactValues.empty();
+    std::vector<uint8_t> kinds;
+    kinds.reserve(layer.values.size());
+    for (size_t i = 0; i < layer.values.size(); ++i) {
+        const auto& value = layer.values[i];
+        switch (value.type) {
+        case ScalarType::INT_32: {
+            // intValue keeps 32 bits. An integer outside that range counts as text,
+            // so its column is exported as text with every digit.
+            bool wide = false;
+            if (normalizeMixedProperties) {
+                const auto& exact = layer.exactValues[i];
+                wide = exact.is_number_unsigned()
+                    ? exact.get<uint64_t>() > static_cast<uint64_t>(INT32_MAX)
+                    : exact.get<int64_t>() != value.intValue;
+            }
+            kinds.push_back(wide ? Text : Integer);
+            break;
+        }
+        case ScalarType::FLOAT: kinds.push_back(Float); break;
+        case ScalarType::BOOLEAN: kinds.push_back(Boolean); break;
+        case ScalarType::STRING: {
+            const auto& text = value.stringValue;
+            const bool missing = normalizeMixedProperties &&
+                (text.empty() || text == "NA" || text == "nan" || text == "NaN" || text == "null");
+            kinds.push_back(missing ? MissingText : Text);
+            break;
+        }
+        }
+    }
+    std::vector<uint8_t> seen(layer.keys.size(), 0);
     for (const auto& feature : layer.features) {
         for (size_t i = 0; i + 1u < feature.tags.size(); i += 2u) {
             const uint32_t keyIdx = feature.tags[i];
@@ -692,12 +740,7 @@ void initialize_decoded_schema(const DecodedLayer& layer, FeatureTableSchema& sc
             if (keyIdx >= layer.keys.size() || valIdx >= layer.values.size()) {
                 error("%s: MVT tag references out-of-range key/value", __func__);
             }
-            if (!observed[keyIdx]) {
-                types[keyIdx] = layer.values[valIdx].type;
-                observed[keyIdx] = true;
-            } else if (types[keyIdx] != layer.values[valIdx].type) {
-                types[keyIdx] = ScalarType::STRING;
-            }
+            seen[keyIdx] |= kinds[valIdx];
         }
     }
     auto inferred_type_for_name = [](const std::string& name) {
@@ -730,12 +773,14 @@ void initialize_decoded_schema(const DecodedLayer& layer, FeatureTableSchema& sc
         return ScalarType::STRING;
     };
     for (size_t i = 0; i < layer.keys.size(); ++i) {
-        if (!observed[i]) {
-            types[i] = inferred_type_for_name(layer.keys[i]);
-        }
-        ColumnSchema col{layer.keys[i], types[i], true};
-        schema.columns.push_back(col);
-        columns.emplace_back(types[i], true);
+        const auto kind = seen[i] & ~MissingText;
+        auto type = ScalarType::STRING;
+        if (!seen[i]) type = inferred_type_for_name(layer.keys[i]);
+        else if (kind == Integer) type = ScalarType::INT_32;
+        else if (kind == Float || (normalizeMixedProperties && kind == (Integer | Float))) type = ScalarType::FLOAT;
+        else if (kind == Boolean) type = ScalarType::BOOLEAN;
+        schema.columns.push_back({layer.keys[i], type, true});
+        columns.emplace_back(type, true);
     }
 }
 
@@ -757,25 +802,26 @@ void append_decoded_properties(const DecodedLayer& layer,
     const std::vector<int32_t>& valueIdx,
     std::vector<PropertyColumn>& columns) {
     for (size_t c = 0; c < columns.size(); ++c) {
-        const bool present = valueIdx[c] >= 0;
-        columns[c].present.push_back(present);
-        MvtValue value;
-        if (present) {
-            value = layer.values[static_cast<size_t>(valueIdx[c])];
-        }
-        switch (columns[c].type) {
+        auto& column = columns[c];
+        const auto index = valueIdx[c];
+        const auto* value = index >= 0 ? &layer.values[index] : nullptr;
+        const bool present = value && (column.type == ScalarType::STRING || value->type != ScalarType::STRING);
+        column.present.push_back(present);
+        switch (column.type) {
         case ScalarType::INT_32:
-            columns[c].intValues.push_back(present ? value.intValue : 0);
+            column.intValues.push_back(present ? value->intValue : 0);
             break;
         case ScalarType::FLOAT:
-            columns[c].floatValues.push_back(present ? value.floatValue : 0.0f);
+            column.floatValues.push_back(!present ? 0.0f : value->type == ScalarType::INT_32
+                ? static_cast<float>(value->intValue) : value->floatValue);
             break;
         case ScalarType::BOOLEAN:
-            columns[c].boolValues.push_back(present ? value.boolValue : false);
+            column.boolValues.push_back(present && value->boolValue);
             break;
         case ScalarType::STRING:
-        default:
-            columns[c].stringValues.push_back(present ? value.stringValue : std::string());
+            if (!present) column.stringValues.emplace_back();
+            else if (value->type == ScalarType::STRING || layer.exactValues.empty()) column.stringValues.push_back(value->stringValue);
+            else column.stringValues.push_back(layer.exactValues[index].dump());
             break;
         }
     }
@@ -794,6 +840,72 @@ const DecodedLayer& require_single_layer(const std::vector<DecodedLayer>& layers
 } // namespace
 
 namespace mvt_pmtiles {
+
+void visit_features(const std::string& rawTile, const pm_vector::FeatureVisitor& visitor,
+    const std::function<bool(const std::string&)>& includeProperty) {
+    for (const auto& layer : decode_layers(rawTile, true)) {
+        if (layer.extent == 0) error("MVT layer '%s' has zero extent", layer.name.c_str());
+        std::vector<uint8_t> included;
+        if (includeProperty) {
+            included.reserve(layer.keys.size());
+            for (const auto& key : layer.keys) included.push_back(includeProperty(key));
+        }
+        for (size_t row = 0; row < layer.features.size(); ++row) {
+            const auto& feature = layer.features[row];
+            if (feature.type != GEOM_POINT && feature.type != GEOM_POLYGON) continue;
+            pm_vector::VectorFeature out;
+            out.ordinal = row;
+            if (feature.hasId) out.id = feature.id;
+            if (feature.type == GEOM_POINT) {
+                out.points = decode_point_geometry(feature.geometry);
+            } else {
+                const auto& geometry = feature.geometry;
+                pm_vector::LocalRing ring;
+                int64_t x = 0;
+                int64_t y = 0;
+                for (size_t i = 0; i < geometry.size();) {
+                    const auto command = geometry[i++];
+                    const auto operation = command & 7u;
+                    const auto count = command >> 3u;
+                    if (operation == 7 && count == 1 && ring.size() >= 3) {
+                        const auto area = signed_area(ring);
+                        if (area > 0) out.polygons.emplace_back();
+                        if (area < 0 && out.polygons.empty()) error("MVT polygon begins with a hole");
+                        if (area != 0) out.polygons.back().push_back(std::move(ring));
+                        ring.clear();
+                        continue;
+                    }
+                    if (!((operation == 1 && count == 1 && ring.empty()) ||
+                          (operation == 2 && count > 0 && !ring.empty())) ||
+                        count > (geometry.size() - i) / 2) {
+                        error("Invalid MVT polygon geometry command");
+                    }
+                    for (uint32_t j = 0; j < count; ++j) {
+                        x += decode_zigzag32(geometry[i++]);
+                        y += decode_zigzag32(geometry[i++]);
+                        if (x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX) {
+                            error("MVT coordinate out of range");
+                        }
+                        ring.emplace_back(x, y);
+                    }
+                }
+                if (!ring.empty()) error("Unclosed MVT polygon ring");
+            }
+            if (feature.tags.size() % 2) error("Invalid MVT feature tags");
+            for (size_t i = 0; i < feature.tags.size(); i += 2) {
+                const auto key = feature.tags[i];
+                const auto value = feature.tags[i + 1];
+                if (key >= layer.keys.size() || value >= layer.exactValues.size()) {
+                    error("MVT feature tag out of range");
+                }
+                if (included.empty() || included[key]) {
+                    out.properties[layer.keys[key]] = layer.exactValues[value];
+                }
+            }
+            visitor(layer.name, layer.extent, std::move(out));
+        }
+    }
+}
 
 std::string encode_point_tile(const FeatureTableSchema& schema,
     const PointTileData& tile,
@@ -843,8 +955,8 @@ std::string encode_polygon_tile_subset(const FeatureTableSchema& schema,
     return encode_polygon_tile_impl(schema, tile, &order, rowCount, stringDictionary);
 }
 
-DecodedPointTile decode_point_tile(const std::string& rawTile) {
-    const std::vector<DecodedLayer> layers = decode_layers(rawTile);
+DecodedPointTile decode_point_tile(const std::string& rawTile, bool normalizeMixedProperties) {
+    const auto layers = decode_layers(rawTile, normalizeMixedProperties);
     const DecodedLayer& layer = require_single_layer(layers);
     DecodedPointTile out;
     initialize_decoded_schema(layer, out.schema, out.tile.columns);
@@ -868,7 +980,8 @@ DecodedPointTile decode_point_tile(const std::string& rawTile) {
 
 DecodedPointTile decode_point_tile_select(
     const std::string& rawTile,
-    const std::vector<std::string>& includeColumns) {
+    const std::vector<std::string>& includeColumns,
+    const std::function<bool(const std::string&)>& includeProperty) {
     const std::unordered_set<std::string> include(includeColumns.begin(), includeColumns.end());
     const std::vector<DecodedLayer> layers = decode_layers(rawTile);
     const DecodedLayer& layer = require_single_layer(layers);
@@ -883,7 +996,8 @@ DecodedPointTile decode_point_tile_select(
     out.schema.idIsUint64 = fullSchema.idIsUint64;
     std::vector<size_t> selectedSourceColumns;
     for (size_t c = 0; c < fullSchema.columns.size(); ++c) {
-        if (include.count(fullSchema.columns[c].name) == 0) {
+        if (include.count(fullSchema.columns[c].name) == 0 &&
+            (!includeProperty || !includeProperty(fullSchema.columns[c].name))) {
             continue;
         }
         selectedSourceColumns.push_back(c);
@@ -934,8 +1048,8 @@ DecodedPointTile decode_point_tile_select(
     return out;
 }
 
-DecodedPolygonTile decode_polygon_tile(const std::string& rawTile) {
-    const std::vector<DecodedLayer> layers = decode_layers(rawTile);
+DecodedPolygonTile decode_polygon_tile(const std::string& rawTile, bool normalizeMixedProperties) {
+    const auto layers = decode_layers(rawTile, normalizeMixedProperties);
     const DecodedLayer& layer = require_single_layer(layers);
     DecodedPolygonTile out;
     initialize_decoded_schema(layer, out.schema, out.tile.columns);

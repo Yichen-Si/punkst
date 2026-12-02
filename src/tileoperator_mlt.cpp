@@ -2411,7 +2411,7 @@ void TileOperator::exportPMTiles(const std::string& pmtilesFile,
             const std::string rawTile =
                 pm_core::read_pmtiles_tile_payload(*archive.reader, archive.header, entry);
             const pm_vector::DecodedPolygonTile decoded = isMvt
-                ? mvt_pmtiles::decode_polygon_tile(rawTile)
+                ? mvt_pmtiles::decode_polygon_tile(rawTile, /*normalizeMixedProperties=*/true)
                 : mlt_pmtiles::decode_polygon_tile(rawTile);
             if (!haveSchema) {
                 referenceSchema = decoded.schema;
@@ -2539,7 +2539,7 @@ void TileOperator::exportPMTiles(const std::string& pmtilesFile,
         const std::string rawTile =
             pm_core::read_pmtiles_tile_payload(*archive.reader, archive.header, entry);
         const pm_vector::DecodedPointTile decoded = isMvt
-            ? mvt_pmtiles::decode_point_tile(rawTile)
+            ? mvt_pmtiles::decode_point_tile(rawTile, /*normalizeMixedProperties=*/true)
             : mlt_pmtiles::decode_point_tile(rawTile);
         if (!haveSchema) {
             referenceSchema = decoded.schema;
@@ -2586,7 +2586,7 @@ void TileOperator::exportPMTiles(const std::string& pmtilesFile,
             }
             if (regionFilter.hasZRange) {
                 const float z = export_z_value_at_row(
-                    referenceSchema.columns[zSchemaIndex],
+                    decoded.schema.columns[zSchemaIndex],
                     decoded.tile.columns[zSchemaIndex], row);
                 if (z < regionFilter.zmin || z >= regionFilter.zmax) {
                     continue;
@@ -2623,7 +2623,7 @@ void TileOperator::exportPMTiles(const std::string& pmtilesFile,
         const std::string rawTile =
             pm_core::read_pmtiles_tile_payload(*archive.reader, archive.header, *firstMaxZoomIt);
         const pm_vector::DecodedPointTile decoded = isMvt
-            ? mvt_pmtiles::decode_point_tile(rawTile)
+            ? mvt_pmtiles::decode_point_tile(rawTile, /*normalizeMixedProperties=*/true)
             : mlt_pmtiles::decode_point_tile(rawTile);
         referenceSchema = decoded.schema;
         columnPlan = build_export_column_plan(referenceSchema, headerColumns);

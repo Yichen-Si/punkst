@@ -95,7 +95,7 @@ std::string pm_core::gzip_compress(const std::string& data, int level) {
     return out;
 }
 
-std::string pm_core::gzip_decompress(const std::string& data) {
+std::string pm_core::gzip_decompress(std::string_view data) {
     z_stream zs;
     std::memset(&zs, 0, sizeof(zs));
     zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(data.data()));

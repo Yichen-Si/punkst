@@ -1,3 +1,6 @@
+#include "weighted_tiles.hpp"
+#include <set>
+#include "pmtiles_points.hpp"
 #include "multi_cde_pixel_common.hpp"
 
 #include <cctype>
@@ -35,22 +38,17 @@ struct TestRec {
     bool perm_candidate = false;
 };
 
-struct PmtilesParsedKPCol {
-    bool ok = false;
-    bool isK = false;
-    uint32_t idx = 0;
-    std::string prefix;
-};
-
 struct PmtilesPointSchemaPlan {
     size_t featureCol = 0;
     size_t countCol = 0;
     std::vector<size_t> kCols;
     std::vector<size_t> pCols;
+    std::vector<uint32_t> ranks;
     bool ok = false;
 };
 
 struct PmtilesCdeColumnSelection {
+    std::string prefix, layer;
     std::vector<std::string> includeColumns;
     bool ok = false;
 };
@@ -123,39 +121,6 @@ std::vector<std::string> splitVectorTopLevelLayers(const std::string& rawTile, b
     }
 }
 
-PmtilesParsedKPCol parsePmtilesKpCol(const std::string& key) {
-    PmtilesParsedKPCol out;
-    if (key.size() < 2) {
-        return out;
-    }
-    size_t pos = key.size();
-    while (pos > 0 && std::isdigit(static_cast<unsigned char>(key[pos - 1]))) {
-        --pos;
-    }
-    if (pos == key.size() || pos == 0) {
-        return out;
-    }
-    const char kp = static_cast<char>(std::toupper(static_cast<unsigned char>(key[pos - 1])));
-    if (kp != 'K' && kp != 'P') {
-        return out;
-    }
-    if (pos > 1) {
-        const std::string prefix = key.substr(0, pos - 1);
-        if (!prefix.empty() && prefix.back() != '_') {
-            return out;
-        }
-        out.prefix = prefix;
-    }
-    uint32_t parsedIdx = 0;
-    if (!str2uint32(key.substr(pos), parsedIdx) || parsedIdx == 0) {
-        return out;
-    }
-    out.ok = true;
-    out.isK = (kp == 'K');
-    out.idx = parsedIdx;
-    return out;
-}
-
 bool valuePresent(const pm_vector::ColumnSchema& schema,
                   const pm_vector::PropertyColumn& column,
                   size_t row) {
@@ -186,32 +151,6 @@ double numericValueAt(const pm_vector::ColumnSchema& schema,
     }
 }
 
-std::string normalizePmtilesFactorPrefix(std::string prefix) {
-    while (!prefix.empty() && prefix.back() == '_') {
-        prefix.pop_back();
-    }
-    return prefix;
-}
-
-std::string displayPmtilesFactorPrefix(const std::string& parsedPrefix) {
-    if (!parsedPrefix.empty() && parsedPrefix.back() == '_') {
-        return parsedPrefix.substr(0, parsedPrefix.size() - 1);
-    }
-    return parsedPrefix;
-}
-
-std::string joinPmtilesFactorPrefixes(const std::vector<std::string>& prefixes) {
-    std::string out;
-    for (size_t i = 0; i < prefixes.size(); ++i) {
-        if (i > 0) {
-            out += ", ";
-        }
-        const std::string label = displayPmtilesFactorPrefix(prefixes[i]);
-        out += label.empty() ? "<default>" : label;
-    }
-    return out;
-}
-
 PmtilesPointSchemaPlan buildPmtilesPointSchemaPlan(
     const pm_vector::FeatureTableSchema& schema,
     const PmtilesCdeOptions& options) {
@@ -226,13 +165,15 @@ PmtilesPointSchemaPlan buildPmtilesPointSchemaPlan(
     std::map<std::string, std::map<uint32_t, PairCols>> grouped;
     for (size_t i = 0; i < schema.columns.size(); ++i) {
         const auto& col = schema.columns[i];
-        if (col.name == options.featureField) {
+        if (col.name == options.featureField || (options.featureField.empty() &&
+            (col.name == "gene" || (col.name == "feature" && plan.featureCol >= schema.columns.size())))) {
             plan.featureCol = i;
         }
-        if (col.name == options.countField) {
+        if (col.name == options.countField || (options.countField.empty() &&
+            (col.name == "count" || (col.name == "ct" && plan.countCol >= schema.columns.size())))) {
             plan.countCol = i;
         }
-        const PmtilesParsedKPCol parsed = parsePmtilesKpCol(col.name);
+        const auto parsed = parseFactorTsvColumnName(col.name);
         if (!parsed.ok) {
             continue;
         }
@@ -258,59 +199,28 @@ PmtilesPointSchemaPlan buildPmtilesPointSchemaPlan(
     }
     std::vector<std::string> validPrefixes;
     for (const auto& prefix : prefixOrder) {
-        const auto& pairs = grouped[prefix];
-        if (pairs.empty()) {
-            continue;
-        }
-        uint32_t nPairs = 0;
-        for (uint32_t idx = 1; ; ++idx) {
-            auto it = pairs.find(idx);
-            if (it == pairs.end()) {
-                break;
-            }
-            if (it->second.k == std::numeric_limits<size_t>::max() ||
-                it->second.p == std::numeric_limits<size_t>::max()) {
-                return PmtilesPointSchemaPlan{};
-            }
-            nPairs++;
-        }
-        if (nPairs > 0) {
-            validPrefixes.push_back(prefix);
-        }
+        const auto& pairs = grouped.at(prefix);
+        if (std::any_of(pairs.begin(), pairs.end(), [&](const auto& pair) {
+            return pair.second.k < schema.columns.size();
+        })) validPrefixes.push_back(prefix);
     }
     if (validPrefixes.empty()) {
         return plan;
     }
 
-    std::string selectedPrefix;
-    const std::string requestedPrefix = normalizePmtilesFactorPrefix(options.factorPrefix);
-    if (!requestedPrefix.empty()) {
-        for (const auto& prefix : validPrefixes) {
-            if (displayPmtilesFactorPrefix(prefix) == requestedPrefix) {
-                selectedPrefix = prefix;
-                break;
-            }
-        }
-        if (selectedPrefix.empty()) {
-            error("%s: PMTiles factor prefix '%s' was not found. Available prefixes: %s",
-                  __func__, requestedPrefix.c_str(),
-                  joinPmtilesFactorPrefixes(validPrefixes).c_str());
-        }
-    } else if (validPrefixes.size() == 1) {
-        selectedPrefix = validPrefixes.front();
-    } else {
-        error("%s: PMTiles input contains multiple factor prefix groups; specify --pmtiles-factor-prefix. Available prefixes: %s",
-              __func__, joinPmtilesFactorPrefixes(validPrefixes).c_str());
-    }
-
-    const auto& selected = grouped[selectedPrefix];
-    for (uint32_t idx = 1; ; ++idx) {
-        auto it = selected.find(idx);
-        if (it == selected.end()) {
-            break;
-        }
-        plan.kCols.push_back(it->second.k);
-        plan.pCols.push_back(it->second.p);
+    std::set<std::string> normalized;
+    for (const auto& prefix : validPrefixes) normalized.insert(pm_scan::normalize_factor_prefix(prefix));
+    const auto model = pm_scan::resolve_factor_prefix(normalized,
+        pm_scan::normalize_factor_prefix(options.factorPrefix));
+    const auto selectedPrefix = std::find_if(validPrefixes.begin(), validPrefixes.end(), [&](const auto& prefix) {
+        return pm_scan::normalize_factor_prefix(prefix) == model;
+    });
+    const auto& selected = grouped.at(*selectedPrefix);
+    for (const auto& [rank, columns] : selected) {
+        if (columns.k >= schema.columns.size()) continue;
+        plan.kCols.push_back(columns.k);
+        plan.pCols.push_back(columns.p);
+        plan.ranks.push_back(rank);
     }
     plan.ok = !plan.kCols.empty();
     return plan;
@@ -320,107 +230,21 @@ PmtilesCdeColumnSelection selectPmtilesCdeColumns(
     const pm_vector::FeatureTableSchema& schema,
     const PmtilesCdeOptions& options) {
     PmtilesCdeColumnSelection out;
+    if (!options.layer.empty() && schema.layerName != options.layer) return out;
+    out.layer = schema.layerName;
     const PmtilesPointSchemaPlan plan = buildPmtilesPointSchemaPlan(schema, options);
     if (!plan.ok) {
         return out;
     }
+    out.prefix = parseFactorTsvColumnName(schema.columns[plan.kCols.front()].name).prefix;
     out.includeColumns.push_back(schema.columns[plan.featureCol].name);
     out.includeColumns.push_back(schema.columns[plan.countCol].name);
     for (size_t i = 0; i < plan.kCols.size(); ++i) {
         out.includeColumns.push_back(schema.columns[plan.kCols[i]].name);
-        out.includeColumns.push_back(schema.columns[plan.pCols[i]].name);
+        if (plan.pCols[i] < schema.columns.size()) out.includeColumns.push_back(schema.columns[plan.pCols[i]].name);
     }
     out.ok = true;
     return out;
-}
-
-struct PmtilesFactorModelInfo {
-    std::string prefix;
-    int32_t K = 0;
-};
-
-std::vector<PmtilesFactorModelInfo> parsePmtilesFactorModels(const nlohmann::json& metadata) {
-    std::vector<PmtilesFactorModelInfo> out;
-    if (!metadata.is_object()) {
-        return out;
-    }
-    auto it = metadata.find(pm_vector::PUNKST_FACTOR_MODELS_METADATA_KEY);
-    if (it != metadata.end() && it->is_array()) {
-        for (const auto& item : *it) {
-            if (!item.is_object() || !item.contains("K")) {
-                continue;
-            }
-            int32_t k = 0;
-            if (item["K"].is_number_integer()) {
-                k = item["K"].get<int32_t>();
-            } else if (item["K"].is_number_unsigned()) {
-                const uint64_t v = item["K"].get<uint64_t>();
-                if (v <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-                    k = static_cast<int32_t>(v);
-                }
-            }
-            if (k <= 0) {
-                continue;
-            }
-            PmtilesFactorModelInfo model;
-            model.K = k;
-            if (item.contains("prefix") && item["prefix"].is_string()) {
-                model.prefix = item["prefix"].get<std::string>();
-            }
-            out.push_back(std::move(model));
-        }
-    }
-    if (out.empty() && metadata.contains("K")) {
-        int32_t k = 0;
-        if (metadata["K"].is_number_integer()) {
-            k = metadata["K"].get<int32_t>();
-        } else if (metadata["K"].is_number_unsigned()) {
-            const uint64_t v = metadata["K"].get<uint64_t>();
-            if (v <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-                k = static_cast<int32_t>(v);
-            }
-        }
-        if (k > 0) {
-            out.push_back(PmtilesFactorModelInfo{"", k});
-        }
-    }
-    return out;
-}
-
-int32_t selectPmtilesFactorModelK(
-    const std::vector<PmtilesFactorModelInfo>& models,
-    const PmtilesCdeOptions& options,
-    const std::string& context) {
-    if (models.empty()) {
-        return 0;
-    }
-    const std::string requestedPrefix = normalizePmtilesFactorPrefix(options.factorPrefix);
-    if (!requestedPrefix.empty()) {
-        for (const auto& model : models) {
-            if (displayPmtilesFactorPrefix(model.prefix) == requestedPrefix) {
-                return model.K;
-            }
-        }
-        std::vector<std::string> prefixes;
-        prefixes.reserve(models.size());
-        for (const auto& model : models) {
-            prefixes.push_back(model.prefix);
-        }
-        error("%s: PMTiles factor prefix '%s' was not found in factor metadata for %s. Available prefixes: %s",
-              __func__, requestedPrefix.c_str(), context.c_str(),
-              joinPmtilesFactorPrefixes(prefixes).c_str());
-    }
-    if (models.size() == 1) {
-        return models.front().K;
-    }
-    std::vector<std::string> prefixes;
-    prefixes.reserve(models.size());
-    for (const auto& model : models) {
-        prefixes.push_back(model.prefix);
-    }
-    error("%s: PMTiles factor metadata contains multiple factor models for %s; specify --pmtiles-factor-prefix. Available prefixes: %s",
-          __func__, context.c_str(), joinPmtilesFactorPrefixes(prefixes).c_str());
-    return 0;
 }
 
 std::vector<pm_vector::DecodedPointTile> decodePointLayers(const std::string& rawTile, bool useMvt) {
@@ -444,14 +268,21 @@ std::vector<pm_vector::DecodedPointTile> decodePointLayers(const std::string& ra
 std::vector<pm_vector::DecodedPointTile> decodePointLayersSelect(
     const std::string& rawTile,
     bool useMvt,
-    const std::vector<std::string>& includeColumns) {
+    const std::vector<std::string>& includeColumns, const PmtilesCdeOptions& options) {
+    const auto prefix = pm_scan::normalize_factor_prefix(options.factorPrefix);
+    const auto includeProperty = [&](const std::string& field) {
+        const auto column = parseFactorTsvColumnName(field);
+        if (column.ok) return prefix.empty() || pm_scan::normalize_factor_prefix(column.prefix) == prefix;
+        return (options.featureField.empty() && (field == "feature" || field == "gene")) ||
+               (options.countField.empty() && (field == "count" || field == "ct"));
+    };
     std::vector<pm_vector::DecodedPointTile> out;
     const std::vector<std::string> layers = splitVectorTopLevelLayers(rawTile, useMvt);
     for (const auto& layer : layers) {
         try {
             pm_vector::DecodedPointTile decoded = useMvt
-                ? mvt_pmtiles::decode_point_tile_select(layer, includeColumns)
-                : mlt_pmtiles::decode_point_tile_select(layer, includeColumns);
+                ? mvt_pmtiles::decode_point_tile_select(layer, includeColumns, includeProperty)
+                : mlt_pmtiles::decode_point_tile_select(layer, includeColumns, includeProperty);
             if (decoded.tile.size() > 0) {
                 out.push_back(std::move(decoded));
             }
@@ -463,9 +294,8 @@ std::vector<pm_vector::DecodedPointTile> decodePointLayersSelect(
 }
 
 PmtilesCdeColumnSelection inspectPmtilesCdeColumns(
-    const pm_core::LoadedPmtilesArchive& archive,
-    bool useMvt,
-    uint8_t zoom,
+    pm_scan::Archive& archive,
+    const std::vector<pm_scan::Tile>& entries, bool useMvt,
     const PmtilesCdeOptions& options) {
     pm_vector::FeatureTableSchema metadataSchema;
     pm_vector::VectorGeometryType geometryType = pm_vector::VectorGeometryType::Point;
@@ -476,21 +306,16 @@ PmtilesCdeColumnSelection inspectPmtilesCdeColumns(
             return selected;
         }
     }
-    for (const auto& entry : archive.entries) {
-        if (entry.z != zoom) {
-            continue;
-        }
-        const std::string rawTile =
-            pm_core::read_pmtiles_tile_payload(*archive.reader, archive.header, entry);
-        const auto decodedLayers = decodePointLayers(rawTile, useMvt);
-        for (const auto& decoded : decodedLayers) {
-            PmtilesCdeColumnSelection selected = selectPmtilesCdeColumns(decoded.schema, options);
-            if (selected.ok) {
-                return selected;
+    PmtilesCdeColumnSelection selected;
+    for (size_t i = 0; i < entries.size() && !selected.ok;) {
+        i = archive.payload_batch(entries, i, [&](const auto&, const std::string& raw) {
+            for (const auto& decoded : decodePointLayers(raw, useMvt)) {
+                selected = selectPmtilesCdeColumns(decoded.schema, options);
+                if (selected.ok) break;
             }
-        }
+        }, [&] { return selected.ok; });
     }
-    return PmtilesCdeColumnSelection{};
+    return selected;
 }
 
 double pmtilesCoordScale(const nlohmann::json& metadata) {
@@ -501,22 +326,13 @@ double pmtilesCoordScale(const nlohmann::json& metadata) {
         error("%s: PMTiles metadata coord_scale must be numeric", __func__);
     }
     const double coordScale = metadata["coord_scale"].get<double>();
-    if (!(coordScale > 0.0)) {
+    if (!(coordScale > 0.0) || !std::isfinite(coordScale)) {
         error("%s: PMTiles metadata coord_scale must be positive", __func__);
     }
     return coordScale;
 }
 
-Rectangle<float> pmtilesEntryRect(const pmtiles::entry_zxy& entry, double coordScale) {
-    double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
-    pm_core::tilecoord_to_epsg3857(entry.x, entry.y, 0.0, 0.0, entry.z, x0, y0);
-    pm_core::tilecoord_to_epsg3857(entry.x, entry.y, 256.0, 256.0, entry.z, x1, y1);
-    return Rectangle<float>(
-        static_cast<float>(std::min(x0, x1) / coordScale),
-        static_cast<float>(std::min(y0, y1) / coordScale),
-        static_cast<float>(std::max(x0, x1) / coordScale),
-        static_cast<float>(std::max(y0, y1) / coordScale));
-}
+
 
 void accumulateConfusionFromKp(const std::vector<int32_t>& ks,
                                const std::vector<float>& ps,
@@ -533,6 +349,18 @@ void accumulateConfusionFromKp(const std::vector<int32_t>& ks,
     if (residual > 0.0) {
         residualAccum += residual * residual;
     }
+}
+
+void addAnnotatedCdePoint(std::unordered_map<int32_t, TileOperator::Slice>& slices,
+    const std::pair<int32_t, int32_t>& cell, int32_t feature, double count,
+    const std::vector<int32_t>& ids, const std::vector<float>& probabilities, int32_t unionKey,
+    double minProb, Eigen::MatrixXd* confusion, double* residual) {
+    if (confusion && residual) accumulateConfusionFromKp(ids, probabilities, count, *confusion, *residual);
+    for (size_t rank = 0; rank < ids.size(); ++rank) {
+        if (probabilities[rank] >= minProb)
+            slices[ids[rank]][cell].add(feature, count * probabilities[rank]);
+    }
+    if (unionKey != 0) slices[unionKey][cell].add(feature, count);
 }
 
 bool isRemotePmtilesPath(const std::string& path) {
@@ -552,44 +380,56 @@ std::string dirnameOfPath(const std::string& path) {
     return path.substr(0, pos);
 }
 
-bool readGenesBinCountsFeatures(const std::string& pmtilesPath,
-                                const PmtilesCdeOptions& options,
-                                std::vector<std::string>& features) {
-    if (options.featureField != "gene" || isRemotePmtilesPath(pmtilesPath)) {
-        return false;
+pm_scan::Archive& cdeArchive(const std::string& path, const PmtilesCdeOptions& options) {
+    auto& archive = options.archives[path];
+    if (!archive) {
+        archive = std::make_shared<pm_scan::Archive>(path);
+        archive->cache_tiles(8 * 1024 * 1024);
     }
-    const std::string sidecar = dirnameOfPath(pmtilesPath) + "/genes_bin_counts.json";
-    std::ifstream in(sidecar);
-    if (!in.is_open()) {
-        return false;
+    return *archive;
+}
+
+std::optional<std::string> readFeatureSource(const std::string& path) {
+    const bool remote = isRemotePmtilesPath(path);
+    if (!remote && !std::filesystem::exists(path)) return {};
+    auto reader = flexio::FlexReaderFactory::create_reader(path);
+    if (!reader) {
+        if (remote && flexio::last_http_status() == 404) return {};
+        error("Cannot open feature list %s: %s", path.c_str(), flexio::last_error().c_str());
     }
-    nlohmann::json data;
-    try {
-        in >> data;
-    } catch (const std::exception& ex) {
-        error("%s: failed to parse %s: %s", __func__, sidecar.c_str(), ex.what());
-    }
-    if (!data.is_array()) {
-        error("%s: expected JSON array in %s", __func__, sidecar.c_str());
-    }
+    const auto size = reader->size_hint();
+    if (!size || size > 32 * 1024 * 1024) error("Invalid feature list size: %s", path.c_str());
+    std::string contents;
+    if (!reader->read_at(0, size, contents)) error("Cannot read feature list %s: %s",
+        path.c_str(), flexio::last_error().c_str());
+    return contents;
+}
+
+std::vector<std::string> parseFeatureSource(const std::string& path, const std::string& contents, bool jsonList) {
+    std::vector<std::string> features;
     std::unordered_set<std::string> seen;
-    for (const auto& row : data) {
-        if (!row.is_object() || !row.contains("gene") || !row["gene"].is_string()) {
-            error("%s: each row in %s must contain a string gene field", __func__, sidecar.c_str());
+    const auto append = [&](const std::string& gene) {
+        if (!gene.empty() && seen.insert(gene).second) features.push_back(gene);
+    };
+    if (jsonList || contents.find_first_not_of(" \r\t\n") == contents.find('[')) {
+        const auto data = nlohmann::json::parse(contents, nullptr, false);
+        if (!data.is_array()) error("Expected a gene manifest array in %s", path.c_str());
+        for (const auto& row : data) {
+            if (!row.is_object() || !row.contains("gene") || !row["gene"].is_string()) {
+                error("Each row in %s must contain a string gene field", path.c_str());
+            }
+            append(row["gene"].get<std::string>());
         }
-        const std::string gene = row["gene"].get<std::string>();
-        if (gene.empty()) {
-            continue;
-        }
-        if (seen.insert(gene).second) {
-            features.push_back(gene);
+    } else {
+        std::istringstream input(contents);
+        for (std::string line; std::getline(input, line);) {
+            std::istringstream fields(line);
+            std::string name;
+            if (fields >> name && name.front() != '#') append(name);
         }
     }
-    if (!features.empty()) {
-        notice("Loaded %zu PMTiles features from %s", features.size(), sidecar.c_str());
-        return true;
-    }
-    return false;
+    if (features.empty()) error("No features in %s", path.c_str());
+    return features;
 }
 
 } // namespace
@@ -783,13 +623,10 @@ std::unordered_map<int32_t, TileOperator::Slice> aggOneFeatureTileRegion(
 
 PmtilesCdeMetadata scanPmtilesCdeMetadata(const std::string& pmtilesPath,
                                           const PmtilesCdeOptions& options) {
-    const pm_core::LoadedPmtilesArchive archive = pm_core::load_pmtiles_archive(pmtilesPath);
+    auto& archive = cdeArchive(pmtilesPath, options);
     const bool useMvt = archive.header.tile_type == pmtiles::TILETYPE_MVT;
     if (archive.header.tile_type != pmtiles::TILETYPE_MLT && !useMvt) {
         error("%s: expected MLT or MVT PMTiles input: %s", __func__, pmtilesPath.c_str());
-    }
-    if (archive.entries.empty()) {
-        error("%s: PMTiles archive has no tile entries: %s", __func__, pmtilesPath.c_str());
     }
     if (archive.metadata.contains("coordinate_mode")) {
         const std::string mode = archive.metadata["coordinate_mode"].get<std::string>();
@@ -801,27 +638,25 @@ PmtilesCdeMetadata scanPmtilesCdeMetadata(const std::string& pmtilesPath,
         error("%s: --pmtiles-zoom must be -1 or in [0, 31]", __func__);
     }
     const uint8_t zoom = options.zoom >= 0 ? static_cast<uint8_t>(options.zoom) : archive.header.max_zoom;
-    const PmtilesCdeColumnSelection columns = inspectPmtilesCdeColumns(archive, useMvt, zoom, options);
-    if (!columns.ok) {
-        error("%s: PMTiles archive has no point layer with feature/count and selected K/P columns: %s",
-              __func__, pmtilesPath.c_str());
-    }
-    bool sawZoom = false;
+    const bool includeUpperEdge = archive.rounds_home_points_to_edge();
+    auto entries = archive.tiles(zoom, pm_scan::Archive::world_tiles(zoom));
+    pm_scan::Archive::sort_payloads(entries);
+    const auto columns = inspectPmtilesCdeColumns(archive, entries, useMvt, options);
+    if (!columns.ok) error("PMTiles has no point layer with the requested feature, count and factor fields");
     PmtilesCdeMetadata out;
     std::unordered_set<std::string> seenFeatures;
     int32_t maxFactor = -1;
-    for (const auto& entry : archive.entries) {
-        if (entry.z != zoom) {
-            continue;
-        }
-        sawZoom = true;
-        const std::string rawTile =
-            pm_core::read_pmtiles_tile_payload(*archive.reader, archive.header, entry);
-        const auto decodedLayers = decodePointLayersSelect(rawTile, useMvt, columns.includeColumns);
+    archive.payloads(entries, [&](const auto&, const std::string& rawTile) {
+        const auto decodedLayers = decodePointLayersSelect(rawTile, useMvt, columns.includeColumns, options);
         for (const auto& decoded : decodedLayers) {
+            if (!options.layer.empty() && decoded.schema.layerName != options.layer) continue;
             const PmtilesPointSchemaPlan plan = buildPmtilesPointSchemaPlan(decoded.schema, options);
-            if (!plan.ok) {
-                continue;
+            if (!plan.ok) continue;
+            if (!columns.layer.empty() && columns.layer != decoded.schema.layerName) {
+                error("Multiple PMTiles point layers; select one with --pmtiles-layer");
+            }
+            if (parseFactorTsvColumnName(decoded.schema.columns[plan.kCols.front()].name).prefix != columns.prefix) {
+                error("Multiple PMTiles factor groups across tiles; specify --pmtiles-factor-prefix");
             }
             for (size_t row = 0; row < decoded.tile.size(); ++row) {
                 const auto& featureSchema = decoded.schema.columns[plan.featureCol];
@@ -837,30 +672,32 @@ PmtilesCdeMetadata scanPmtilesCdeMetadata(const std::string& pmtilesPath,
                     continue;
                 }
                 const std::string feature = stringValueAt(featureCol, row);
-                if (feature.empty()) {
-                    continue;
-                }
+                if (feature.empty() || !pm_scan::home_point(decoded.schema.extent,
+                    {decoded.tile.localX[row], decoded.tile.localY[row]}, includeUpperEdge)) continue;
                 bool hasProb = false;
                 for (size_t j = 0; j < plan.kCols.size(); ++j) {
                     const size_t kIdx = plan.kCols[j];
                     const size_t pIdx = plan.pCols[j];
                     const auto& kSchema = decoded.schema.columns[kIdx];
-                    const auto& pSchema = decoded.schema.columns[pIdx];
                     const auto& kCol = decoded.tile.columns[kIdx];
-                    const auto& pCol = decoded.tile.columns[pIdx];
                     if (!valuePresent(kSchema, kCol, row)) {
                         continue;
                     }
-                    double p = 0.0;
-                    if (valuePresent(pSchema, pCol, row)) {
-                        p = numericValueAt(pSchema, pCol, row);
-                    } else if (j == 0) {
-                        p = 1.0;
+                    double p = plan.ranks[j] == 1 ? 1.0 : 0.0;
+                    if (pIdx < decoded.schema.columns.size()) {
+                        const auto& pSchema = decoded.schema.columns[pIdx];
+                        const auto& pCol = decoded.tile.columns[pIdx];
+                        if (valuePresent(pSchema, pCol, row)) p = numericValueAt(pSchema, pCol, row);
                     }
                     if (!(p > 0.0) || !std::isfinite(p)) {
                         continue;
                     }
-                    const int32_t k = static_cast<int32_t>(numericValueAt(kSchema, kCol, row));
+                    const double factor = numericValueAt(kSchema, kCol, row);
+                    if (factor < 0) continue;
+                    if (!std::isfinite(factor) || factor >= INT32_MAX || factor != std::floor(factor)) {
+                        error("Invalid PMTiles factor ID");
+                    }
+                    const auto k = static_cast<int32_t>(factor);
                     if (k < 0) {
                         continue;
                     }
@@ -876,11 +713,7 @@ PmtilesCdeMetadata scanPmtilesCdeMetadata(const std::string& pmtilesPath,
                 out.nRecords++;
             }
         }
-    }
-    if (!sawZoom) {
-        error("%s: PMTiles archive %s has no entries at zoom %u",
-              __func__, pmtilesPath.c_str(), static_cast<unsigned>(zoom));
-    }
+    });
     if (out.nRecords == 0) {
         error("%s: no valid annotated point records found in PMTiles archive %s",
               __func__, pmtilesPath.c_str());
@@ -891,24 +724,42 @@ PmtilesCdeMetadata scanPmtilesCdeMetadata(const std::string& pmtilesPath,
 
 int32_t inferPmtilesCdeFactorCount(const std::string& pmtilesPath,
                                    const PmtilesCdeOptions& options) {
-    const pm_core::LoadedPmtilesArchive archive = pm_core::load_pmtiles_archive(pmtilesPath);
+    auto& archive = cdeArchive(pmtilesPath, options);
     if (archive.header.tile_type != pmtiles::TILETYPE_MLT &&
         archive.header.tile_type != pmtiles::TILETYPE_MVT) {
         error("%s: expected MLT or MVT PMTiles input: %s", __func__, pmtilesPath.c_str());
     }
-    const std::vector<PmtilesFactorModelInfo> models = parsePmtilesFactorModels(archive.metadata);
-    return selectPmtilesFactorModelK(models, options, pmtilesPath);
+    const auto models = pm_scan::factor_model_sizes(archive.metadata);
+    if (models.empty()) return 0;
+    std::set<std::string> names;
+    for (const auto& [name, count] : models) names.insert(name);
+    if (models.size() == 1 && names.count("") && !archive.metadata.contains(pm_vector::PUNKST_FACTOR_MODELS_METADATA_KEY)) {
+        return models.begin()->second;
+    }
+    return models.at(pm_scan::resolve_factor_prefix(names, pm_scan::normalize_factor_prefix(options.factorPrefix)));
+}
+
+std::vector<std::string> loadCdeFeatureList(const std::string& path) {
+    const auto contents = readFeatureSource(path);
+    if (!contents) error("Feature list not found: %s", path.c_str());
+    return parseFeatureSource(path, *contents, false);
 }
 
 std::vector<std::string> loadPmtilesCdeFeatures(
     const std::string& pmtilesPath,
     const PmtilesCdeOptions& options) {
-    std::vector<std::string> features;
-    if (readGenesBinCountsFeatures(pmtilesPath, options, features)) {
-        return features;
+    const auto found = options.featureLists.find(pmtilesPath);
+    if (found != options.featureLists.end()) return found->second;
+    if (options.featureField == "gene" || options.featureField.empty()) {
+        const auto path = dirnameOfPath(pmtilesPath) + "/genes_bin_counts.json";
+        const auto contents = readFeatureSource(path);
+        if (contents) {
+            return options.featureLists.emplace(pmtilesPath, parseFeatureSource(path, *contents, true)).first->second;
+        }
     }
-    PmtilesCdeMetadata metadata = scanPmtilesCdeMetadata(pmtilesPath, options);
-    return metadata.features;
+    if (!options.scanFeatures) error("No PMTiles feature manifest for %s; supply --features or --scan-pmtiles-features",
+        pmtilesPath.c_str());
+    return options.featureLists.emplace(pmtilesPath, scanPmtilesCdeMetadata(pmtilesPath, options).features).first->second;
 }
 
 std::vector<std::unordered_map<int32_t, TileOperator::Slice>> aggOnePmtilesCdeMultiRegion(
@@ -924,7 +775,7 @@ std::vector<std::unordered_map<int32_t, TileOperator::Slice>> aggOnePmtilesCdeMu
     if (confusions.size() != regions.size() || residualAccums.size() != regions.size()) {
         error("%s: region/confusion/residual vector size mismatch", __func__);
     }
-    const pm_core::LoadedPmtilesArchive archive = pm_core::load_pmtiles_archive(pmtilesPath);
+    auto& archive = cdeArchive(pmtilesPath, options);
     const bool useMvt = archive.header.tile_type == pmtiles::TILETYPE_MVT;
     if (archive.header.tile_type != pmtiles::TILETYPE_MLT && !useMvt) {
         error("%s: expected MLT or MVT PMTiles input: %s", __func__, pmtilesPath.c_str());
@@ -940,40 +791,25 @@ std::vector<std::unordered_map<int32_t, TileOperator::Slice>> aggOnePmtilesCdeMu
     }
     const uint8_t zoom = options.zoom >= 0 ? static_cast<uint8_t>(options.zoom) : archive.header.max_zoom;
     const double coordScale = pmtilesCoordScale(archive.metadata);
-    const PmtilesCdeColumnSelection columns = inspectPmtilesCdeColumns(archive, useMvt, zoom, options);
-    if (!columns.ok) {
-        error("%s: PMTiles archive has no point layer with feature/count and selected K/P columns: %s",
-              __func__, pmtilesPath.c_str());
-    }
-    std::vector<pmtiles::entry_zxy> candidateEntries;
-    bool sawZoom = false;
-    for (const auto& entry : archive.entries) {
-        if (entry.z != zoom) {
-            continue;
-        }
-        sawZoom = true;
-        bool intersectsRegion = regions.empty();
-        for (const PreparedRegionMask2D* region : regions) {
-            if (region == nullptr) {
-                intersectsRegion = true;
-                break;
+    if (!archive.has_zoom(zoom)) error("Requested PMTiles zoom is unavailable");
+    pm_scan::Frame frame{false, coordScale, 1};
+    std::vector<pm_scan::Tile> candidateEntries;
+    std::set<std::pair<uint32_t, uint32_t>> seen;
+    if (regions.empty() || std::find(regions.begin(), regions.end(), nullptr) != regions.end()) {
+        candidateEntries = archive.tiles(zoom, pm_scan::Archive::world_tiles(zoom));
+    } else {
+        for (const auto* region : regions) {
+            const auto& b = region->bbox_f;
+            const auto box = frame.tiles({b.xmin, b.ymin, b.xmax, b.ymax}, zoom, 0, 0,
+                archive.rounds_home_points_to_edge());
+            for (const auto& tile : archive.tiles(zoom, box)) {
+                if (seen.emplace(tile.x, tile.y).second) candidateEntries.push_back(tile);
             }
-            const Rectangle<float> rect = pmtilesEntryRect(entry, coordScale);
-            if (rect.intersect(region->bbox_f) == 0) {
-                continue;
-            }
-            intersectsRegion = true;
-            break;
         }
-        if (!intersectsRegion) {
-            continue;
-        }
-        candidateEntries.push_back(entry);
     }
-    if (!sawZoom) {
-        error("%s: PMTiles archive %s has no entries at zoom %u",
-              __func__, pmtilesPath.c_str(), static_cast<unsigned>(zoom));
-    }
+    pm_scan::Archive::sort_payloads(candidateEntries);
+    auto columns = inspectPmtilesCdeColumns(archive, candidateEntries, useMvt, options);
+    if (!columns.ok && !candidateEntries.empty()) error("PMTiles has no point layer with the requested feature, count and factor fields");
 
     struct PmtilesAggLocal {
         std::vector<std::unordered_map<int32_t, TileOperator::Slice>> tileAggs;
@@ -998,44 +834,31 @@ std::vector<std::unordered_map<int32_t, TileOperator::Slice>> aggOnePmtilesCdeMu
     tbb::enumerable_thread_specific<PmtilesAggLocal> tls([&] {
         return PmtilesAggLocal(regions.size(), union_key, union_key, needConfusion);
     });
-    tbb::enumerable_thread_specific<std::unique_ptr<flexio::FlexReader>> readers([&] {
-        if (!flexio::is_remote_uri(pmtilesPath)) {
-            return std::unique_ptr<flexio::FlexReader>();
-        }
-        return flexio::FlexReaderFactory::create_reader(pmtilesPath);
-    });
-    const auto processEntry = [&](const pmtiles::entry_zxy& entry, PmtilesAggLocal& local) {
-        flexio::FlexReader* reader = archive.reader.get();
-        if (flexio::is_remote_uri(pmtilesPath)) {
-            std::unique_ptr<flexio::FlexReader>& localReader = readers.local();
-            if (localReader == nullptr || !localReader->is_open()) {
-                localReader = flexio::FlexReaderFactory::create_reader(pmtilesPath);
-            }
-            if (localReader == nullptr || !localReader->is_open()) {
-                error("%s: cannot open PMTiles source %s: %s", __func__, pmtilesPath.c_str(),
-                    flexio::last_error().c_str());
-            }
-            reader = localReader.get();
-        }
-        const std::string rawTile = pm_core::read_pmtiles_tile_payload(*reader, archive.header, entry);
-        const auto decodedLayers = decodePointLayersSelect(rawTile, useMvt, columns.includeColumns);
+    const bool includeUpperEdge = archive.rounds_home_points_to_edge();
+    const auto processEntry = [&](const pmtiles::entry_zxy& entry, const std::string& rawTile, PmtilesAggLocal& local) {
+        const auto decodedLayers = decodePointLayersSelect(rawTile, useMvt, columns.includeColumns, options);
         for (const auto& decoded : decodedLayers) {
+            if (!options.layer.empty() && decoded.schema.layerName != options.layer) continue;
             const PmtilesPointSchemaPlan plan = buildPmtilesPointSchemaPlan(decoded.schema, options);
-            if (!plan.ok) {
-                continue;
+            if (!plan.ok) continue;
+            if (!columns.layer.empty() && columns.layer != decoded.schema.layerName) {
+                error("Multiple PMTiles point layers; select one with --pmtiles-layer");
             }
-            const double localScale = decoded.schema.extent > 0
-                ? 256.0 / static_cast<double>(decoded.schema.extent) : 1.0;
+            if (parseFactorTsvColumnName(decoded.schema.columns[plan.kCols.front()].name).prefix != columns.prefix) {
+                error("Multiple PMTiles factor groups across tiles; specify --pmtiles-factor-prefix");
+            }
+            const auto extent = decoded.schema.extent > 0 ? decoded.schema.extent : 256;
+            std::vector<size_t> matchedRegions;
+            matchedRegions.reserve(regions.size());
+            std::vector<int32_t> ks;
+            std::vector<float> ps;
+            ks.reserve(plan.kCols.size());
+            ps.reserve(plan.pCols.size());
             for (size_t row = 0; row < decoded.tile.size(); ++row) {
-                double scaledX = 0.0, scaledY = 0.0;
-                pm_core::tilecoord_to_epsg3857(entry.x, entry.y,
-                    static_cast<double>(decoded.tile.localX[row]) * localScale,
-                    static_cast<double>(decoded.tile.localY[row]) * localScale,
-                    entry.z, scaledX, scaledY);
-                const double x = scaledX / coordScale;
-                const double y = scaledY / coordScale;
-                std::vector<size_t> matchedRegions;
-                matchedRegions.reserve(regions.size());
+                const pm_vector::LocalPoint point{decoded.tile.localX[row], decoded.tile.localY[row]};
+                if (!pm_scan::home_point(extent, point, includeUpperEdge)) continue;
+                const auto [x, y] = frame.decode(entry, extent, point);
+                matchedRegions.clear();
                 for (size_t ri = 0; ri < regions.size(); ++ri) {
                     const PreparedRegionMask2D* region = regions[ri];
                     if (region == nullptr ||
@@ -1063,33 +886,32 @@ std::vector<std::unordered_map<int32_t, TileOperator::Slice>> aggOnePmtilesCdeMu
                 if (!(count > 0.0) || !std::isfinite(count)) {
                     continue;
                 }
-                std::vector<int32_t> ks;
-                std::vector<float> ps;
-                ks.reserve(plan.kCols.size());
-                ps.reserve(plan.pCols.size());
+                ks.clear();
+                ps.clear();
                 for (size_t j = 0; j < plan.kCols.size(); ++j) {
                     const size_t kIdx = plan.kCols[j];
                     const size_t pIdx = plan.pCols[j];
                     const auto& kSchema = decoded.schema.columns[kIdx];
-                    const auto& pSchema = decoded.schema.columns[pIdx];
                     const auto& kCol = decoded.tile.columns[kIdx];
-                    const auto& pCol = decoded.tile.columns[pIdx];
                     if (!valuePresent(kSchema, kCol, row)) {
                         continue;
                     }
-                    double p = 0.0;
-                    if (valuePresent(pSchema, pCol, row)) {
-                        p = numericValueAt(pSchema, pCol, row);
-                    } else if (j == 0) {
-                        p = 1.0;
+                    double p = plan.ranks[j] == 1 ? 1.0 : 0.0;
+                    if (pIdx < decoded.schema.columns.size()) {
+                        const auto& pSchema = decoded.schema.columns[pIdx];
+                        const auto& pCol = decoded.tile.columns[pIdx];
+                        if (valuePresent(pSchema, pCol, row)) p = numericValueAt(pSchema, pCol, row);
                     }
                     if (!(p > 0.0) || !std::isfinite(p)) {
                         continue;
                     }
-                    const int32_t k = static_cast<int32_t>(numericValueAt(kSchema, kCol, row));
-                    if (k < 0 || k >= union_key) {
-                        continue;
+                    const double factor = numericValueAt(kSchema, kCol, row);
+                    if (factor < 0) continue;
+                    if (!std::isfinite(factor) || factor >= INT32_MAX || factor != std::floor(factor)) {
+                        error("Invalid PMTiles factor ID");
                     }
+                    const auto k = static_cast<int32_t>(factor);
+                    if (k >= union_key) error("PMTiles factor ID %d exceeds --K %d", k, union_key);
                     ks.push_back(k);
                     ps.push_back(static_cast<float>(p));
                 }
@@ -1100,45 +922,39 @@ std::vector<std::unordered_map<int32_t, TileOperator::Slice>> aggOnePmtilesCdeMu
                 const int32_t uy = static_cast<int32_t>(std::floor(y / gridSize));
                 const int32_t feature = featureIt->second;
                 for (size_t ri : matchedRegions) {
-                    auto& tileAgg = local.tileAggs[ri];
-                    auto& oneSlice0 = tileAgg.find(union_key)->second;
-                    if (needConfusion[ri]) {
-                        accumulateConfusionFromKp(ks, ps, count, local.confusions[ri], local.residuals[ri]);
-                    }
-                    for (size_t j = 0; j < ks.size(); ++j) {
-                        if (ps[j] < minProb) {
-                            continue;
-                        }
-                        auto aggIt = tileAgg.find(ks[j]);
-                        if (aggIt == tileAgg.end()) {
-                            aggIt = tileAgg.emplace(ks[j], TileOperator::Slice()).first;
-                        }
-                        aggIt->second[std::make_pair(ux, uy)].add(feature, count * ps[j]);
-                    }
-                    if (union_key != 0) {
-                        oneSlice0[std::make_pair(ux, uy)].add(feature, count);
-                    }
+                    addAnnotatedCdePoint(local.tileAggs[ri], {ux, uy}, feature, count, ks, ps, union_key,
+                        minProb, needConfusion[ri] ? &local.confusions[ri] : nullptr,
+                        needConfusion[ri] ? &local.residuals[ri] : nullptr);
                     local.nValid[ri]++;
                 }
             }
         }
     };
-    const size_t nTasks = candidateEntries.size();
-    if (options.threads > 1 && nTasks > 1) {
-        tbb::parallel_for(tbb::blocked_range<size_t>(0, nTasks),
-            [&](const tbb::blocked_range<size_t>& range) {
+    std::vector<size_t> nValid(regions.size(), 0);
+    for (size_t i = 0; i < candidateEntries.size();) {
+        if (options.threads <= 1) {
+            auto& local = tls.local();
+            i = archive.payload_batch(candidateEntries, i,
+                [&](const auto& tile, const auto& raw) { processEntry(tile, raw, local); });
+            continue;
+        }
+        std::vector<std::pair<pm_scan::Tile, std::string>> batch;
+        size_t decodedBytes = 0;
+        i = archive.payload_batch(candidateEntries, i, [&](const auto& tile, const auto& raw) {
+            decodedBytes += raw.size();
+            batch.emplace_back(tile, raw);
+        }, [&] { return decodedBytes >= pm_scan::decoded_batch_target; });
+        if (batch.size() > 1) {
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, batch.size()), [&](const auto& range) {
                 auto& local = tls.local();
-                for (size_t i = range.begin(); i != range.end(); ++i) {
-                    processEntry(candidateEntries[i], local);
-                }
+                for (size_t j = range.begin(); j != range.end(); ++j) processEntry(batch[j].first, batch[j].second, local);
             });
-    } else {
-        auto& local = tls.local();
-        for (const auto& entry : candidateEntries) {
-            processEntry(entry, local);
+        } else {
+            auto& local = tls.local();
+            for (const auto& item : batch) processEntry(item.first, item.second, local);
         }
     }
-    std::vector<size_t> nValid(regions.size(), 0);
+
     std::vector<std::unordered_map<int32_t, TileOperator::Slice>> out(regions.size());
     for (auto& agg : out) {
         agg.emplace(union_key, TileOperator::Slice());
@@ -1168,6 +984,48 @@ std::vector<std::unordered_map<int32_t, TileOperator::Slice>> aggOnePmtilesCdeMu
         }
     }
     return out;
+}
+
+std::vector<std::unordered_map<int32_t, TileOperator::Slice>> aggWeightedCde(
+    weighted_tiles::Reader& input, size_t model,
+    const std::unordered_map<std::string, int32_t>& featureIndex, double gridSize, double minProb,
+    const std::vector<const PreparedRegionMask2D*>& regions,
+    const std::vector<Eigen::MatrixXd*>& confusions, const std::vector<double*>& residuals) {
+    std::vector<pm_scan::Box> bounds;
+    if (std::find(regions.begin(), regions.end(), nullptr) == regions.end()) {
+        for (const auto* region : regions) {
+            const auto& box = region->bbox_f;
+            bounds.push_back({box.xmin, box.ymin, box.xmax, box.ymax});
+        }
+    }
+    input.select(bounds);
+    const int32_t k = input.models.at(model).count;
+    std::vector<std::unordered_map<int32_t, TileOperator::Slice>> result(regions.size());
+    for (auto& data : result) data.try_emplace(k);
+    pm_scan::Point point;
+    std::vector<int32_t> ids;
+    std::vector<float> probabilities;
+    while (input.next(point)) {
+        const auto feature = featureIndex.find(point.gene);
+        if (feature == featureIndex.end()) continue;
+        ids.clear(); probabilities.clear();
+        for (const auto& pair : point.factors[model]) {
+            if (pair.probability <= 0) continue;
+            ids.push_back(pair.id);
+            probabilities.push_back(static_cast<float>(pair.probability));
+        }
+        if (ids.empty()) continue;
+        for (size_t j = 0; j < regions.size(); ++j) {
+            if (regions[j] && !regions[j]->containsPoint(static_cast<float>(point.x), static_cast<float>(point.y))) continue;
+            const double x = std::floor(point.x / gridSize), y = std::floor(point.y / gridSize);
+            if (x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX)
+                error("Weighted molecule conditional DE grid coordinate is out of range");
+            const auto cell = std::make_pair(static_cast<int32_t>(x), static_cast<int32_t>(y));
+            addAnnotatedCdePoint(result[j], cell, feature->second, point.count,
+                ids, probabilities, k, minProb, confusions[j], residuals[j]);
+        }
+    }
+    return result;
 }
 
 std::unordered_map<int32_t, TileOperator::Slice> aggOnePmtilesCde(

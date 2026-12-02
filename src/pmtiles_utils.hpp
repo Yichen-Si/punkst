@@ -12,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -64,7 +65,7 @@ struct LoadedPmtilesArchive {
 };
 
 std::string gzip_compress(const std::string& data, int level = -1);
-std::string gzip_decompress(const std::string& data);
+std::string gzip_decompress(std::string_view data);
 
 void epsg3857_to_wgs84(double x, double y, double& lon, double& lat);
 double epsg3857_scale_factor(uint8_t zoom);
