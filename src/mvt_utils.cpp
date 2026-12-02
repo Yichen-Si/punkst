@@ -705,9 +705,22 @@ void initialize_decoded_schema(const DecodedLayer& layer, FeatureTableSchema& sc
     const bool normalizeMixedProperties = !layer.exactValues.empty();
     std::vector<uint8_t> kinds;
     kinds.reserve(layer.values.size());
-    for (const auto& value : layer.values) {
+    for (size_t i = 0; i < layer.values.size(); ++i) {
+        const auto& value = layer.values[i];
         switch (value.type) {
-        case ScalarType::INT_32: kinds.push_back(Integer); break;
+        case ScalarType::INT_32: {
+            // intValue keeps 32 bits. An integer outside that range counts as text,
+            // so its column is exported as text with every digit.
+            bool wide = false;
+            if (normalizeMixedProperties) {
+                const auto& exact = layer.exactValues[i];
+                wide = exact.is_number_unsigned()
+                    ? exact.get<uint64_t>() > static_cast<uint64_t>(INT32_MAX)
+                    : exact.get<int64_t>() != value.intValue;
+            }
+            kinds.push_back(wide ? Text : Integer);
+            break;
+        }
         case ScalarType::FLOAT: kinds.push_back(Float); break;
         case ScalarType::BOOLEAN: kinds.push_back(Boolean); break;
         case ScalarType::STRING: {
