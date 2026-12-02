@@ -800,13 +800,17 @@ std::vector<int32_t> feature_value_indices(const DecodedLayer& layer,
 
 void append_decoded_properties(const DecodedLayer& layer,
     const std::vector<int32_t>& valueIdx,
-    std::vector<PropertyColumn>& columns) {
+    std::vector<PropertyColumn>& columns,
+    mvt_pmtiles::ExportNumericProperties* exportNumeric) {
     for (size_t c = 0; c < columns.size(); ++c) {
         auto& column = columns[c];
         const auto index = valueIdx[c];
         const auto* value = index >= 0 ? &layer.values[index] : nullptr;
         const bool present = value && (column.type == ScalarType::STRING || value->type != ScalarType::STRING);
         column.present.push_back(present);
+        if (exportNumeric && (column.type == ScalarType::FLOAT || layer.keys[c] == "z")) {
+            exportNumeric->indices[c].push_back(index);
+        }
         switch (column.type) {
         case ScalarType::INT_32:
             column.intValues.push_back(present ? value->intValue : 0);
@@ -955,11 +959,13 @@ std::string encode_polygon_tile_subset(const FeatureTableSchema& schema,
     return encode_polygon_tile_impl(schema, tile, &order, rowCount, stringDictionary);
 }
 
-DecodedPointTile decode_point_tile(const std::string& rawTile, bool normalizeMixedProperties) {
-    const auto layers = decode_layers(rawTile, normalizeMixedProperties);
+DecodedPointTile decode_point_tile(const std::string& rawTile, bool normalizeMixedProperties,
+    ExportNumericProperties* exportNumeric) {
+    auto layers = decode_layers(rawTile, normalizeMixedProperties || exportNumeric);
     const DecodedLayer& layer = require_single_layer(layers);
     DecodedPointTile out;
     initialize_decoded_schema(layer, out.schema, out.tile.columns);
+    if (exportNumeric) exportNumeric->indices.assign(layer.keys.size(), {});
     for (const auto& feature : layer.features) {
         if (feature.type != GEOM_POINT) {
             error("%s: expected point MVT feature, got type=%u", __func__, feature.type);
@@ -973,8 +979,9 @@ DecodedPointTile decode_point_tile(const std::string& rawTile, bool normalizeMix
         }
         out.tile.localX.push_back(points[0].first);
         out.tile.localY.push_back(points[0].second);
-        append_decoded_properties(layer, feature_value_indices(layer, feature), out.tile.columns);
+        append_decoded_properties(layer, feature_value_indices(layer, feature), out.tile.columns, exportNumeric);
     }
+    if (exportNumeric) exportNumeric->values = std::move(layers.front().exactValues);
     return out;
 }
 
@@ -1048,11 +1055,13 @@ DecodedPointTile decode_point_tile_select(
     return out;
 }
 
-DecodedPolygonTile decode_polygon_tile(const std::string& rawTile, bool normalizeMixedProperties) {
-    const auto layers = decode_layers(rawTile, normalizeMixedProperties);
+DecodedPolygonTile decode_polygon_tile(const std::string& rawTile, bool normalizeMixedProperties,
+    ExportNumericProperties* exportNumeric) {
+    auto layers = decode_layers(rawTile, normalizeMixedProperties || exportNumeric);
     const DecodedLayer& layer = require_single_layer(layers);
     DecodedPolygonTile out;
     initialize_decoded_schema(layer, out.schema, out.tile.columns);
+    if (exportNumeric) exportNumeric->indices.assign(layer.keys.size(), {});
     out.tile.ringOffsets.push_back(0);
     for (const auto& feature : layer.features) {
         if (feature.type != GEOM_POLYGON) {
@@ -1069,8 +1078,9 @@ DecodedPolygonTile decode_polygon_tile(const std::string& rawTile, bool normaliz
             out.tile.localY.push_back(pt.second);
         }
         out.tile.ringOffsets.push_back(static_cast<uint32_t>(out.tile.localX.size()));
-        append_decoded_properties(layer, feature_value_indices(layer, feature), out.tile.columns);
+        append_decoded_properties(layer, feature_value_indices(layer, feature), out.tile.columns, exportNumeric);
     }
+    if (exportNumeric) exportNumeric->values = std::move(layers.front().exactValues);
     return out;
 }
 

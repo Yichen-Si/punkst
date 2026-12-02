@@ -36,7 +36,7 @@ Requirements and behavior:
 - use `--zoom <z>` to export a specific PMTiles zoom level; the command errors if the archive has no tiles at that zoom
 - output columns are `x`, `y`, optional `z`, then the decoded PMTiles schema columns
 - missing `K` and `P` values are rendered as `-1` and `0`; other nullable fields are rendered as `NA`
-- for legacy MVT point and polygon TSV export, property types are resolved per tile. Integers mixed with floats are exported as numbers. In numeric or boolean columns, the strings `NA`, `nan`, `NaN`, `null`, and the empty string count as missing values. Columns with other text mixed with numbers retain both as text. An integer outside the signed 32-bit range (a 64-bit cell ID, for example) also makes its column text in that tile, so every digit is kept.
+- legacy MVT point and polygon TSV export resolves property types per tile. Integer values keep every decimal digit, including in columns that contain floats. Floating-point values in numeric columns are formatted from the stored precision using the selected output digits. In numeric or boolean columns, the strings `NA`, `nan`, `NaN`, `null`, and the empty string count as missing values. Columns containing other text or an integer outside the signed 32-bit range retain the original values as text.
 
 
 Region filters are supported in this mode:

@@ -44,12 +44,26 @@ std::string encode_polygon_tile_subset(const FeatureTableSchema& schema,
 void visit_features(const std::string& rawTile, const pm_vector::FeatureVisitor& visitor,
     const std::function<bool(const std::string&)>& includeProperty = {});
 
-DecodedPointTile decode_point_tile(const std::string& rawTile, bool normalizeMixedProperties = false);
+// Legacy export retains the original values of float columns and z for formatting and filtering.
+struct ExportNumericProperties {
+    std::vector<nlohmann::json> values;
+    std::vector<std::vector<int32_t>> indices;
+
+    const nlohmann::json* at(size_t column, size_t row) const {
+        if (column >= indices.size() || indices[column].empty()) return nullptr;
+        const auto index = indices[column][row];
+        return index < 0 ? nullptr : &values[index];
+    }
+};
+
+DecodedPointTile decode_point_tile(const std::string& rawTile, bool normalizeMixedProperties = false,
+    ExportNumericProperties* exportNumeric = nullptr);
 DecodedPointTile decode_point_tile_select(
     const std::string& rawTile,
     const std::vector<std::string>& includeColumns,
     const std::function<bool(const std::string&)>& includeProperty = {});
-DecodedPolygonTile decode_polygon_tile(const std::string& rawTile, bool normalizeMixedProperties = false);
+DecodedPolygonTile decode_polygon_tile(const std::string& rawTile, bool normalizeMixedProperties = false,
+    ExportNumericProperties* exportNumeric = nullptr);
 uint64_t count_features(const std::string& rawTile);
 
 } // namespace mvt_pmtiles

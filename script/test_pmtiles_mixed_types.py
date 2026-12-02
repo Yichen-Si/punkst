@@ -80,17 +80,24 @@ def layer(name, rows):
 
 
 def archive(raw_tile):
-    data = gzip.compress(raw_tile)
-    # One z0 tile with ID 0, a run length of 1, and an encoded offset of 1.
-    root = gzip.compress(varints([1, 0, 1, len(data), 1]))
+    return archive_tiles(0, [(0, raw_tile)])
+
+
+def archive_tiles(zoom, tiles):
+    payloads = [gzip.compress(tile) for _, tile in tiles]
+    n = len(tiles)
+    deltas = [tile_id - (tiles[i - 1][0] if i else 0) for i, (tile_id, _) in enumerate(tiles)]
+    # One directory entry per tile. Zero offsets after the first payload indicate contiguous data.
+    root = gzip.compress(varints([n, *deltas, *([1] * n), *map(len, payloads), 1, *([0] * (n - 1))]))
+    data = b"".join(payloads)
     metadata = gzip.compress(b'{"coordinate_mode":"epsg3857","coord_scale":100000}')
     metadata_offset = 127 + len(root)
     data_offset = metadata_offset + len(metadata)
     header = b"PMTiles\x03" + struct.pack(
         "<11Q", 127, len(root), metadata_offset, len(metadata), data_offset, 0,
-        data_offset, len(data), 1, 1, 1,
+        data_offset, len(data), n, n, n,
     )
-    header += bytes([1, 2, 2, 1, 0, 0]) + bytes(25)
+    header += bytes([1, 2, 2, 1, zoom, zoom]) + bytes(25)
     return header + root + metadata + data
 
 
@@ -106,6 +113,56 @@ def export(binary, source, output, *options):
 def read_tsv(path):
     with path.open(newline="") as stream:
         return list(csv.DictReader(stream, delimiter="\t"))
+
+
+def precision_checks(binary, root, polygon):
+    cell_ids = [3474661400209100711, -(2**63), 2**64 - 1, -(2**31) - 1, 2**31, 2**31 - 1]
+    mixed = [16777217, 0.25, "NaN", -16777217, 0.12345678901234567, None]
+    rows = []
+    for row, (cell_id, number) in enumerate(zip(cell_ids, mixed)):
+        x = 2020 + 15 * row
+        vertices = [(x, 2020)]
+        if polygon:
+            vertices.extend([(x + 5, 2020), (x + 5, 2025), (x, 2025)])
+        properties = {"row": row, "cell_id": cell_id}
+        if number is not None:
+            properties["number"] = number
+        rows.append((row + 1, polygon, [vertices], properties))
+
+    source = root / "wide.pmtiles"
+    destination = root / "wide-export"
+    geometry_options = ["--polygon"] if polygon else ["--tile-size", "500"]
+    source.write_bytes(archive(layer("fixture", rows)))
+    export(binary, source, destination, *geometry_options, "--prob-digits", "16")
+    actual = sorted(read_tsv(destination.with_suffix(".tsv")), key=lambda record: int(record["row"]))
+    assert [record["cell_id"] for record in actual] == list(map(str, cell_ids)), actual
+    assert [actual[i]["number"] for i in (0, 3)] == ["16777217", "-16777217"], actual
+    assert [float(actual[i]["number"]) for i in (1, 4)] == [mixed[1], mixed[4]], actual
+    assert [actual[i]["number"] for i in (2, 5)] == ["NA", "NA"], actual
+
+    source.write_bytes(archive_tiles(1, [
+        (1, layer("fixture", [rows[1], rows[4]])),
+        (2, layer("fixture", [rows[0], rows[2], rows[3]])),
+    ]))
+    export(binary, source, destination, *geometry_options, "--prob-digits", "16")
+    actual = {int(record["row"]): record for record in read_tsv(destination.with_suffix(".tsv"))}
+    assert set(actual) == {0, 1, 2, 3, 4}, actual
+    assert all(actual[i]["cell_id"] == str(cell_ids[i]) for i in actual), actual
+    assert actual[0]["number"] == "16777217" and actual[3]["number"] == "-16777217", actual
+    assert float(actual[4]["number"]) == mixed[4] and actual[2]["number"] == "NA", actual
+
+
+def z_precision_check(binary, root):
+    source = root / "z.pmtiles"
+    source.write_bytes(archive(layer("fixture", [
+        (row, False, [[(2020 + row, 2020)]], {"row": row, "z": z})
+        for row, z in enumerate([1.00000001, 1.00000002, 1.00000003])
+    ])))
+    output = root / "z-export"
+    export(binary, source, output, "--tile-size", "500", "--coord-digits", "10",
+           "--zmin", "1.00000002", "--zmax", "1.00000003")
+    actual = read_tsv(output.with_suffix(".tsv"))
+    assert [(record["row"], record["z"]) for record in actual] == [("1", "1.0000000200")], actual
 
 
 def main(binary):
@@ -149,6 +206,8 @@ def main(binary):
                         assert type(row[key]) is type(value) and row[key] == value, row
                     else:
                         assert row[key] == str(value), row
+            precision_checks(binary, root, polygon)
+        z_precision_check(binary, root)
     print("Mixed-type PMTiles export checks passed")
 
 
