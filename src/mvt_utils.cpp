@@ -701,8 +701,25 @@ void initialize_decoded_schema(const DecodedLayer& layer, FeatureTableSchema& sc
     schema.extent = layer.extent;
     schema.columns.clear();
     columns.clear();
-    std::vector<bool> observed(layer.keys.size(), false);
-    std::vector<ScalarType> types(layer.keys.size(), ScalarType::STRING);
+    enum : uint8_t { Integer = 1, Float = 2, Boolean = 4, Text = 8, MissingText = 16 };
+    const bool normalizeMixedProperties = !layer.exactValues.empty();
+    std::vector<uint8_t> kinds;
+    kinds.reserve(layer.values.size());
+    for (const auto& value : layer.values) {
+        switch (value.type) {
+        case ScalarType::INT_32: kinds.push_back(Integer); break;
+        case ScalarType::FLOAT: kinds.push_back(Float); break;
+        case ScalarType::BOOLEAN: kinds.push_back(Boolean); break;
+        case ScalarType::STRING: {
+            const auto& text = value.stringValue;
+            const bool missing = normalizeMixedProperties &&
+                (text.empty() || text == "NA" || text == "nan" || text == "NaN" || text == "null");
+            kinds.push_back(missing ? MissingText : Text);
+            break;
+        }
+        }
+    }
+    std::vector<uint8_t> seen(layer.keys.size(), 0);
     for (const auto& feature : layer.features) {
         for (size_t i = 0; i + 1u < feature.tags.size(); i += 2u) {
             const uint32_t keyIdx = feature.tags[i];
@@ -710,12 +727,7 @@ void initialize_decoded_schema(const DecodedLayer& layer, FeatureTableSchema& sc
             if (keyIdx >= layer.keys.size() || valIdx >= layer.values.size()) {
                 error("%s: MVT tag references out-of-range key/value", __func__);
             }
-            if (!observed[keyIdx]) {
-                types[keyIdx] = layer.values[valIdx].type;
-                observed[keyIdx] = true;
-            } else if (types[keyIdx] != layer.values[valIdx].type) {
-                types[keyIdx] = ScalarType::STRING;
-            }
+            seen[keyIdx] |= kinds[valIdx];
         }
     }
     auto inferred_type_for_name = [](const std::string& name) {
@@ -748,12 +760,14 @@ void initialize_decoded_schema(const DecodedLayer& layer, FeatureTableSchema& sc
         return ScalarType::STRING;
     };
     for (size_t i = 0; i < layer.keys.size(); ++i) {
-        if (!observed[i]) {
-            types[i] = inferred_type_for_name(layer.keys[i]);
-        }
-        ColumnSchema col{layer.keys[i], types[i], true};
-        schema.columns.push_back(col);
-        columns.emplace_back(types[i], true);
+        const auto kind = seen[i] & ~MissingText;
+        auto type = ScalarType::STRING;
+        if (!seen[i]) type = inferred_type_for_name(layer.keys[i]);
+        else if (kind == Integer) type = ScalarType::INT_32;
+        else if (kind == Float || (normalizeMixedProperties && kind == (Integer | Float))) type = ScalarType::FLOAT;
+        else if (kind == Boolean) type = ScalarType::BOOLEAN;
+        schema.columns.push_back({layer.keys[i], type, true});
+        columns.emplace_back(type, true);
     }
 }
 
@@ -775,25 +789,26 @@ void append_decoded_properties(const DecodedLayer& layer,
     const std::vector<int32_t>& valueIdx,
     std::vector<PropertyColumn>& columns) {
     for (size_t c = 0; c < columns.size(); ++c) {
-        const bool present = valueIdx[c] >= 0;
-        columns[c].present.push_back(present);
-        MvtValue value;
-        if (present) {
-            value = layer.values[static_cast<size_t>(valueIdx[c])];
-        }
-        switch (columns[c].type) {
+        auto& column = columns[c];
+        const auto index = valueIdx[c];
+        const auto* value = index >= 0 ? &layer.values[index] : nullptr;
+        const bool present = value && (column.type == ScalarType::STRING || value->type != ScalarType::STRING);
+        column.present.push_back(present);
+        switch (column.type) {
         case ScalarType::INT_32:
-            columns[c].intValues.push_back(present ? value.intValue : 0);
+            column.intValues.push_back(present ? value->intValue : 0);
             break;
         case ScalarType::FLOAT:
-            columns[c].floatValues.push_back(present ? value.floatValue : 0.0f);
+            column.floatValues.push_back(!present ? 0.0f : value->type == ScalarType::INT_32
+                ? static_cast<float>(value->intValue) : value->floatValue);
             break;
         case ScalarType::BOOLEAN:
-            columns[c].boolValues.push_back(present ? value.boolValue : false);
+            column.boolValues.push_back(present && value->boolValue);
             break;
         case ScalarType::STRING:
-        default:
-            columns[c].stringValues.push_back(present ? value.stringValue : std::string());
+            if (!present) column.stringValues.emplace_back();
+            else if (value->type == ScalarType::STRING || layer.exactValues.empty()) column.stringValues.push_back(value->stringValue);
+            else column.stringValues.push_back(layer.exactValues[index].dump());
             break;
         }
     }
@@ -927,8 +942,8 @@ std::string encode_polygon_tile_subset(const FeatureTableSchema& schema,
     return encode_polygon_tile_impl(schema, tile, &order, rowCount, stringDictionary);
 }
 
-DecodedPointTile decode_point_tile(const std::string& rawTile) {
-    const std::vector<DecodedLayer> layers = decode_layers(rawTile);
+DecodedPointTile decode_point_tile(const std::string& rawTile, bool normalizeMixedProperties) {
+    const auto layers = decode_layers(rawTile, normalizeMixedProperties);
     const DecodedLayer& layer = require_single_layer(layers);
     DecodedPointTile out;
     initialize_decoded_schema(layer, out.schema, out.tile.columns);
@@ -1020,8 +1035,8 @@ DecodedPointTile decode_point_tile_select(
     return out;
 }
 
-DecodedPolygonTile decode_polygon_tile(const std::string& rawTile) {
-    const std::vector<DecodedLayer> layers = decode_layers(rawTile);
+DecodedPolygonTile decode_polygon_tile(const std::string& rawTile, bool normalizeMixedProperties) {
+    const auto layers = decode_layers(rawTile, normalizeMixedProperties);
     const DecodedLayer& layer = require_single_layer(layers);
     DecodedPolygonTile out;
     initialize_decoded_schema(layer, out.schema, out.tile.columns);
