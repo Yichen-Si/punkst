@@ -27,6 +27,7 @@ public:
     uint64_t range_memory(const Range& range) const;
     bool next(pm_scan::Point& point);
     void select(const std::vector<pm_scan::Box>& boxes);
+    const IndexEntryF& tile_entry(size_t i) const { return tiles_.at(i); }
     size_t model(const std::string& name) const;
     std::vector<Model> models;
     std::vector<std::string> features;
@@ -54,8 +55,9 @@ void extract(Reader& input, const std::string& output, const std::vector<pm_scan
 void parallel_ranges(Reader& input, const std::string& data, const std::string& index,
     size_t slots, uint64_t budget, const pm_scan::PointWork& work, const pm_scan::PointCommit& commit);
 void probability_summary(Reader& input, const std::string& data, const std::string& index,
-    const std::vector<pm_scan::Box>& boxes, const std::string& output, int digits, int threads,
-    uint64_t budget, const std::filesystem::path& scratch);
+    const pm_scan::PointRegion& region, const std::string& output, int digits, int threads,
+    uint64_t budget, const std::filesystem::path& scratch, bool paired,
+    const std::vector<uint32_t>& keepRanks);
 void dump(Reader& input, const std::string& output, const std::vector<pm_scan::Box>& boxes,
     const std::string& roi, double zmin, double zmax, int coordDigits, int probDigits);
 

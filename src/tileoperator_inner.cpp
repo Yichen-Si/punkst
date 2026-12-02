@@ -2,6 +2,7 @@
 #include "tileoperator_common.hpp"
 #include "tile_lookup.hpp"
 #include "tile_probability.hpp"
+#include "pmtiles_points.hpp"
 #include "tile_work.hpp"
 #include "numerical_utils.hpp"
 #include <cstdio>
@@ -555,7 +556,9 @@ TileOperator::BorderDSUState TileOperator::mergeBorderComponentsWithDSU(
 
 std::unique_ptr<tileoperator_detail::TileLookup> TileOperator::loadTileLookup(const TileKey& key,
     size_t pairs, uint64_t tableBytes, const std::vector<int32_t>* featureRemap,
-    const std::filesystem::path& scratch, bool parallelSort) const {
+    const std::filesystem::path& scratch, bool parallelSort,
+    std::map<std::array<int32_t, 4>, double>* weights, int32_t countColumn,
+    const pm_scan::PointRegion* region) const {
     using tileoperator_detail::TileLookup;
     const auto found = tile_lookup_.find(key);
     if (found == tile_lookup_.end()) return std::unique_ptr<TileLookup>{};
@@ -568,16 +571,17 @@ std::unique_ptr<tileoperator_detail::TileLookup> TileOperator::loadTileLookup(co
     uint32_t feature = 0;
     uint64_t pos = index.st;
     TopProbs probs;
+    std::string line;
     for (;;) {
         bool read;
         if (hasFeatureIndex()) {
             read = coord_dim_ == 3
-                ? readNextRecord3DFeatureAsPixel(stream, pos, index.ed, x, y, z, feature, probs)
-                : readNextRecord2DFeatureAsPixel(stream, pos, index.ed, x, y, feature, probs);
+                ? readNextRecord3DFeatureAsPixel(stream, pos, index.ed, x, y, z, feature, probs, region)
+                : readNextRecord2DFeatureAsPixel(stream, pos, index.ed, x, y, feature, probs, region);
         } else {
             read = coord_dim_ == 3
-                ? readNextRecord3DAsPixel(stream, pos, index.ed, x, y, z, probs)
-                : readNextRecord2DAsPixel(stream, pos, index.ed, x, y, probs);
+                ? readNextRecord3DAsPixel(stream, pos, index.ed, x, y, z, probs, weights ? &line : nullptr, region)
+                : readNextRecord2DAsPixel(stream, pos, index.ed, x, y, probs, weights ? &line : nullptr, region);
         }
         if (!read) break;
         uint32_t canonical = feature;
@@ -588,7 +592,9 @@ std::unique_ptr<tileoperator_detail::TileLookup> TileOperator::loadTileLookup(co
             }
             canonical = static_cast<uint32_t>(local[feature]);
         }
-        lookup->append({x, y, z, static_cast<int32_t>(canonical)}, probs);
+        const tileoperator_detail::LookupKey lookupKey{x, y, z, static_cast<int32_t>(canonical)};
+        if (weights) weights->try_emplace(lookupKey, probability_tsv_count(line, countColumn));
+        lookup->append(lookupKey, probs);
     }
     lookup->finish();
     return lookup;
@@ -999,13 +1005,18 @@ void TileOperator::writeMergedTiles(const std::vector<TileKey>& tiles,
 
 size_t TileOperator::probDotJoinedTiles(const std::set<TileKey>& commonTiles,
     const std::vector<TileOperator*>& ops, const std::vector<uint32_t>& k2keep,
-    const FeatureRemapPlan* remap, TileProbabilitySums& sums) {
+    const FeatureRemapPlan* remap, TileProbabilitySums& sums, PairedProbabilityCoverage* coverage,
+    int32_t countColumn, const pm_scan::PointRegion* region) {
     using tileoperator_detail::TileLookup;
-    const std::vector<TileKey> tiles(commonTiles.begin(), commonTiles.end());
+    std::vector<TileKey> tiles;
+    for (const auto& tile : commonTiles) {
+        if (!region || region->intersects(blocks_[tile_lookup_.at(tile)].idx)) tiles.push_back(tile);
+    }
     const size_t nSets = ops.size();
     const uint64_t tableBytes = maxRamBytes_ ? std::max<uint64_t>(64 << 10, maxRamBytes_ / (3 * nSets)) : 0;
     TileWorkScheduler scheduler(threads_, maxRamBytes_);
     std::atomic<size_t> count{0};
+    std::mutex coverageMutex;
     scheduler.run(tiles.size(), "Joint probability", [&](size_t index) {
         uint64_t bytes = 0;
         for (const auto* op : ops) bytes = tile_memory_add(bytes, op->estimateLookupBytes(tiles[index]));
@@ -1014,9 +1025,11 @@ size_t TileOperator::probDotJoinedTiles(const std::set<TileKey>& commonTiles,
     }, [&](size_t index, size_t) {
         const auto& tile = tiles[index];
         std::vector<std::unique_ptr<TileLookup>> tables(nSets);
+        std::map<tileoperator_detail::LookupKey, double> weights;
         const auto load = [&](size_t i) {
             tables[i] = ops[i]->loadTileLookup(tile, k2keep[i], tableBytes,
-                remap != nullptr ? &remap->localToCanonical[i] : nullptr, tempDir_);
+                remap != nullptr ? &remap->localToCanonical[i] : nullptr, tempDir_,
+                true, countColumn >= 0 && i == 0 ? &weights : nullptr, countColumn, i == 0 ? region : nullptr);
         };
         const auto *main = ops[0];
         if (threads_ > 1 && main->blocks_[main->tile_lookup_.at(tile)].idx.n >= 16384) {
@@ -1035,6 +1048,7 @@ size_t TileOperator::probDotJoinedTiles(const std::set<TileKey>& commonTiles,
             TileLookup::ReadCache keys;
             TopProbs joined, values;
             size_t matched = 0;
+            PairedProbabilityCoverage localCoverage;
             for (uint64_t row = size * chunk / nChunks; row < size * (chunk + 1) / nChunks; ++row) {
                 const auto key = tables[0]->keyAt(row, keys);
                 joined.ks.clear();
@@ -1049,11 +1063,18 @@ size_t TileOperator::probDotJoinedTiles(const std::set<TileKey>& commonTiles,
                 }
                 if (!complete) continue;
                 ++matched;
-                sums.accumulate(joined.ks, joined.ps, partial, true);
+                const auto weight = countColumn >= 0 ? weights.at(key) : 1;
+                if (weight == 0) continue;
+                if (coverage && !localCoverage.observe(sums.hasPairedTopLabels(joined.ks, joined.ps), weight)) continue;
+                sums.accumulate(joined.ks, joined.ps, partial, {}, weight);
                 sums.submit(partial);
             }
             sums.submit(partial, true);
             count.fetch_add(matched, std::memory_order_relaxed);
+            if (coverage) {
+                const std::lock_guard<std::mutex> lock(coverageMutex);
+                coverage->merge(localCoverage);
+            }
         };
         if (nChunks > 1) tbb::parallel_for(size_t{0}, nChunks, process);
         else process(0);

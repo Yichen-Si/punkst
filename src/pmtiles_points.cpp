@@ -87,6 +87,45 @@ bool region_contains(const Region& region, double x, double y, const Frame& fram
         inside(frame.snap(x, y), region.paths);
 }
 
+std::vector<Box> intersect_boxes(const std::vector<Box>& a, const std::vector<Box>& b) {
+    std::vector<Box> result;
+    for (const auto& left : a) for (const auto& right : b) {
+        Box box{std::max(left[0], right[0]), std::max(left[1], right[1]),
+                std::min(left[2], right[2]), std::min(left[3], right[3])};
+        if (box[0] <= box[2] && box[1] <= box[3]) result.push_back(box);
+    }
+    return result;
+}
+
+PointRegion::PointRegion(const std::optional<Box>& rectangle, const std::string& polygonFile)
+    : rectangle_(rectangle) {
+    if (!polygonFile.empty()) regions_ = load_regions(polygonFile, frame_);
+    for (const auto& region : regions_) candidates_.push_back(region.bounds);
+    if (rectangle_) {
+        if (regions_.empty()) candidates_.push_back(*rectangle_);
+        else candidates_ = intersect_boxes({*rectangle_}, candidates_);
+    }
+}
+
+bool PointRegion::contains(double x, double y) const {
+    if (rectangle_) {
+        const auto& b = *rectangle_;
+        if (!(x >= b[0] && x < b[2] && y >= b[1] && y < b[3])) return false;
+    }
+    return regions_.empty() || std::any_of(regions_.begin(), regions_.end(), [&](const auto& region) {
+        return region_contains(region, x, y, frame_);
+    });
+}
+
+bool PointRegion::intersects(const IndexEntryF& block) const {
+    if (!restricted()) return true;
+    if (candidates_.empty()) return false;
+    if (block.xmin > block.xmax || block.ymin > block.ymax) return true;
+    return std::any_of(candidates_.begin(), candidates_.end(), [&](const auto& b) {
+        return b[0] <= block.xmax && b[2] >= block.xmin && b[1] <= block.ymax && b[3] >= block.ymin;
+    });
+}
+
 RegionIndex::RegionIndex(const std::vector<Region>& regions) : regions_(regions), ids_(regions.size()) {
     for (size_t i = 0; i < ids_.size(); ++i) ids_[i] = i;
     if (!ids_.empty()) build(0, ids_.size());
@@ -148,6 +187,8 @@ std::string scalar_name(const json& value) {
 std::optional<double> decode_count(const json& properties, const PointOptions& options, bool required) {
     if (options.unitCount) return 1;
     const auto* value = property(properties, options.count, "count", "ct");
+    if (!options.count.empty() && (!value || value->is_null()))
+        error("PMTiles point lacks the count property '%s' selected with --pmtiles-count-field", options.count.c_str());
     if (!value) {
         if (required) error("PMTiles point lacks a count property; use --pmtiles-unit-count for unit weights");
         return 1;
@@ -250,6 +291,8 @@ PointSource::PointSource(const PointOptions& options, bool requireGene, bool req
       requireGene_(requireGene), requireCount_(requireCount), requireFactors_(requireFactors),
       keepProperties_(keepProperties), layer_(options.layer), factors_(options.factors),
       factorsResolved_(!options.factors.empty()) {
+    if (options.unitCount && !options.count.empty())
+        error("--pmtiles-count-field and --pmtiles-unit-count are mutually exclusive");
     if (options.zoom > 31 || options.zoom < -1 || !archive_.has_zoom(zoom_)) {
         error("Requested PMTiles zoom is unavailable");
     }
@@ -318,6 +361,7 @@ PointSource::PointSource(const PointOptions& options, bool requireGene, bool req
 }
 
 void PointSource::select(const std::vector<Box>& boxes, double halo) {
+    pointRegion_ = nullptr;
     if (options_.binaryExport) exportBoxes_ = boxes;
     tiles_.clear();
     tile_ = row_ = 0;
@@ -347,6 +391,17 @@ void PointSource::select(const std::vector<Box>& boxes, double halo) {
         }
     }
     Archive::sort_payloads(tiles_);
+}
+
+void PointSource::select_region(const PointRegion& region) {
+    if (region.restricted() && region.candidates().empty()) {
+        tiles_.clear();
+        tile_ = row_ = 0;
+        batch_.clear();
+    } else {
+        select(region.candidates());
+    }
+    pointRegion_ = region.restricted() ? &region : nullptr;
 }
 
 bool PointSource::next(Point& point) {
@@ -394,6 +449,7 @@ void PointSource::decode_tile(const Tile& tile, const std::string& raw, DecodeSt
         for (const auto& location : feature.points) {
             if (!home_point(extent, location, includeUpperEdge)) continue;
             const auto [x, y] = frame_.decode(tile, extent, location);
+            if (pointRegion_ && !pointRegion_->contains(x, y)) continue;
             if (!exportBoxes_.empty() && std::none_of(exportBoxes_.begin(), exportBoxes_.end(), [&](const Box& b) {
                 return x >= b[0] && x < b[2] && y >= b[1] && y < b[3];
             })) continue;
@@ -547,6 +603,13 @@ void PointSource::decode_batch() {
         cacheOrder_.push_back(key);
         cachedBytes_ += bytes;
     }, [&] { return decodedBytes >= options_.decodedBatchTarget; });
+}
+
+void PointSource::reorder_tiles(const std::vector<size_t>& order) {
+    std::vector<Tile> sorted;
+    sorted.reserve(order.size());
+    for (auto i : order) sorted.push_back(tiles_.at(i));
+    tiles_ = std::move(sorted);
 }
 
 std::vector<std::pair<Tile, Box>> PointSource::windows() const {

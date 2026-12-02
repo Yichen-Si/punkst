@@ -103,8 +103,8 @@ int32_t nextBoundedTextRecordImpl(bool& done, int32_t& idxBlock, uint64_t& pos,
 
 void TileOperator::validateCoordinateEncoding() const {
     if (storesIntegerCoordinates()) {
-        if (formatInfo_.pixelResolution <= 0.0f) {
-            error("%s: Integer coordinate storage requires positive pixelResolution", __func__);
+        if (!(formatInfo_.pixelResolution > 0.0f) || !std::isfinite(formatInfo_.pixelResolution)) {
+            error("%s: Integer coordinate storage requires finite positive pixelResolution", __func__);
         }
     } else if (rawCoordinatesAreScaled()) {
         error("%s: Float coordinate storage requires mode & 0x2 == 0 so raw records are world coordinates", __func__);
@@ -1300,10 +1300,10 @@ void TileOperator::openBlock(TileInfo& blk) {
     pos_ = blk.idx.st;
 }
 
-int32_t TileOperator::next(PixTopProbs<float>& out, bool rawCoord) {
+int32_t TileOperator::next(PixTopProbs<float>& out, bool rawCoord, std::string* text) {
     if (done_) return -1;
     if (bounded_) {
-        return nextBounded(out, rawCoord);
+        return nextBounded(out, rawCoord, text);
     }
     if (mode_ & 0x1) { // Binary mode
         if (!readBinaryRecord2D(dataStream_, out, rawCoord)) {
@@ -1315,6 +1315,7 @@ int32_t TileOperator::next(PixTopProbs<float>& out, bool rawCoord) {
     return nextTextRecordImpl(done_,
         [&](std::string& line) { return readNextTextLine(line); },
         [&](const std::string& line, PixTopProbs<float>& rec) {
+            if (text) *text = line;
             return decodeTextRecord2D(line, rec, rawCoord);
         }, out);
 }
@@ -1384,7 +1385,7 @@ int32_t TileOperator::next(PixTopProbs3D<int32_t>& out) {
         }, out);
 }
 
-int32_t TileOperator::nextBounded(PixTopProbs<float>& out, bool rawCoord) {
+int32_t TileOperator::nextBounded(PixTopProbs<float>& out, bool rawCoord, std::string* text) {
     if (mode_ & 0x1) { // Binary mode
         return nextBoundedBinaryRecordImpl(done_, idx_block_, pos_, blocks_,
             formatInfo_.recordSize, queryBox_,
@@ -1409,6 +1410,7 @@ int32_t TileOperator::nextBounded(PixTopProbs<float>& out, bool rawCoord) {
         [&](std::string& line) { return readNextTextLine(line); },
         [&](TileInfo& blk) { openBlock(blk); },
         [&](const std::string& line, PixTopProbs<float>& rec) {
+            if (text) *text = line;
             return decodeTextRecord2D(line, rec, rawCoord);
         },
         [&](const PixTopProbs<float>& rec) {

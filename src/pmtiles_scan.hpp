@@ -141,7 +141,8 @@ public:
                     rangeStart_ = tile.offset;
                     auto end = tile.offset + tile.length;
                     lastFetched = j + 1;
-                    while (lastFetched < tiles.size() && tiles[lastFetched].offset <= end &&
+                    while (lastFetched < tiles.size() && tiles[lastFetched].offset >= rangeStart_ &&
+                        tiles[lastFetched].offset <= end &&
                         tiles[lastFetched].offset + tiles[lastFetched].length - rangeStart_ <= 8 * 1024 * 1024) {
                         end = std::max(end, tiles[lastFetched].offset + tiles[lastFetched].length);
                         ++lastFetched;

@@ -104,57 +104,64 @@ std::vector<Region> load_vector_regions(const std::string& input, const std::str
     return result;
 }
 
-void accumulate_probability(const Point& p, TileProbabilitySums::Partial& partial) {
-    for (uint32_t a = 0; a < p.factors.size(); ++a) {
-        for (uint32_t b = a + 1; b < p.factors.size(); ++b) partial.try_emplace({a, b, UINT32_MAX, 0}, 0);
-        for (size_t i = 0; i < p.factors[a].size(); ++i) {
-            const auto& x = p.factors[a][i];
-            if (x.probability <= 0) continue;
-            const auto weighted = p.count * x.probability;
-            partial[{a, UINT32_MAX, static_cast<uint32_t>(x.id), 0}] += weighted;
-            for (size_t j = i; j < p.factors[a].size(); ++j) {
-                const auto& y = p.factors[a][j];
-                if (y.probability > 0) partial[{a, a, static_cast<uint32_t>(std::min(x.id, y.id)),
-                    static_cast<uint32_t>(std::max(x.id, y.id))}] += weighted * y.probability;
-            }
-            for (uint32_t b = a + 1; b < p.factors.size(); ++b) {
-                for (const auto& y : p.factors[b]) {
-                    if (y.probability > 0) partial[{a, b, static_cast<uint32_t>(x.id),
-                        static_cast<uint32_t>(y.id)}] += weighted * y.probability;
-                }
-            }
-        }
-    }
+bool has_paired_top_labels(const Point& point) {
+    return point.factors.size() == 2 &&
+        std::all_of(point.factors.begin(), point.factors.end(),
+            [](const auto& model) { return !model.empty() && model.front().first; });
 }
 
-void probability_summary(const PointOptions& options, const std::vector<Box>& boxes,
-    const std::string& out, int digits, uint64_t memory, const std::filesystem::path& scratch, size_t threads) {
+void accumulate_probability(const Point& p, TileProbabilitySums::Partial& partial,
+    const std::vector<uint32_t>& keepRanks) {
+    TileProbabilitySums::accumulate_records(p.factors.size(), p.count, partial, [&](size_t model) {
+        const auto& factors = p.factors[model];
+        if (keepRanks.empty()) return factors.size();
+        return static_cast<size_t>(std::upper_bound(factors.begin(), factors.end(), keepRanks[model],
+            [](uint32_t rank, const auto& value) { return rank < value.rank; }) - factors.begin());
+    }, [&](size_t model, size_t index) {
+        const auto& factor = p.factors[model][index];
+        return std::make_pair(factor.id, factor.probability);
+    });
+}
+
+void probability_summary(const PointOptions& options, const PointRegion& region,
+    const std::string& out, int digits, uint64_t memory, const std::filesystem::path& scratch, size_t threads,
+    bool paired, const std::vector<uint32_t>& keepRanks) {
     PointSource source(options, false, false, true);
-    source.select(boxes);
-    if (threads > 1) {
+    check_probability_rank_limits(keepRanks, source.factor_counts().size());
+    if (paired && source.factor_counts().size() != 2) error("--prob-dot-paired requires two models");
+    source.select_region(region);
+    PairedProbabilityCoverage coverage;
+    const auto accept = [&](const Point& point, PairedProbabilityCoverage& counts) {
+        if (paired && !counts.observe(has_paired_top_labels(point), point.count)) return false;
+        return !point.factors.empty();
+    };
+    const auto make_offsets = [&] {
         std::vector<uint32_t> offsets{0};
         for (const auto count : source.factor_counts()) {
             if (uint64_t(offsets.back()) + count > UINT32_MAX) error("Too many PMTiles factors");
             offsets.push_back(offsets.back() + count);
         }
+        return offsets;
+    };
+    if (threads > 1) {
+        const auto offsets = make_offsets();
         TileProbabilitySums sums(offsets, static_cast<int>(threads), memory, scratch);
         struct Partial {
             TileProbabilitySums::Partial sums;
-            bool found = false, spilled = false;
+            PairedProbabilityCoverage coverage;
+            bool spilled = false;
         };
         struct Record { TileProbabilitySums::Key key; double mass; };
         ScopedTempDir spoolDir;
         if (memory) spoolDir.init(scratch);
         const auto path = [&](size_t j) { return spoolDir.path / std::to_string(j); };
         std::vector<Partial> partials(threads);
-        bool found = false;
         source.parallel_tiles(threads, memory, [&](size_t job, const PointScan& scan) {
             auto& part = partials[job];
             std::ofstream spool;
             scan([&](Point&& p) {
-                if (!selected(p, boxes) || p.factors.empty()) return;
-                part.found = true;
-                accumulate_probability(p, part.sums);
+                if (!accept(p, part.coverage)) return;
+                accumulate_probability(p, part.sums, keepRanks);
                 if (memory && part.sums.size() >= sums.localLimit()) {
                     if (!part.spilled) spool.open(path(job), std::ios::binary);
                     part.spilled = true;
@@ -172,7 +179,8 @@ void probability_summary(const PointOptions& options, const std::vector<Box>& bo
             }
         }, [&](size_t job) {
             auto& part = partials[job];
-            found |= part.found;
+            coverage.merge(part.coverage);
+            part.coverage = {};
             if (part.spilled) {
                 TileProbabilitySums::Partial replay;
                 std::ifstream in(path(job), std::ios::binary);
@@ -184,10 +192,10 @@ void probability_summary(const PointOptions& options, const std::vector<Box>& bo
                 sums.submit(replay, true);
             }
             sums.submit(part.sums, true);
-            part.found = part.spilled = false;
+            part.spilled = false;
         });
-        if (!found) error("No matching annotated PMTiles points");
-        sums.write(out, digits);
+        if (paired) coverage.write(sums, out, digits);
+        else sums.write(out, digits);
         return;
     }
     Point p;
@@ -195,21 +203,21 @@ void probability_summary(const PointOptions& options, const std::vector<Box>& bo
     std::unique_ptr<TileProbabilitySums> sums;
     TileProbabilitySums::Partial partial;
     while (source.next(p)) {
-        if (!selected(p, boxes) || p.factors.empty()) continue;
+        if (!accept(p, coverage)) continue;
         if (!sums) {
-            offsets.push_back(0);
-            for (const auto count : source.factor_counts()) {
-                if (static_cast<uint64_t>(offsets.back()) + count > UINT32_MAX) error("Too many PMTiles factors");
-                offsets.push_back(offsets.back() + count);
-            }
+            offsets = make_offsets();
             sums = std::make_unique<TileProbabilitySums>(offsets, 1, memory, scratch);
         }
-        accumulate_probability(p, partial);
+        accumulate_probability(p, partial, keepRanks);
         sums->submit(partial);
     }
-    if (!sums) error("No matching annotated PMTiles points");
+    if (!sums) {
+        offsets = make_offsets();
+        sums = std::make_unique<TileProbabilitySums>(offsets, 1, memory, scratch);
+    }
     sums->submit(partial, true);
-    sums->write(out, digits);
+    if (paired) coverage.write(*sums, out, digits);
+    else sums->write(out, digits);
 }
 
 void confusion(const PointOptions& options, const std::vector<Box>& boxes,

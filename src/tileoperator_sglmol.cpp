@@ -766,7 +766,9 @@ void TileOperator::pix2cellSingleMolecule(const std::string& ptPrefix, const std
     notice("%s: Pseudobulk matrix written to %s", __func__, pbFile.c_str());
 }
 
-void TileOperator::probDotMultiSingleMolecule(const std::vector<std::string>& otherFiles, const std::string& outPrefix, std::vector<uint32_t> k2keep, int32_t probDigits) {
+void TileOperator::probDotMultiSingleMolecule(const std::vector<std::string>& otherFiles,
+    const std::string& outPrefix, std::vector<uint32_t> k2keep, int32_t probDigits, bool paired,
+    const pm_scan::PointRegion* region) {
     const char* funcName = __func__;
     if (k2keep.size() > 0) {assert(k2keep.size() == otherFiles.size() + 1);}
     assert(!otherFiles.empty());
@@ -808,6 +810,7 @@ void TileOperator::probDotMultiSingleMolecule(const std::vector<std::string>& ot
     }
 
     const size_t nSets = k2keep.size();
+    if (paired) check_probability_rank_limits(k2keep, nSets);
     std::vector<uint32_t> offsets(nSets + 1, 0);
     for (size_t s = 0; s < nSets; ++s) offsets[s + 1] = offsets[s] + k2keep[s];
 
@@ -824,16 +827,15 @@ void TileOperator::probDotMultiSingleMolecule(const std::vector<std::string>& ot
         }
         commonTiles = std::move(currentTiles);
     }
-    if (commonTiles.empty()) {
-        warning("%s: No overlapping tiles found", __func__);
-        return;
-    }
 
     notice("%s: Start computing on %u files (%lu shared tiles)", __func__, nSources, commonTiles.size());
     TileProbabilitySums sums(offsets, threads_, maxRamBytes_, tempDir_);
-    const size_t count = probDotJoinedTiles(commonTiles, opPtrs, k2keep, &featureRemap, sums);
+    PairedProbabilityCoverage coverage;
+    const size_t count = probDotJoinedTiles(commonTiles, opPtrs, k2keep, &featureRemap, sums,
+        paired ? &coverage : nullptr, -1, region);
     notice("%s: Processed %lu shared records", __func__, count);
-    sums.write(outPrefix, probDigits);
+    if (paired) coverage.write(sums, outPrefix, probDigits);
+    else sums.write(outPrefix, probDigits);
 }
 
 void TileOperator::mergeSingleMolecule(

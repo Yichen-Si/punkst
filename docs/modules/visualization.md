@@ -97,6 +97,7 @@ If the feature column in the TSV already contains feature names, `--feature-dict
 `--scale` (default 1) converts input coordinates to output image pixels, using `int((x-xmin)/scale)` and `int((y-ymin)/scale)`.
 
 `--threads` controls how many indexed tiles are processed in parallel.
+For PMTiles input it also parallelizes point decoding and image accumulation.
 
 `--density-background` adds a grayscale layer representing the sum of positive `--icol-val` values from all features at each output pixel. Selected-feature colors are drawn on top and replace the grayscale wherever selected signal is present. The option is disabled by default.
 

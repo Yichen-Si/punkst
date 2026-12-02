@@ -4,6 +4,8 @@
 #include "commands.hpp"
 #include "pmtiles_roi.hpp"
 
+struct IndexEntryF;
+
 namespace pm_scan {
 
 struct PointOptions {
@@ -67,6 +69,22 @@ Frame tissue_frame(const json& metadata);
 std::vector<Region> load_regions(const std::string& file, const Frame& frame,
     const std::string& idField = "title");
 bool region_contains(const Region& region, double x, double y, const Frame& frame);
+std::vector<Box> intersect_boxes(const std::vector<Box>& a, const std::vector<Box>& b);
+
+class PointRegion {
+public:
+    PointRegion(const std::optional<Box>& rectangle, const std::string& polygonFile);
+    bool contains(double x, double y) const;
+    bool intersects(const IndexEntryF& block) const;
+    const std::vector<Box>& candidates() const { return candidates_; }
+    bool restricted() const { return rectangle_.has_value() || !regions_.empty(); }
+
+private:
+    const Frame frame_{false, 1, 1.e7};
+    std::optional<Box> rectangle_;
+    std::vector<Region> regions_;
+    std::vector<Box> candidates_;
+};
 std::string scalar_name(const json& value);
 std::vector<FactorPair> decode_factors(const json& properties, const std::string& prefix);
 std::optional<double> decode_count(const json& properties, const PointOptions& options, bool required);
@@ -85,9 +103,12 @@ public:
         bool keepProperties = false);
     ~PointSource();
     void select(const std::vector<Box>& boxes = {}, double halo = 0);
+    void select_region(const PointRegion& region);
     bool next(Point& point);
     void parallel_tiles(size_t slots, uint64_t budget, const PointWork& work, const PointCommit& commit);
+    void reorder_tiles(const std::vector<size_t>& order);
     std::vector<std::pair<Tile, Box>> windows() const;
+    int zoom() const { return zoom_; }
     void cache_tiles(size_t bytes);
     Box bounds() const;
 
@@ -115,6 +136,7 @@ private:
     std::vector<std::string> factors_;
     bool factorsResolved_ = false;
     std::vector<Region> regions_;
+    const PointRegion* pointRegion_ = nullptr;
     std::vector<Box> exportBoxes_;
     std::vector<Tile> tiles_;
     size_t tile_ = 0, row_ = 0;

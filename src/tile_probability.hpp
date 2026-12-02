@@ -4,6 +4,7 @@
 #include "utils_sys.hpp"
 
 #include <array>
+#include <iomanip>
 #include <queue>
 #include <set>
 
@@ -20,32 +21,51 @@ public:
 
     size_t localLimit() const { return localLimit_; }
 
-    void accumulate(const std::vector<int32_t>& ks, const std::vector<float>& ps,
-        Partial& sums, bool includeEmptyCross) const {
-        const uint32_t n = offsets_.size() - 1;
-        for (uint32_t s = 0; s < n; ++s) {
-            for (uint32_t i = offsets_[s]; i < offsets_[s + 1]; ++i) {
-                const int32_t a = ks[i];
-                const float p = ps[i];
-                if (a < 0 || p <= 0) continue;
-                sums[{s, UINT32_MAX, static_cast<uint32_t>(a), 0}] += p;
-                for (uint32_t j = i; j < offsets_[s + 1]; ++j) {
-                    const int32_t b = ks[j];
-                    const float q = ps[j];
-                    if (b >= 0 && !(q <= 0)) sums[{s, s, static_cast<uint32_t>(std::min(a,b)),
-                        static_cast<uint32_t>(std::max(a,b))}] += static_cast<double>(p) * q;
+    bool hasPairedTopLabels(const std::vector<int32_t>& ks, const std::vector<float>& ps) const {
+        const auto second = offsets_[1];
+        return ks[0] >= 0 && std::isfinite(ps[0]) && ps[0] >= 0 &&
+            ks[second] >= 0 && std::isfinite(ps[second]) && ps[second] >= 0;
+    }
+
+    template<class Width, class Pair>
+    static void accumulate_records(size_t n, double weight, Partial& sums,
+                                   const Width& width, const Pair& pair) {
+        const auto valid = [](int32_t id, double probability) {
+            return id >= 0 && std::isfinite(probability) && probability > 0;
+        };
+        for (uint32_t a = 0; a < n; ++a) {
+            const auto aWidth = width(a);
+            for (size_t i = 0; i < aWidth; ++i) {
+                const auto [x, p] = pair(a, i);
+                if (!valid(x, p)) continue;
+                const auto mass = weight * p;
+                sums[{a, UINT32_MAX, static_cast<uint32_t>(x), 0}] += mass;
+                for (size_t j = i; j < aWidth; ++j) {
+                    const auto [y, q] = pair(a, j);
+                    if (valid(y, q)) sums[{a, a, static_cast<uint32_t>(std::min(x, y)),
+                        static_cast<uint32_t>(std::max(x, y))}] += mass * q;
                 }
-                for (uint32_t t = s + 1; t < n; ++t) {
-                    if (includeEmptyCross) sums.try_emplace({s, t, UINT32_MAX, 0}, 0);
-                    for (uint32_t j = offsets_[t]; j < offsets_[t + 1]; ++j) {
-                        const int32_t b = ks[j];
-                        const float q = ps[j];
-                        if (b >= 0 && !(q <= 0)) sums[{s, t, static_cast<uint32_t>(a),
-                            static_cast<uint32_t>(b)}] += static_cast<double>(p) * q;
+                for (uint32_t b = a + 1; b < n; ++b) {
+                    const auto bWidth = width(b);
+                    for (size_t j = 0; j < bWidth; ++j) {
+                        const auto [y, q] = pair(b, j);
+                        if (valid(y, q)) sums[{a, b, static_cast<uint32_t>(x),
+                            static_cast<uint32_t>(y)}] += mass * q;
                     }
                 }
             }
         }
+    }
+
+    void accumulate(const std::vector<int32_t>& ks, const std::vector<float>& ps,
+        Partial& sums, const std::vector<uint32_t>& keepRanks = {}, double count = 1) const {
+        accumulate_records(offsets_.size() - 1, count, sums, [&](size_t model) {
+            const auto stored = offsets_[model + 1] - offsets_[model];
+            return keepRanks.empty() ? stored : std::min(keepRanks[model], stored);
+        }, [&](size_t model, size_t rank) {
+            const auto i = offsets_[model] + rank;
+            return std::make_pair(ks[i], static_cast<double>(ps[i]));
+        });
     }
 
     void submit(Partial& local, bool force = false) {
@@ -91,11 +111,12 @@ public:
             }
         }
         for (uint32_t i = 0; i + 1 < offsets_.size(); ++i) {
-            for (const auto& series : {Series{i, i}, Series{i, UINT32_MAX}}) {
-                if (!written_.count(series)) {
-                    writeSeries(prefix, digits, series, [](const auto&) {});
-                }
+            for (uint32_t j = i; j + 1 < offsets_.size(); ++j) {
+                const Series series{i, j};
+                if (!written_.count(series)) writeSeries(prefix, digits, series, [](const auto&) {});
             }
+            const Series marginal{i, UINT32_MAX};
+            if (!written_.count(marginal)) writeSeries(prefix, digits, marginal, [](const auto&) {});
         }
     }
 
@@ -203,3 +224,46 @@ private:
     std::vector<std::filesystem::path> runs_;
     std::set<Series> written_;
 };
+
+struct PairedProbabilityCoverage {
+    double total = 0, both = 0;
+
+    bool observe(bool hasBoth, double count = 1) {
+        total += count;
+        if (hasBoth) both += count;
+        return hasBoth;
+    }
+
+    void merge(const PairedProbabilityCoverage& other) {
+        total += other.total;
+        both += other.both;
+    }
+
+    void write(TileProbabilitySums& sums, const std::string& prefix, int digits) const {
+        sums.write(prefix, digits);
+        std::ofstream file(prefix + ".coverage.tsv");
+        file << "total_count\tboth_count\n" << std::setprecision(17) << total << '\t' << both << '\n';
+        file.close();
+        if (!file) error("Cannot write probability summary coverage");
+    }
+};
+
+inline void check_probability_rank_limits(const std::vector<uint32_t>& ranks, size_t models) {
+    if (!ranks.empty() && (ranks.size() != models ||
+            std::any_of(ranks.begin(), ranks.end(), [](uint32_t rank) { return rank == 0; }))) {
+        error("--k2keep requires a positive rank limit for each prob-dot model");
+    }
+}
+
+inline double probability_tsv_count(const std::string& line, int32_t countColumn) {
+    if (countColumn < 0) return 1;
+    std::vector<std::string> fields;
+    split(fields, "\t", line, static_cast<uint32_t>(countColumn) + 1, true, false, true);
+    double count;
+    if (fields.size() <= static_cast<size_t>(countColumn) ||
+        !str2num<double>(fields[countColumn], count) || !std::isfinite(count) ||
+        count >= 0x1p64 || count < 0 || std::floor(count) != count) {
+        error("Invalid integer count for prob-dot");
+    }
+    return count;
+}

@@ -339,24 +339,66 @@ int32_t cmdDrawPixelFeatures(int32_t argc, char** argv) {
         TileResult result{0, 0, Image2D<Color3f>(height, width, Color3f{0.f,0.f,0.f}),
             Image2D<float>(height, width, 0.f), {}, 0.f};
         if (densityBackground) result.density_accumulator = Image2D<uint32_t>(height, width, 0u);
-        pm_scan::Point p;
-        while (source->next(p)) {
-            if (p.x < xmin || p.x >= xmax || p.y < ymin || p.y >= ymax) continue;
+        struct DrawPixel {
+            Color3f color{0.f, 0.f, 0.f};
+            float weight = 0;
+            uint32_t density = 0;
+        };
+        const auto& geneIds = parser.featureDict;
+        const auto& colors = feature_color_map;
+        const auto add_point = [&](const pm_scan::Point& p, const auto& pixel) {
+            if (p.x < xmin || p.x >= xmax || p.y < ymin || p.y >= ymax) return;
             const int x = (p.x - xmin) / scale, y = (p.y - ymin) / scale;
-            if (densityBackground) add_density_saturating(result.density_accumulator(y, x),
-                std::min(p.count, double(UINT32_MAX)));
+            if (x >= width || y >= height) return;
+            if (densityBackground) pixel(x, y, nullptr, p.count);
             uint32_t id;
             if (parser.isFeatureDict) {
-                const auto found = parser.featureDict.find(p.gene);
-                if (found == parser.featureDict.end()) continue;
+                const auto found = geneIds.find(p.gene);
+                if (found == geneIds.end()) return;
                 id = found->second;
-            } else if (!str2uint32(p.gene, id)) continue;
-            const auto color = feature_color_map.find(id);
-            if (color == feature_color_map.end()) continue;
-            const float weight = p.count;
-            const auto& rgb = color->second;
-            result.color_accumulator(y, x) += Color3f(rgb[0] * weight, rgb[1] * weight, rgb[2] * weight);
-            result.weight_accumulator(y, x) += weight;
+            } else if (!str2uint32(p.gene, id)) return;
+            const auto color = colors.find(id);
+            if (color != colors.end()) pixel(x, y, &color->second, p.count);
+        };
+        const auto add_color = [](Color3f& rgb, const std::vector<int>& color, float weight) {
+            rgb += Color3f(color[0] * weight, color[1] * weight, color[2] * weight);
+        };
+        if (n_threads <= 1) {
+            pm_scan::Point p;
+            while (source->next(p)) {
+                add_point(p, [&](int x, int y, const std::vector<int>* color, double count) {
+                    if (!color) {
+                        add_density_saturating(result.density_accumulator(y, x), std::min(count, double(UINT32_MAX)));
+                    } else {
+                        add_color(result.color_accumulator(y, x), *color, count);
+                        result.weight_accumulator(y, x) += static_cast<float>(count);
+                    }
+                });
+            }
+        } else {
+            std::vector<std::unordered_map<size_t, DrawPixel>> partials(n_threads);
+            source->parallel_tiles(n_threads, 0, [&](size_t job, const pm_scan::PointScan& scan) {
+                auto& partial = partials[job];
+                scan([&](pm_scan::Point&& p) {
+                    add_point(p, [&](int x, int y, const std::vector<int>* color, double count) {
+                        auto& pixel = partial[static_cast<size_t>(y) * width + x];
+                        if (!color) {
+                            add_density_saturating(pixel.density, std::min(count, double(UINT32_MAX)));
+                        } else {
+                            add_color(pixel.color, *color, count);
+                            pixel.weight += static_cast<float>(count);
+                        }
+                    });
+                });
+            }, [&](size_t job) {
+                for (const auto& [key, pixel] : partials[job]) {
+                    const auto y = key / width, x = key % width;
+                    result.color_accumulator(y, x) += pixel.color;
+                    result.weight_accumulator(y, x) += pixel.weight;
+                    if (densityBackground) add_density_saturating(result.density_accumulator(y, x), pixel.density);
+                }
+                partials[job].clear();
+            });
         }
         std::vector<float> weights;
         for (float weight : result.weight_accumulator.data()) if (weight > 0) weights.push_back(weight);
