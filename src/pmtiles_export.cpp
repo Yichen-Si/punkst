@@ -3,7 +3,7 @@
 #include "clipper2/clipper.h"
 #include "mlt_utils.hpp"
 #include "mvt_utils.hpp"
-#include "pmtiles_utils.hpp"
+#include "pmtiles_roi.hpp"
 #include "utils.h"
 
 #include <algorithm>
@@ -20,289 +20,7 @@ namespace {
 
 using nlohmann::json;
 using namespace Clipper2Lib;
-using Tile = pmtiles::entry_zxy;
-using Box = std::array<double, 4>;
-using TileBox = std::array<int64_t, 4>;
-constexpr double world = 20037508.3428;
-constexpr double maxLatitude = 85.0511287798066;
-constexpr double pi = 3.14159265358979323846;
-
-bool overlaps(const TileBox& a, const TileBox& b) {
-    return a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
-}
-
-bool contains(const TileBox& a, const TileBox& b) {
-    return a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3];
-}
-
-uint64_t zoom_base(unsigned zoom) {
-    return zoom == 32 ? UINT64_MAX / 3 : ((uint64_t{1} << (2 * zoom)) - 1) / 3;
-}
-
-std::string decompress(std::string data, uint8_t compression) {
-    if (compression == pmtiles::COMPRESSION_NONE) return data;
-    if (compression == pmtiles::COMPRESSION_GZIP) return pm_core::gzip_decompress(data);
-    error("Unsupported PMTiles compression %u", static_cast<unsigned>(compression));
-    return {};
-}
-
-// Walk the intersection of a directory's Hilbert interval and a tile rectangle.
-template<class Visitor>
-bool visit_blocks(const TileBox& box, uint64_t first, uint64_t end,
-    uint64_t block, uint64_t count, const Visitor& visit) {
-    if (block >= end || block + count <= first) return false;
-    const auto anchor = pmtiles::tileid_to_zxy(block);
-    const auto side = static_cast<int64_t>(std::sqrt(static_cast<double>(count)));
-    const int64_t x = (anchor.x / side) * side;
-    const int64_t y = (anchor.y / side) * side;
-    const TileBox bounds{x, y, x + side - 1, y + side - 1};
-    if (!overlaps(bounds, box)) return false;
-    if (contains(box, bounds)) {
-        return visit(std::max(first, block), std::min(end, block + count));
-    }
-    for (uint64_t child = block; child < block + count; child += count / 4) {
-        if (visit_blocks(box, first, end, child, count / 4, visit)) return true;
-    }
-    return false;
-}
-
-class Archive {
-public:
-    explicit Archive(const std::string& source) : reader_(flexio::FlexReaderFactory::create_reader(source)) {
-        if (!reader_ || !reader_->is_open()) error("Cannot open PMTiles: %s", flexio::last_error().c_str());
-        header = pmtiles::deserialize_header(read(0, 127));
-        if (header.min_zoom > header.max_zoom || header.max_zoom > 31) error("Invalid PMTiles zoom bounds");
-        if (header.tile_type != pmtiles::TILETYPE_MVT && header.tile_type != pmtiles::TILETYPE_MLT) {
-            error("Generic export requires vector MVT or MLT PMTiles");
-        }
-        root_ = directory(header.root_dir_offset, header.root_dir_bytes);
-        if (header.json_metadata_bytes) {
-            metadata = json::parse(decompress(read(header.json_metadata_offset, header.json_metadata_bytes),
-                header.internal_compression));
-            if (!metadata.is_object()) error("PMTiles metadata must be a JSON object");
-        }
-    }
-
-    std::vector<Tile> tiles(uint8_t zoom, const TileBox& box) {
-        std::vector<Tile> out;
-        collect(root_, zoom, box, &out, 0);
-        return out;
-    }
-
-    bool has_zoom(uint8_t zoom) {
-        return collect(root_, zoom, world_tiles(zoom), nullptr, 0);
-    }
-
-    template<class Visitor>
-    void payloads(std::vector<Tile>& tiles, const Visitor& visit) {
-        std::sort(tiles.begin(), tiles.end(), [](const auto& a, const auto& b) {
-            return std::tie(a.offset, a.length, a.x, a.y) < std::tie(b.offset, b.length, b.x, b.y);
-        });
-        for (size_t i = 0; i < tiles.size();) {
-            const auto start = tiles[i].offset;
-            auto end = start + tiles[i].length;
-            size_t j = i + 1;
-            while (j < tiles.size() && tiles[j].offset <= end &&
-                tiles[j].offset + tiles[j].length - start <= 8 * 1024 * 1024) {
-                end = std::max(end, tiles[j].offset + tiles[j].length);
-                ++j;
-            }
-            const auto batch = read(start, end - start);
-            std::string raw;
-            for (size_t k = i; k < j; ++k) {
-                const auto& tile = tiles[k];
-                if (k == i || tile.offset != tiles[k - 1].offset || tile.length != tiles[k - 1].length) {
-                    raw = decompress(batch.substr(tile.offset - start, tile.length), header.tile_compression);
-                }
-                visit(tile, raw);
-            }
-            i = j;
-        }
-    }
-
-    static TileBox world_tiles(uint8_t zoom) {
-        const int64_t last = (int64_t{1} << zoom) - 1;
-        return {0, 0, last, last};
-    }
-
-    pmtiles::headerv3 header{};
-    json metadata = json::object();
-
-private:
-    std::string read(uint64_t offset, uint64_t length) const {
-        const auto size = reader_->size_hint();
-        if (length > SIZE_MAX || length > UINT64_MAX - offset ||
-            (size && offset + length > size)) error("PMTiles range outside archive");
-        std::string data;
-        if (!reader_->read_at(offset, length, data) || data.size() != length) {
-            error("PMTiles range read failed at %llu: %s",
-                static_cast<unsigned long long>(offset), flexio::last_error().c_str());
-        }
-        return data;
-    }
-
-    std::vector<pmtiles::entryv3> directory(uint64_t offset, uint64_t length) const {
-        return pmtiles::deserialize_directory(decompress(read(offset, length), header.internal_compression));
-    }
-
-    bool collect(const std::vector<pmtiles::entryv3>& entries, uint8_t zoom,
-        const TileBox& box, std::vector<Tile>* out, unsigned depth) {
-        if (depth > 4) error("PMTiles directory nesting exceeds supported depth");
-        const auto base = zoom_base(zoom);
-        const auto limit = zoom_base(zoom + 1);
-        for (size_t i = 0; i < entries.size(); ++i) {
-            const auto& e = entries[i];
-            if (e.tile_id >= limit) break;
-            if (!e.length) error("Empty PMTiles directory entry");
-            if (e.run_length) {
-                if (e.run_length > UINT64_MAX - e.tile_id) error("Invalid PMTiles tile run");
-                const auto end = e.tile_id + e.run_length;
-                if (end <= base) continue;
-                if (e.offset > header.tile_data_bytes || e.length > header.tile_data_bytes - e.offset ||
-                    e.offset > UINT64_MAX - header.tile_data_offset ||
-                    e.length > UINT64_MAX - header.tile_data_offset - e.offset) {
-                    error("PMTiles tile points outside the tile data section");
-                }
-                if (visit_blocks(box, std::max(e.tile_id, base), std::min(end, limit),
-                    base, limit - base, [&](uint64_t first, uint64_t last) {
-                        if (!out) return true;
-                        for (auto id = first; id < last; ++id) {
-                            const auto tile = pmtiles::tileid_to_zxy(id);
-                            out->emplace_back(zoom, tile.x, tile.y, header.tile_data_offset + e.offset, e.length);
-                        }
-                        return false;
-                    })) return true;
-                continue;
-            }
-            const auto end = i + 1 < entries.size() ? entries[i + 1].tile_id : limit;
-            if (end <= base || !visit_blocks(box, std::max(e.tile_id, base),
-                std::min(end, limit), base, limit - base, [](uint64_t, uint64_t) { return true; })) continue;
-            if (e.offset > header.leaf_dirs_bytes || e.length > header.leaf_dirs_bytes - e.offset ||
-                e.offset > UINT64_MAX - header.leaf_dirs_offset) error("Invalid PMTiles leaf directory range");
-            const auto key = std::make_pair(e.offset, e.length);
-            auto it = leaves_.find(key);
-            if (it == leaves_.end()) {
-                it = leaves_.emplace(key, directory(header.leaf_dirs_offset + e.offset, e.length)).first;
-            }
-            if (collect(it->second, zoom, box, out, depth + 1)) return true;
-        }
-        return false;
-    }
-
-    std::unique_ptr<flexio::FlexReader> reader_;
-    std::vector<pmtiles::entryv3> root_;
-    std::map<std::pair<uint64_t, uint32_t>, std::vector<pmtiles::entryv3>> leaves_;
-};
-
-struct Frame {
-    bool lonlat;
-    double coordScale;
-    double precision;
-
-    std::pair<double, double> from_world(double x, double y) const {
-        if (!lonlat) return {x / coordScale, y / coordScale};
-        double lon, lat;
-        pm_core::epsg3857_to_wgs84(x, y, lon, lat);
-        return {lon, lat};
-    }
-
-    std::pair<double, double> world_at(double x, double y) const {
-        if (!lonlat) return {x * coordScale, y * coordScale};
-        return {x * world / 180.0, 6378137.0 * std::asinh(std::tan(
-            std::clamp(y, -maxLatitude, maxLatitude) * pi / 180.0))};
-    }
-
-    Point64 snap(double x, double y) const {
-        constexpr double limit = 1.e15;
-        if (!std::isfinite(x) || !std::isfinite(y) ||
-            std::abs(x * precision) > limit || std::abs(y * precision) > limit) {
-            error("Coordinate outside supported polygon precision range");
-        }
-        return {std::llround(x * precision), std::llround(y * precision)};
-    }
-
-    std::pair<double, double> decode(const Tile& tile, uint32_t extent, const pm_vector::LocalPoint& point) const {
-        double x, y;
-        pm_core::tilecoord_to_epsg3857(tile.x, tile.y, point.first * (256.0 / extent),
-            point.second * (256.0 / extent), tile.z, x, y);
-        return from_world(x, y);
-    }
-
-    TileBox tiles(const Box& box, uint8_t zoom, double distance, double minimumTiles) const {
-        const auto [left, bottom] = world_at(box[0], box[1]);
-        const auto [right, top] = world_at(box[2], box[3]);
-        const double width = std::ldexp(2 * world, -zoom);
-        const auto limit = Archive::world_tiles(zoom)[2];
-        auto index = [&](double value) {
-            return static_cast<int64_t>(std::clamp(std::floor(value), 0.0, static_cast<double>(limit)));
-        };
-        double west = minimumTiles, east = minimumTiles, north = minimumTiles, south = minimumTiles;
-        if (!std::isnan(distance) && distance > 0) {
-            const auto [l, b] = world_at(box[0] - distance, box[1] - distance);
-            const auto [r, t] = world_at(box[2] + distance, box[3] + distance);
-            west = std::max(west, std::ceil((left - l) / width));
-            east = std::max(east, std::ceil((r - right) / width));
-            north = std::max(north, std::ceil((t - top) / width));
-            south = std::max(south, std::ceil((bottom - b) / width));
-        }
-        return {index((left + world) / width - west), index((world - top) / width - north),
-            index((right + world) / width + east), index((world - bottom) / width + south)};
-    }
-};
-
-Box bounds_of(const Paths64& paths, const Frame& frame) {
-    const auto bounds = GetBounds(paths);
-    return {bounds.left / frame.precision, bounds.top / frame.precision,
-        bounds.right / frame.precision, bounds.bottom / frame.precision};
-}
-
-void orient(Path64& ring, bool outer) {
-    if (IsPositive(ring) != outer) std::reverse(ring.begin(), ring.end());
-}
-
-void append_roi(const json& value, const Frame& frame, Paths64& out) {
-    if (value.is_array()) {
-        for (const auto& entry : value) append_roi(entry, frame, out);
-        return;
-    }
-    if (!value.is_object()) return;
-    const auto type = value.value("type", "");
-    if (type == "Polygon" || type == "MultiPolygon") {
-        const auto& coordinates = value.at("coordinates");
-        auto polygon = [&](const json& rings) {
-            if (!rings.is_array() || rings.empty()) error("ROI polygon has no exterior ring");
-            for (size_t i = 0; i < rings.size(); ++i) {
-                const auto& ring = rings[i];
-                if (!ring.is_array() || ring.size() < 4 || ring.front() != ring.back()) {
-                    error("ROI rings must be closed with at least four positions");
-                }
-                Path64 path;
-                for (const auto& point : ring) {
-                    path.push_back(frame.snap(point.at(0).get<double>(), point.at(1).get<double>()));
-                }
-                path.pop_back();
-                if (Area(path) == 0) error("ROI ring has zero area");
-                orient(path, i == 0);
-                out.push_back(std::move(path));
-            }
-        };
-        if (type == "Polygon") polygon(coordinates);
-        else for (const auto& rings : coordinates) polygon(rings);
-        return;
-    }
-    if (value.contains("geometry")) append_roi(value["geometry"], frame, out);
-    if (value.contains("features")) append_roi(value["features"], frame, out);
-}
-
-bool inside(const Point64& point, const Paths64& mask) {
-    int winding = 0;
-    for (const auto& ring : mask) {
-        const auto state = PointInPolygon(point, ring);
-        if (state == PointInPolygonResult::IsOn) return true;
-        if (state == PointInPolygonResult::IsInside) winding += IsPositive(ring) ? 1 : -1;
-    }
-    return winding != 0;
-}
+using namespace pm_scan;
 
 class TempFile {
 public:
@@ -436,6 +154,26 @@ struct Group {
     bool matched = false;
 };
 
+json polygon_center(const Paths64& paths, const Frame& frame) {
+    long double area = 0, x = 0, y = 0;
+    const auto origin = paths.front().front();
+    for (const auto& path : paths) {
+        for (size_t i = 0; i < path.size(); ++i) {
+            const auto& a = path[i];
+            const auto& b = path[(i + 1) % path.size()];
+            const long double ax = a.x - origin.x, ay = a.y - origin.y;
+            const long double bx = b.x - origin.x, by = b.y - origin.y;
+            const long double wedge = ax * by - ay * bx;
+            area += wedge;
+            x += (ax + bx) * wedge;
+            y += (ay + by) * wedge;
+        }
+    }
+    if (area == 0) error("Cannot center a zero-area polygon");
+    return {static_cast<double>((origin.x + x / (3 * area)) / frame.precision),
+        static_cast<double>((origin.y + y / (3 * area)) / frame.precision)};
+}
+
 class PolygonOutput {
 public:
     PolygonOutput(const std::string& prefix, const std::string& format, const Frame& frame)
@@ -477,6 +215,7 @@ public:
             {"coordinates", single ? std::move(polygons[0]) : std::move(polygons)}}},
             {"properties", properties}, {"layer", layer}, {"zoom", zoom},
             {"stable_id", identity}, {"tiles", std::move(tiles)}};
+        if (options.canonicalHexagons) record["center"] = polygon_center(paths, frame_);
         if (!id.is_null()) record["id"] = id;
         if (!status.empty()) record["roi_status"] = status;
         if (format_ != "jsonl" && count != 0) file_.out << ',';
@@ -532,49 +271,6 @@ private:
     TempFile file_;
 };
 
-json polygon_identity(const pm_vector::VectorFeature& feature, const Options& options,
-    const json& canonical) {
-    auto has_id = [&](const std::string& name) {
-        const auto it = feature.properties.find(name);
-        return it != feature.properties.end() &&
-            (it->is_number_integer() || (it->is_string() && !it->get_ref<const std::string&>().empty()));
-    };
-    if (!options.idProperty.empty()) {
-        if (has_id(options.idProperty)) return {{"fields", {options.idProperty}},
-            {"values", {feature.properties[options.idProperty]}}};
-        return nullptr;
-    }
-    if (canonical.is_array() && !canonical.empty()) {
-        json values = json::array();
-        for (const auto& name : canonical) {
-            if (!name.is_string() || !has_id(name.get<std::string>())) break;
-            values.push_back(feature.properties[name.get<std::string>()]);
-        }
-        if (values.size() == canonical.size()) return {{"fields", canonical}, {"values", values}};
-    }
-    if (feature.id) return {{"feature_id", *feature.id}};
-    for (const char* name : {"cell_id", "barcode"}) {
-        if (has_id(name)) return {{"fields", {name}}, {"values", {feature.properties[name]}}};
-    }
-    return nullptr;
-}
-
-double known_polygon_margin(const json& metadata, uint8_t zoom) {
-    const auto hint = metadata.value("polygon_pyramid_hint", json::object());
-    const auto source = metadata.value("polygon_source", json::object());
-    if (!hint.is_object() || !source.is_object()) return 0;
-    const auto mode = hint.value("boundary_mode", "");
-    if (mode == "buffer_clip_duplicate") {
-        const auto buffer = hint.value("buffer_screen_px", 0.0);
-        return std::ceil(buffer / 256.0);
-    }
-    if (mode == "single_tile_no_duplication" && source.value("geometry_backend", "") == "hexgrid") {
-        const auto parameters = source.value("parameters", json::object());
-        return std::ceil(parameters.value("hex_grid_dist_scaled", 0.0) /
-            (std::sqrt(3.0) * std::ldexp(2 * world, -zoom)));
-    }
-    return 0;
-}
 
 } // namespace
 
@@ -591,6 +287,10 @@ void run(const std::string& source, const std::string& prefix, const Options& op
     if (!std::isnan(options.polygonMargin) &&
         (!std::isfinite(options.polygonMargin) || options.polygonMargin < 0)) {
         error("--polygon-margin must be a finite nonnegative coordinate distance");
+    }
+    if (options.canonicalHexagons && (options.geometry != "polygons" || options.keepTileRecords ||
+        options.clipToRoi || options.polygonFormat != "jsonl" || options.coordinates != "tissue")) {
+        error("--canonical-hexagons requires --geometry polygons and complete tissue-coordinate JSONL polygons");
     }
     const bool hasRoi = options.hasBounds || !options.regionFile.empty();
     if (!hasRoi && (options.clipToRoi || options.roiStatus)) {
@@ -631,19 +331,15 @@ void run(const std::string& source, const std::string& prefix, const Options& op
     if (points) pointOut = std::make_unique<PointOutput>(prefix, options.missingValue);
     if (polygons) polygonOut = std::make_unique<PolygonOutput>(prefix, options.polygonFormat, frame);
 
-    const auto sourceHint = archive.metadata.value("polygon_source", json::object());
-    const auto pyramidHint = archive.metadata.value("polygon_pyramid_hint", json::object());
-    const auto canonical = sourceHint.is_object() && sourceHint.contains("canonical_id_fields")
-        ? sourceHint["canonical_id_fields"]
-        : (pyramidHint.is_object() ? pyramidHint.value("canonical_id_fields", json::array()) : json::array());
+    const auto canonical = polygon_id_fields(archive.metadata);
 
     for (int z = minZoom; z <= maxZoom; ++z) {
         const auto zoom = static_cast<uint8_t>(z);
         if (!archive.has_zoom(zoom)) error("PMTiles has no tiles at zoom %d", z);
         if (hasRoi && mask.empty()) continue;
-        const bool nearby = hasRoi && !options.fullZoomScan;
+        const bool nearby = hasRoi && !options.fullZoomScan && !options.canonicalHexagons;
         const auto initial = nearby ? frame.tiles(bounds, zoom, options.polygonMargin,
-            std::max(std::isnan(options.polygonMargin) ? 1.0 : 0.0,
+            std::max(polygons && std::isnan(options.polygonMargin) ? 1.0 : 0.0,
                 polygons ? known_polygon_margin(archive.metadata, zoom) : 0.0))
             : Archive::world_tiles(zoom);
 
@@ -674,7 +370,7 @@ void run(const std::string& source, const std::string& prefix, const Options& op
                         }
                     }
                     if (!polygons || feature.polygons.empty()) return;
-                    const auto identity = polygon_identity(feature, options, canonical);
+                    const auto identity = polygon_identity(feature, options.idProperty, canonical);
                     Piece piece{{}, std::move(feature.properties), feature.id ? json(*feature.id) : json(),
                         tile.x, tile.y, feature.ordinal};
                     for (const auto& polygon : feature.polygons) {
@@ -693,6 +389,7 @@ void run(const std::string& source, const std::string& prefix, const Options& op
                         }
                     }
                     if (piece.paths.empty()) return;
+                    if (options.canonicalHexagons && identity.is_null()) error("Hexagon has no stable ID");
                     if (options.keepTileRecords || identity.is_null()) {
                         std::vector<Piece> records;
                         records.push_back(std::move(piece));
@@ -708,7 +405,7 @@ void run(const std::string& source, const std::string& prefix, const Options& op
                         group.matched = true;
                         for (const auto& known : group.pieces) follow(known);
                     }
-                });
+                }, {});
             });
         };
 
@@ -736,6 +433,7 @@ void run(const std::string& source, const std::string& prefix, const Options& op
                 }
             }
             if (conflict) {
+                if (options.canonicalHexagons) error("Conflicting hexagon properties for ID %s", key.second.c_str());
                 if (conflicts.insert(key.first).second) {
                     warning("Conflicting polygon attributes in layer %s at z%d; preserving those tile records",
                         key.first.c_str(), z);

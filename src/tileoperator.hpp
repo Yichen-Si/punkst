@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <map>
 #include <unordered_map>
@@ -99,6 +100,8 @@ public:
             parseHeaderLine();
         }
     }
+    TileOperator(LoadedTileIndexData index, std::string rasterRecords,
+        std::array<int32_t, 4> pixelBounds, int32_t blockWidth, int32_t threads, std::string rasterPath = {});
     ~TileOperator() {
         closeTextStream();
     }
@@ -341,6 +344,10 @@ private:
         bool binaryOutput, FILE* fp, int fdMain, int fdIndex, long& currentOffset) const;
 
     std::string dataFile_, indexFile_;
+    std::string analysisRaster_;
+    std::optional<std::array<int32_t, 4>> analysisRasterBounds_;
+    int32_t analysisBlockWidth_ = 0;
+    std::unique_ptr<std::istream> openSpatialInput() const;
     std::ifstream dataStream_;
     GzHandle gzDataStream_ = nullptr;
     bool textStreamOpen_ = false;
@@ -413,6 +420,7 @@ private:
     void parseHeaderLine();
     // Load index
     void loadIndex(const std::string& indexFile);
+    void initializeIndex(const LoadedTileIndexData& loaded, const std::string& indexFile);
     void loadIndexLegacy(const std::string& indexFile);
     // Jump to the beginning of a block
     void openBlock(TileInfo& blk);
@@ -552,6 +560,9 @@ private:
     };
     // Populate TileGeom from TileInfo
     void initTileGeom(const TileInfo& blk, TileGeom& out) const;
+    TileGeom analysisHalo(const TileGeom& core, int64_t padding) const;
+    void visitAnalysisHalo(const TileGeom& window, std::istream& in,
+        const std::function<void(uint32_t, const TopProbs&)>& visit) const;
     uint64_t estimateRasterBytes(const TileInfo& blk, size_t bytesPerPixel, size_t bytesPerRecord = 0) const;
 
     struct DenseTile {
@@ -683,6 +694,7 @@ private:
         uint64_t keptArea = 0;
         TileArray<uint32_t> pixelCid;
         std::vector<uint32_t> compArea;
+        std::vector<double> compMass;
         std::vector<PixBox> compBox;
         std::vector<uint8_t> compTouchesBorder;
         std::vector<uint32_t> leftCid;
@@ -702,6 +714,7 @@ private:
         uint64_t maskArea = 0;
         std::vector<uint32_t> interiorCompAreas;
         std::vector<uint32_t> borderCompAreas;
+        std::vector<double> borderCompMass;
         std::vector<uint32_t> borderSourceCid;
         std::vector<PixBox> borderSourceBox;
         std::vector<PolygonFragment> interiorPolys;
@@ -726,13 +739,14 @@ private:
 
     struct BorderMergeResult {
         std::vector<uint64_t> rootArea;
+        std::vector<double> rootMass;
         std::vector<int32_t> rootFactor;
         std::vector<std::vector<BorderComponentRef>> rootMembers;
     };
 
     /* tile loader */
     // load all (factor, prob) entries
-    void loadSoftMaskTileData(const TileInfo& blk, std::ifstream& in,
+    void loadSoftMaskTileData(const TileInfo& blk, std::istream& in,
         float minPixelProb, bool keepRecords,
         bool keepFactorEntries, bool keepFactorMass, SoftMaskTileData& out,
         uint64_t& nOutOfRangeIgnored, uint64_t& nBadFactorIgnored,
@@ -740,7 +754,7 @@ private:
         std::vector<double>* histGlobal = nullptr) const;
     // store the top label of each pixel in a dense array
     //     (Populate DenseTile::lab but not DenseTile::boundary)
-    void loadDenseTile(const TileInfo& blk, std::ifstream& in,
+    void loadDenseTile(const TileInfo& blk, std::istream& in,
         DenseTile& out, uint8_t bg,
         uint64_t& nOutOfRangeIgnored, uint64_t& nBadLabelIgnored) const;
 

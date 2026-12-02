@@ -3,6 +3,7 @@
 
 #include "punkst.h"
 #include "pmtiles_export.hpp"
+#include "weighted_tiles.hpp"
 #include "tileoperator.hpp"
 
 int32_t cmdExportPmtiles(int32_t argc, char** argv) {
@@ -25,10 +26,18 @@ int32_t cmdExportPmtiles(int32_t argc, char** argv) {
 
     TileOperator::ExportPmtilesOptions options;
     pm_export::Options genericOptions;
-    bool generic = false;
+    bool generic = false, binary = false;
+    pm_scan::PointOptions pointOptions;
     std::string polygonMargin;
     ParamList pl;
-    pl.add_option("generic", "Export generic vector points and polygons", generic)
+    pl.add_option("binary", "Export indexed molecule binary with count support", binary)
+      .add_option("pmtiles-layer", "Point layer for binary export", pointOptions.layer)
+      .add_option("pmtiles-feature-field", "Feature property for binary export", pointOptions.gene)
+      .add_option("pmtiles-count-field", "Molecule count property for binary export", pointOptions.count)
+      .add_option("pmtiles-factor-prefix", "Ordered model prefixes for binary export", pointOptions.factors)
+      .add_option("K", "Full factor counts for binary export", pointOptions.factorCounts)
+      .add_option("generic", "Export generic vector points and polygons", generic)
+      .add_option("canonical-hexagons", "Emit one polygon with center per stable hexagon ID", genericOptions.canonicalHexagons)
       .add_option("geometry", "Generic geometry selection: points, polygons, both", genericOptions.geometry)
       .add_option("polygon-format", "Generic polygon output: jsonl, json, geojson", genericOptions.polygonFormat)
       .add_option("missing-value", "Missing-value marker for the generic points TSV (default: .)", genericOptions.missingValue)
@@ -78,6 +87,10 @@ int32_t cmdExportPmtiles(int32_t argc, char** argv) {
         error("%s: either --in or --in-data must be specified", __func__);
     }
 
+    if (binary && (generic || polygon)) error("--binary cannot be combined with --generic or --polygon");
+    if (!binary) for (const char* flag : {"pmtiles-layer", "pmtiles-feature-field", "pmtiles-count-field", "pmtiles-factor-prefix", "K"}) {
+        if (pl.was_provided(flag)) error("--%s requires --binary", flag);
+    }
     if (generic) {
         for (const char* flag : {"polygon", "tile-size", "prob-digits", "coord-digits",
                                  "extract-region-scale", "zmin", "zmax"}) {
@@ -113,10 +126,32 @@ int32_t cmdExportPmtiles(int32_t argc, char** argv) {
         pm_export::run(inData, outPrefix, genericOptions);
         return 0;
     }
-    for (const char* flag : {"geometry", "polygon-format", "missing-value", "coordinates", "layer", "zoom-min",
+    for (const char* flag : {"canonical-hexagons", "geometry", "polygon-format", "missing-value", "coordinates", "layer", "zoom-min",
                              "zoom-max", "id-property", "roi-status", "clip-to-roi",
                              "keep-tile-records", "full-zoom-scan", "polygon-margin"}) {
         if (pl.was_provided(flag)) error("--%s requires --generic", flag);
+    }
+
+    if (binary) {
+        const int bounds = pl.was_provided("xmin") + pl.was_provided("xmax") +
+            pl.was_provided("ymin") + pl.was_provided("ymax");
+        if (bounds && (bounds != 4 || !std::isfinite(xmin) || !std::isfinite(xmax) ||
+            !std::isfinite(ymin) || !std::isfinite(ymax) || xmin >= xmax || ymin >= ymax))
+            error("Supply four finite rectangle bounds with increasing endpoints");
+        if (pl.was_provided("zmin") != pl.was_provided("zmax") ||
+            (pl.was_provided("zmin") && (!std::isfinite(zmin) || !std::isfinite(zmax) || zmin >= zmax)))
+            error("Supply finite --zmin and --zmax with zmin < zmax");
+        for (const char* flag : {"prob-digits", "coord-digits", "extract-region-scale"}) {
+            if (pl.was_provided(flag)) error("--%s is unsupported with --binary", flag);
+        }
+        pointOptions.source = inData;
+        pointOptions.roi = extractRegionGeoJSON;
+        pointOptions.zoom = zoom;
+        const std::vector<pm_scan::Box> boxes = bounds
+            ? std::vector<pm_scan::Box>{{xmin, ymin, xmax, ymax}} : std::vector<pm_scan::Box>{};
+        weighted_tiles::export_pmtiles(pointOptions, outPrefix, pl.was_provided("tile-size") ? tileSize : 500,
+            boxes, zmin, zmax);
+        return 0;
     }
 
     options.polygon = polygon;

@@ -634,8 +634,12 @@ void decode_string_column(PropertyColumn& column, const uint8_t*& ptr, const uin
     }
 }
 
-void skip_property_column(const uint8_t*& ptr, const uint8_t* end, const char* funcName) {
-    const uint64_t numStreams = read_varint(ptr, end, funcName);
+void skip_property_column(const uint8_t*& ptr, const uint8_t* end,
+    const ColumnSchema& schema, const char* funcName) {
+    // Strings encode their stream count. Fixed-width columns encode only
+    // the value stream and, for nullable columns, the presence stream.
+    const uint64_t numStreams = schema.type == ScalarType::STRING
+        ? read_varint(ptr, end, funcName) : 1 + schema.nullable;
     for (uint64_t streamIdx = 0; streamIdx < numStreams; ++streamIdx) {
         if (ptr + 2 > end) {
             error("%s: truncated property stream header", funcName);
@@ -1075,7 +1079,8 @@ std::string rewrite_point_tile_layer_name(const std::string& rawTile,
     return out;
 }
 
-void visit_features(const std::string& rawTile, const pm_vector::FeatureVisitor& visitor) {
+void visit_features(const std::string& rawTile, const pm_vector::FeatureVisitor& visitor,
+    const std::function<bool(const std::string&)>& includeProperty) {
     const auto* ptr = reinterpret_cast<const uint8_t*>(rawTile.data());
     const auto* end = ptr + rawTile.size();
     while (ptr < end) {
@@ -1164,8 +1169,13 @@ void visit_features(const std::string& rawTile, const pm_vector::FeatureVisitor&
                 }
                 continue;
             }
+            const bool include = !includeProperty || includeProperty(field);
             if (code == 10 || code == 11 || code == 24 || code == 25 || code >= 28) {
                 const auto schema = decode_column_type(code);
+                if (!include) {
+                    skip_property_column(ptr, limit, schema, __func__);
+                    continue;
+                }
                 PropertyColumn column(schema.type, schema.nullable);
                 if (schema.type == ScalarType::BOOLEAN) decode_boolean_column(column, ptr, limit, features.size());
                 if (schema.type == ScalarType::FLOAT) decode_float_column(column, ptr, limit, features.size());
@@ -1191,6 +1201,7 @@ void visit_features(const std::string& rawTile, const pm_vector::FeatureVisitor&
                 (type == 26 && (count > bytes / 8 || bytes != count * 8))) {
                 error("Unsupported MLT scalar stream encoding");
             }
+            if (!include) continue;
             size_t read = 0;
             for (size_t i = 0; i < features.size(); ++i) {
                 if (!present.empty() && !present[i]) continue;
@@ -1392,7 +1403,8 @@ DecodedPointTile decode_point_tile(const std::string& rawTile) {
 
 DecodedPointTile decode_point_tile_select(
     const std::string& rawTile,
-    const std::vector<std::string>& includeColumns) {
+    const std::vector<std::string>& includeColumns,
+    const std::function<bool(const std::string&)>& includeProperty) {
     const std::unordered_set<std::string> include(includeColumns.begin(), includeColumns.end());
     DecodedPointTile out;
     const uint8_t* ptr = reinterpret_cast<const uint8_t*>(rawTile.data());
@@ -1460,7 +1472,7 @@ DecodedPointTile decode_point_tile_select(
         }
         src.schema.name.assign(reinterpret_cast<const char*>(ptr), static_cast<size_t>(colNameLen));
         ptr += static_cast<size_t>(colNameLen);
-        if (include.count(src.schema.name) != 0) {
+        if (include.count(src.schema.name) != 0 || (includeProperty && includeProperty(src.schema.name))) {
             src.selectedIndex = out.schema.columns.size();
             out.schema.columns.push_back(src.schema);
             out.tile.columns.emplace_back(src.schema.type, src.schema.nullable);
@@ -1502,7 +1514,7 @@ DecodedPointTile decode_point_tile_select(
 
     for (const auto& src : sourceColumns) {
         if (src.selectedIndex == static_cast<size_t>(-1)) {
-            skip_property_column(ptr, layerEnd, __func__);
+            skip_property_column(ptr, layerEnd, src.schema, __func__);
             continue;
         }
         auto& column = out.tile.columns[src.selectedIndex];

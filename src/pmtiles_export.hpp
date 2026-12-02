@@ -18,6 +18,7 @@ struct Options {
     std::array<double, 4> bounds{};
     bool hasBounds = false;
     bool roiStatus = false;
+    bool canonicalHexagons = false;
     bool clipToRoi = false;
     bool keepTileRecords = false;
     bool fullZoomScan = false;

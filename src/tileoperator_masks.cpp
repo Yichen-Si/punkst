@@ -335,6 +335,7 @@ TileOperator::BorderMergeResult TileOperator::mergeSoftMaskTileBorders(
 
     BorderMergeResult out;
     out.rootArea.assign(totalBorderComps, 0);
+    if (analysisBlockWidth_ > 0) out.rootMass.assign(totalBorderComps, 0.0);
     out.rootFactor.assign(totalBorderComps, -1);
     out.rootMembers.resize(totalBorderComps);
     if (totalBorderComps == 0) {
@@ -408,7 +409,8 @@ TileOperator::BorderMergeResult TileOperator::mergeSoftMaskTileBorders(
             for (size_t cid = 0; cid < factorRes.borderCompAreas.size(); ++cid) {
                 const size_t gid = base + cid;
                 const size_t root = dsu.parent[gid];
-                out.rootArea[root] += static_cast<uint64_t>(factorRes.borderCompAreas[cid]);
+                out.rootArea[root] += factorRes.borderCompAreas[cid];
+                if (!factorRes.borderCompMass.empty()) out.rootMass[root] += factorRes.borderCompMass[cid];
                 if (out.rootFactor[root] < 0) out.rootFactor[root] = factorRes.factor;
                 else if (out.rootFactor[root] != factorRes.factor) {
                     error("%s: Label mismatch after seam union", __func__);
@@ -480,17 +482,8 @@ void TileOperator::profileSoftFactorMasks(const std::string& outPrefix,
     const auto t0 = std::chrono::steady_clock::now();
     Stage1Accum stage1Global(K_);
 
-    auto openTileStream = [&]() {
-        std::ifstream in;
-        if (mode_ & 0x1) in.open(dataFile_, std::ios::binary);
-        else in.open(dataFile_);
-        if (!in.is_open()) {
-            error("%s: Error opening input data file: %s", __func__, dataFile_.c_str());
-        }
-        return in;
-    };
 
-    auto processStage1Tile = [&](size_t bi, std::ifstream& in, Stage1Accum& accum) {
+    auto processStage1Tile = [&](size_t bi, std::istream& in, Stage1Accum& accum) {
         const TileInfo& blk = blocks_[bi];
         SoftMaskTileData tileData;
         loadSoftMaskTileData(blk, in, minPixelProb, true, true, true, tileData,
@@ -528,7 +521,8 @@ void TileOperator::profileSoftFactorMasks(const std::string& outPrefix,
         scheduler.run(blocks_.size(), "Focal mask", [&](size_t i) {
             return estimateRasterBytes(blocks_[i], 32, (120 + 16 * k_));
         }, [&](size_t i, size_t) {
-            auto in = openTileStream();
+            auto stream = openSpatialInput();
+            auto& in = *stream;
             Stage1Accum local(K_);
             processStage1Tile(i, in, local);
             const std::lock_guard<std::mutex> lock(reduce);
@@ -636,7 +630,7 @@ void TileOperator::profileSoftFactorMasks(const std::string& outPrefix,
 
     Stage3Accum stage3Global(nSelected, nPairs);
 
-    auto processStage3Tile = [&](size_t bi, std::ifstream& in, Stage3Accum& accum) {
+    auto processStage3Tile = [&](size_t bi, std::istream& in, Stage3Accum& accum) {
         const TileInfo& blk = blocks_[bi];
         SoftMaskTileData tileData;
         uint64_t ignoredOutOfRange = 0;
@@ -713,7 +707,8 @@ void TileOperator::profileSoftFactorMasks(const std::string& outPrefix,
         scheduler.run(blocks_.size(), "Mask overlap", [&](size_t i) {
             return estimateRasterBytes(blocks_[i], 32 + nSelected, (120 + 16 * k_));
         }, [&](size_t i, size_t) {
-            auto in = openTileStream();
+            auto stream = openSpatialInput();
+            auto& in = *stream;
             Stage3Accum local(nSelected, nPairs);
             processStage3Tile(i, in, local);
             const std::lock_guard<std::mutex> lock(reduce);
@@ -837,17 +832,16 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
     std::vector<SoftMaskTileResult> perTile(blocks_.size());
     StageAccum globalAccum(K_);
 
-    auto openTileStream = [&]() {
-        std::ifstream in;
-        if (mode_ & 0x1) in.open(dataFile_, std::ios::binary);
-        else in.open(dataFile_);
-        if (!in.is_open()) {
-            error("%s: Error opening input data file: %s", __func__, dataFile_.c_str());
-        }
-        return in;
-    };
 
-    auto processTile = [&](size_t bi, std::ifstream& in, StageAccum& accum) {
+    const bool withHalo = analysisBlockWidth_ > 0;
+    int64_t halo = std::max<int64_t>(1, radius);
+    for (const auto step : morphologySteps) halo += std::abs(static_cast<int64_t>(step)) / 2;
+    const int64_t haloWidth = analysisBlockWidth_ + 2 * halo;
+    if (withHalo && (haloWidth > 65535 || haloWidth * haloWidth > maxRamBytes_ / 48)) {
+        error("Soft-mask halo exceeds the raster memory budget");
+    }
+
+    auto processTile = [&](size_t bi, std::istream& in, StageAccum& accum) {
         const TileInfo& blk = blocks_[bi];
         SoftMaskTileResult tileOut;
         initTileGeom(blk, tileOut.geom);
@@ -858,8 +852,23 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
         }
 
         SoftMaskTileData tileData;
-        loadSoftMaskTileData(blk, in, minPixelProb, false, true, true, tileData,
-            accum.outOfRange, accum.badFactor, &accum.collisions, nullptr);
+        if (withHalo) {
+            tileData.geom = analysisHalo(tileOut.geom, halo);
+            tileData.seenLocal.assign(tileData.geom.W * tileData.geom.H, 0);
+            visitAnalysisHalo(tileData.geom, in, [&](uint32_t pixel, const TopProbs& values) {
+                tileData.seenLocal[pixel] = 1;
+                for (size_t i = 0; i < values.ks.size(); ++i) {
+                    const auto factor = values.ks[i];
+                    const auto probability = values.ps[i];
+                    if (factor < 0 || factor >= K_ || probability < minPixelProb) continue;
+                    tileData.factorEntries[factor].emplace_back(pixel, probability);
+                    tileData.factorMass[factor] += probability;
+                }
+            });
+        } else {
+            loadSoftMaskTileData(blk, in, minPixelProb, false, true, true, tileData,
+                accum.outOfRange, accum.badFactor, &accum.collisions, nullptr);
+        }
 
         std::vector<int32_t> factorsToProcess;
         factorsToProcess.reserve(tileData.factorMass.size());
@@ -884,15 +893,27 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
             if (it == tileData.factorEntries.end()) {
                 continue;
             }
-            buildDenseFactorRaster(it->second, nPix, dense);
-            buildSoftMaskBinary(dense, tileData.seenLocal, tileOut.geom.W, tileOut.geom.H, radius, neighborhoodThreshold, maskConfig, mask);
-
-            BinaryMaskCCL ccl = buildBinaryMaskCCL4(mask, dense, tileOut.geom.W, tileOut.geom.H, static_cast<double>(minComponentArea));
+            const auto& window = tileData.geom;
+            buildDenseFactorRaster(it->second, window.W * window.H, dense);
+            buildSoftMaskBinary(dense, tileData.seenLocal, window.W, window.H,
+                radius, neighborhoodThreshold, maskConfig, mask);
+            if (withHalo) {
+                for (size_t y = 0; y < tileOut.geom.H; ++y) {
+                    const size_t from = (y + halo) * window.W + halo;
+                    const size_t to = y * tileOut.geom.W;
+                    std::copy_n(mask.begin() + from, tileOut.geom.W, mask.begin() + to);
+                    std::copy_n(dense.begin() + from, tileOut.geom.W, dense.begin() + to);
+                }
+                mask.resize(nPix);
+                dense.resize(nPix);
+            }
+            BinaryMaskCCL ccl = buildBinaryMaskCCL4(mask, dense, tileOut.geom.W, tileOut.geom.H,
+                withHalo ? 0.0 : static_cast<double>(minComponentArea));
             if (ccl.ncomp == 0 || ccl.keptArea == 0) continue;
 
             SoftMaskTileFactorResult factorOut;
             factorOut.factor = factor;
-            factorOut.maskArea = ccl.keptArea;
+            if (!withHalo) factorOut.maskArea = ccl.keptArea;
             std::vector<uint32_t> borderRemap(ccl.ncomp, INVALID);
             std::vector<uint32_t> borderCidOrder;
             if (!skipBoundaries) {
@@ -903,8 +924,11 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
                     borderRemap[cid] = static_cast<uint32_t>(factorOut.borderCompAreas.size());
                     borderCidOrder.push_back(cid);
                     factorOut.borderCompAreas.push_back(ccl.compArea[cid]);
+                    if (withHalo) factorOut.borderCompMass.push_back(ccl.compMass[cid]);
                 } else {
+                    if (withHalo && ccl.compMass[cid] < minComponentArea) continue;
                     factorOut.interiorCompAreas.push_back(ccl.compArea[cid]);
+                    if (withHalo) factorOut.maskArea += ccl.compArea[cid];
                 }
                 if (!skipBoundaries) {
                     Clipper2Lib::Paths64 polys;
@@ -963,9 +987,11 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
         TileWorkScheduler scheduler(threads_, maxRamBytes_);
         std::mutex reduce;
         scheduler.run(blocks_.size(), "Soft factor mask", [&](size_t i) {
-            return estimateRasterBytes(blocks_[i], 48, (32 + 16 * k_));
+            if (!withHalo) return estimateRasterBytes(blocks_[i], 48, 32 + 16 * k_);
+            return tile_memory_bytes(haloWidth * static_cast<long double>(haloWidth) * (48 + 16L * k_));
         }, [&](size_t i, size_t) {
-            auto in = openTileStream();
+            auto stream = openSpatialInput();
+            auto& in = *stream;
             StageAccum local(K_);
             processTile(i, in, local);
             const std::lock_guard<std::mutex> lock(reduce);
@@ -1004,6 +1030,10 @@ void TileOperator::softFactorMask(const std::string& outPrefix,
     for (size_t root = 0; root < borderMerge.rootFactor.size(); ++root) {
         const int32_t factor = borderMerge.rootFactor[root];
         if (factor < 0 || borderMerge.rootArea[root] == 0) continue;
+        if (withHalo) {
+            if (borderMerge.rootMass[root] < minComponentArea) continue;
+            finalArea[static_cast<size_t>(factor)] += borderMerge.rootArea[root];
+        }
         finalComponents[static_cast<size_t>(factor)] += 1;
         componentHist[static_cast<size_t>(factor)][borderMerge.rootArea[root]] += 1;
         if (skipBoundaries || borderMerge.rootMembers[root].empty()) continue;
@@ -1209,6 +1239,20 @@ void TileOperator::softMaskComposition(const std::string& outPrefix,
         }
     }
 
+    if (analysisRasterBounds_) {
+        tileCandidates.clear();
+        for (const auto& block : blocks_) {
+            auto& candidates = tileCandidates[{block.idx.row, block.idx.col}];
+            for (size_t i = 0; i < masks.size(); ++i) {
+                const auto& bounds = masks[i].region.bbox_f;
+                if (block.idx.xmax >= bounds.xmin && block.idx.xmin <= bounds.xmax &&
+                    block.idx.ymax >= bounds.ymin && block.idx.ymin <= bounds.ymax) {
+                    candidates.push_back({i, RegionTileState::Partial});
+                }
+            }
+        }
+    }
+
     std::vector<size_t> blocksToProcess;
     blocksToProcess.reserve(blocks_.size());
     for (size_t bi = 0; bi < blocks_.size(); ++bi) {
@@ -1242,15 +1286,6 @@ void TileOperator::softMaskComposition(const std::string& outPrefix,
     const auto t0 = std::chrono::steady_clock::now();
     StageAccum globalAccum(K_, nMasks);
 
-    auto openTileStream = [&]() {
-        std::ifstream in;
-        if (mode_ & 0x1) in.open(dataFile_, std::ios::binary);
-        else in.open(dataFile_);
-        if (!in.is_open()) {
-            error("%s: Error opening input data file: %s", __func__, dataFile_.c_str());
-        }
-        return in;
-    };
 
     auto accumulateRecord = [&](StageAccum& accum, size_t maskIdx, const TopProbs& rec) {
         const size_t base = maskIdx * static_cast<size_t>(K_);
@@ -1265,7 +1300,7 @@ void TileOperator::softMaskComposition(const std::string& outPrefix,
         }
     };
 
-    auto processTile = [&](size_t bi, std::ifstream& in, StageAccum& accum) {
+    auto processTile = [&](size_t bi, std::istream& in, StageAccum& accum) {
         const TileInfo& blk = blocks_[bi];
         const TileKey tileKey{blk.idx.row, blk.idx.col};
         const auto candIt = tileCandidates.find(tileKey);
@@ -1317,7 +1352,7 @@ void TileOperator::softMaskComposition(const std::string& outPrefix,
                     const size_t x = stored.localIdx % tileData.geom.W;
                     const float px = (tileData.geom.pixX0 + static_cast<double>(x) + 0.5) * pixelResolution;
                     const float py = (tileData.geom.pixY0 + static_cast<double>(y) + 0.5) * pixelResolution;
-                    if (!masks[maskIdx].region.containsPoint(px, py, &tileData.geom.key)) continue;
+                    if (!masks[maskIdx].region.containsPoint(px, py, analysisRasterBounds_ ? nullptr : &tileData.geom.key)) continue;
                 }
                 accumulateRecord(accum, maskIdx, stored.rec);
             }
@@ -1335,7 +1370,8 @@ void TileOperator::softMaskComposition(const std::string& outPrefix,
         scheduler.run(blocksToProcess.size(), "Mask composition", [&](size_t i) {
             return estimateRasterBytes(blocks_[blocksToProcess[i]], 4, (120 + 16 * k_)) + tile_memory_bytes(8.L * K_ * nMasks);
         }, [&](size_t i, size_t) {
-            auto in = openTileStream();
+            auto stream = openSpatialInput();
+            auto& in = *stream;
             StageAccum local(K_, nMasks);
             processTile(blocksToProcess[i], in, local);
             const std::lock_guard<std::mutex> lock(reduce);
@@ -1429,17 +1465,8 @@ void TileOperator::hardFactorMask(const std::string& outPrefix, uint32_t minComp
     std::vector<TileCCL> perTile(blocks_.size());
     StageAccum globalAccum(K_);
 
-    auto openTileStream = [&]() {
-        std::ifstream in;
-        if (mode_ & 0x1) in.open(dataFile_, std::ios::binary);
-        else in.open(dataFile_);
-        if (!in.is_open()) {
-            error("%s: Error opening input data file: %s", __func__, dataFile_.c_str());
-        }
-        return in;
-    };
 
-    auto processTile = [&](size_t bi, std::ifstream& in, StageAccum& accum) {
+    auto processTile = [&](size_t bi, std::istream& in, StageAccum& accum) {
         DenseTile dense;
         loadDenseTile(blocks_[bi], in, dense, BG, accum.outOfRange, accum.badLabel);
         perTile[bi] = tileLocalCCL(dense, BG, nullptr, !skipBoundaries,
@@ -1459,7 +1486,8 @@ void TileOperator::hardFactorMask(const std::string& outPrefix, uint32_t minComp
         scheduler.run(blocks_.size(), "Hard factor mask", [&](size_t i) {
             return estimateRasterBytes(blocks_[i], 48, usesRasterResolutionOverride() ? 192 : 0);
         }, [&](size_t i, size_t) {
-            auto in = openTileStream();
+            auto stream = openSpatialInput();
+            auto& in = *stream;
             StageAccum local(K_);
             processTile(i, in, local);
             const std::lock_guard<std::mutex> lock(reduce);

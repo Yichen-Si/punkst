@@ -1,8 +1,20 @@
 # tiles2rois
 
-**`tiles2rois` aggregates tiled transcript counts into GeoJSON-defined ROIs.**
+**`tiles2rois` aggregates transcript counts into polygonal ROIs.**
 
-The input is a tiled transcript TSV and index, typically produced by `pts2tiles`. The ROI file is a GeoJSON `Feature` or `FeatureCollection` containing `Polygon` or `MultiPolygon` geometries in the same coordinate system as the transcript coordinates. Each output row is one ROI with sparse feature counts.
+For indexed TSV input, supply a tiled transcript TSV and index, typically produced by `pts2tiles`. The GeoJSON ROI file is a `Feature` or `FeatureCollection` containing `Polygon` or `MultiPolygon` geometries in the same coordinate system as the transcript coordinates. Each output row is one ROI with sparse feature counts.
+
+For PMTiles input, use `--pmtiles molecules.pmtiles` for the transcript
+points to count. Choose exactly one source for the polygons that define
+the regions of interest (ROIs).
+
+- `--geojson regions.geojson` reads the ROI polygons from a GeoJSON file.
+- `--pmtiles-domain cells.pmtiles` reads the ROI polygons from a separate
+  PMTiles archive, such as one containing cell boundaries or hexagons.
+
+The transcript points and ROI polygons must use the same coordinate system.
+The command counts transcripts inside each ROI separately.
+[PMTiles region aggregation examples](pmtiles.md#aggregate-molecules-by-region-or-grid)
 
 ## Basic Usage
 
@@ -26,6 +38,8 @@ This writes:
 - `${path}/roi_counts.count_hist.tsv`
 
 ## Required Parameters
+
+(These parameters apply to indexed TSV input.)
 
 `--in-tsv` specifies the tiled transcript TSV.
 

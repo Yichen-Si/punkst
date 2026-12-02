@@ -28,12 +28,17 @@ struct PixelDETestOptions {
     uint64_t seed = 1;
 };
 
+namespace pm_scan { class Archive; }
+
 struct PmtilesCdeOptions {
     int32_t zoom = -1;
-    std::string featureField = "feature";
-    std::string countField = "ct";
-    std::string factorPrefix;
+    std::string featureField;
+    std::string countField;
+    std::string factorPrefix, layer;
     int32_t threads = 1;
+    bool scanFeatures = false;
+    mutable std::unordered_map<std::string, std::shared_ptr<pm_scan::Archive>> archives;
+    mutable std::unordered_map<std::string, std::vector<std::string>> featureLists;
 };
 
 struct PmtilesCdeMetadata {
@@ -110,9 +115,19 @@ PmtilesCdeMetadata scanPmtilesCdeMetadata(const std::string& pmtilesPath,
 int32_t inferPmtilesCdeFactorCount(const std::string& pmtilesPath,
                                    const PmtilesCdeOptions& options);
 
+std::vector<std::string> loadCdeFeatureList(const std::string& path);
+
 std::vector<std::string> loadPmtilesCdeFeatures(
     const std::string& pmtilesPath,
     const PmtilesCdeOptions& options);
+
+namespace weighted_tiles { class Reader; }
+
+std::vector<std::unordered_map<int32_t, TileOperator::Slice>> aggWeightedCde(
+    weighted_tiles::Reader& input, size_t model,
+    const std::unordered_map<std::string, int32_t>& featureIndex, double gridSize, double minProb,
+    const std::vector<const PreparedRegionMask2D*>& regions,
+    const std::vector<Eigen::MatrixXd*>& confusions, const std::vector<double*>& residuals);
 
 std::unordered_map<int32_t, TileOperator::Slice> aggOnePmtilesCde(
     const std::string& pmtilesPath,

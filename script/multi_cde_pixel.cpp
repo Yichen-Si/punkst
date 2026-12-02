@@ -1,3 +1,4 @@
+#include "weighted_tiles.hpp"
 #include "punkst.h"
 #include "multi_cde_pixel_common.hpp"
 #include "region_query.hpp"
@@ -292,6 +293,7 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
     bool hasRegionDesign = false;
     std::vector<std::string> regionFiles;
 
+    std::string factorModel;
     ParamList pl;
     pl.add_option("anno-data", "Input pixel files", inData)
       .add_option("anno-index", "Input pixel index files", inIndex)
@@ -303,6 +305,7 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
       .add_option("pmtiles", "Input annotated point PMTiles files (local, http(s), or s3://)", inPmtiles)
       .add_option("contrast", "Contrast design TSV (anno/pts or pmtiles, [region], [label], [confusion], contrasts)", contrastFile)
       .add_option("confusion", "Per-dataset confusion matrices (TSV with K+1 rows/cols)", inConfusion)
+      .add_option("scan-pmtiles-features", "Allow a full PMTiles scan to discover features", pmtilesOptions.scanFeatures)
       .add_option("features", "List of features to test; optional for single-molecule annotation inputs with embedded feature names", dictFile)
       .add_option("grid-size", "Grid size", gridSize, true)
       .add_option("pseudo-rel", "Relative pseudo count fraction w.r.t. null", testOpts.pseudoFracRel)
@@ -314,6 +317,8 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
       .add_option("pmtiles-zoom", "PMTiles zoom level to read (default: archive max zoom)", pmtilesOptions.zoom)
       .add_option("pmtiles-feature-field", "PMTiles point property containing feature names", pmtilesOptions.featureField)
       .add_option("pmtiles-count-field", "PMTiles point property containing count values", pmtilesOptions.countField)
+      .add_option("pmtiles-layer", "Name of the PMTiles point layer", pmtilesOptions.layer)
+      .add_option("factor-model", "Stored model in weighted binary annotation", factorModel)
       .add_option("pmtiles-factor-prefix", "PMTiles K/P column prefix selecting one factor annotation group", pmtilesOptions.factorPrefix)
       .add_option("threads", "Number of threads to use", nThreads)
       .add_option("out", "Output prefix", outPrefix, true)
@@ -337,7 +342,6 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
         pl.print_help_noexit();
         return 1;
     }
-    const bool explicitK = K > 0;
     if (debug_ > 0) {
         logger::Logger::getInstance().setLevel(logger::LogLevel::DEBUG);
     }
@@ -416,7 +420,9 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
 
     std::vector<std::unique_ptr<TileOperator>> tileOps;
     tileOps.resize(n_data);
-    bool hasPmtilesInput = false;
+    bool hasPmtilesInput = false, hasWeightedInput = false;
+    std::vector<std::unique_ptr<weighted_tiles::Reader>> weighted(n_data);
+    std::vector<size_t> weightedModels(n_data, 0);
     for (uint32_t i = 0; i < n_data; ++i) {
         if (!inPmtiles[i].empty()) {
             hasPmtilesInput = true;
@@ -428,25 +434,25 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
         if (inData[i].empty() || inIndex[i].empty()) {
             error("Input row %u must provide either pmtiles or anno/index", i);
         }
-        tileOps[i] = std::make_unique<TileOperator>(inData[i], inIndex[i], "", nThreads);
+        if (weighted_tiles::is_index(inIndex[i])) {
+            if (!inPtsPrefix[i].empty()) error("--pts is unnecessary for weighted binary annotation input");
+            hasWeightedInput = true;
+            weighted[i] = std::make_unique<weighted_tiles::Reader>(inData[i], inIndex[i]);
+            weightedModels[i] = weighted[i]->model(factorModel);
+        } else {
+            tileOps[i] = std::make_unique<TileOperator>(inData[i], inIndex[i], "", nThreads);
+        }
     }
+    if (!hasWeightedInput && !factorModel.empty()) error("--factor-model requires weighted binary input");
     if (hasPmtilesInput) {
+        if (K <= 0) error("--K is required for PMTiles input");
         for (uint32_t i = 0; i < n_data; ++i) {
             if (inPmtiles[i].empty()) {
                 continue;
             }
             const int32_t pmtilesK = inferPmtilesCdeFactorCount(inPmtiles[i], pmtilesOptions);
-            if (pmtilesK <= 0) {
-                continue;
-            }
-            if (K <= 0) {
-                K = pmtilesK;
-            } else if (!explicitK && K != pmtilesK) {
-                error("PMTiles input %u has K=%d in metadata, but previous inputs imply K=%d",
-                      i, pmtilesK, K);
-            } else if (K != pmtilesK) {
-                warning("PMTiles input %u has K=%d in metadata, using explicit --K=%d",
-                        i, pmtilesK, K);
+            if (pmtilesK > 0 && K != pmtilesK) {
+                error("PMTiles input %u has K=%d in metadata, conflicting with --K=%d", i, pmtilesK, K);
             }
         }
     }
@@ -455,6 +461,8 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
         int32_t headerK = 0;
         if (!inPmtiles[i].empty()) {
             continue;
+        } else if (weighted[i]) {
+            headerK = weighted[i]->models[weightedModels[i]].count;
         } else {
             isFeatureInput[i] = tileOps[i]->hasFeatureIndex() ? 1 : 0;
             headerK = tileOps[i]->getFactorCount();
@@ -476,7 +484,7 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
         if (!inPmtiles[i].empty()) {
             continue;
         }
-        if (isFeatureInput[i]) {
+        if (weighted[i] || isFeatureInput[i]) {
             continue;
         }
         if (inPtsPrefix[i].empty()) {
@@ -490,7 +498,9 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
 
     std::vector<std::string> featureList;
     std::unordered_map<std::string, int32_t> featureIndex;
-    if (!dictFile.empty()) {
+    if ((hasPmtilesInput || hasWeightedInput) && !dictFile.empty()) {
+        featureList = loadCdeFeatureList(dictFile);
+    } else if (!dictFile.empty()) {
         lineParserUnival featureParser(icol_x, icol_y, icol_feature, icol_val, dictFile);
         featureParser.getFeatureList(featureList);
     } else {
@@ -503,6 +513,13 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
                         featureIndex[feature] = static_cast<int32_t>(featureList.size());
                         featureList.push_back(feature);
                     }
+                }
+                continue;
+            }
+            if (weighted[i]) {
+                for (const auto& feature : weighted[i]->features) {
+                    if (featureIndex.emplace(feature, static_cast<int32_t>(featureList.size())).second)
+                        featureList.push_back(feature);
                 }
                 continue;
             }
@@ -521,7 +538,10 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
     }
     int32_t M = static_cast<int32_t>(featureList.size());
     if (M == 0) {error("No features found");}
-    lineParserUnival parser(icol_x, icol_y, icol_feature, icol_val, dictFile);
+    lineParserUnival parser(icol_x, icol_y, icol_feature, icol_val, (hasPmtilesInput || hasWeightedInput) ? "" : dictFile);
+    if ((hasPmtilesInput || hasWeightedInput) && !dictFile.empty()) {
+        parser.setFeatureDict(featureList);
+    }
     if (featureIndex.empty()) {
         for (int32_t m = 0; m < M; ++m) {
             featureIndex[featureList[m]] = m;
@@ -571,19 +591,28 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
         notice("Loaded %d pre-computed confusion matrices", n_has_confusion);
     }
 
+    const auto aggregatePoints = [&](uint32_t i, const PreparedRegionMask2D* region,
+                                     Eigen::MatrixXd* confusion, double* residual) {
+        if (weighted[i]) {
+            auto result = aggWeightedCde(*weighted[i], weightedModels[i], featureIndex, gridSize, minProb,
+                {region}, {confusion}, {residual});
+            return std::move(result.front());
+        }
+        return aggOnePmtilesCde(inPmtiles[i], pmtilesOptions, featureIndex, gridSize, minProb, K,
+            region, confusion, residual);
+    };
+
     if (hasRegionDesign) {
         for (uint32_t i = 0; i < n_data; ++i) {
             const bool use_confusion = (has_confusion[i] != 0);
-            if (!inPmtiles[i].empty()) {
+            if (!inPmtiles[i].empty() || weighted[i]) {
                 const int32_t regionTileSize = std::max<int32_t>(1, static_cast<int32_t>(std::ceil(gridSize)));
                 PreparedRegionMask2D region = loadPreparedRegionGeoJSON(regionFiles[i], regionTileSize, regionScale);
                 if (region.empty()) {
                     error("Region is empty after preprocessing for input row %u: %s", i, regionFiles[i].c_str());
                 }
                 RegionLocalAgg local(K, (int)n_data, M, minCount);
-                auto tileAgg = aggOnePmtilesCde(
-                    inPmtiles[i], pmtilesOptions, featureIndex,
-                    gridSize, minProb, K, &region,
+                auto tileAgg = aggregatePoints(i, &region,
                     use_confusion ? nullptr : &local.confusion,
                     use_confusion ? nullptr : &local.residual);
                 mergeTileAggGeneric(tileAgg, static_cast<int>(i), K, testOpts.nPerm, local);
@@ -724,16 +753,14 @@ int32_t cmdConditionalTest(int32_t argc, char** argv) {
     // Process each dataset and collect sufficient statistics
     for (uint32_t i = 0; i < n_data; ++i) {
         const bool use_confusion = (has_confusion[i] != 0);
-        if (!inPmtiles[i].empty()) {
+        if (!inPmtiles[i].empty() || weighted[i]) {
             LocalAgg local(K, (int)n_data, M, minCount);
             Eigen::MatrixXd confusion;
             double residual = 0.0;
             if (!use_confusion) {
                 confusion = Eigen::MatrixXd::Zero(K, K);
             }
-            auto tileAgg = aggOnePmtilesCde(
-                inPmtiles[i], pmtilesOptions, featureIndex,
-                gridSize, minProb, K, nullptr,
+            auto tileAgg = aggregatePoints(i, nullptr,
                 use_confusion ? nullptr : &confusion,
                 use_confusion ? nullptr : &residual);
             mergeTileAggGeneric(tileAgg, static_cast<int>(i), K, testOpts.nPerm, local);

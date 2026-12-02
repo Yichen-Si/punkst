@@ -20,12 +20,12 @@ public:
         int32_t minNeighbor = 1, bool weightByCount = false, double sparsityThreshold = 0.4, int32_t debug = 0) :
         nThreads_(nThreads) , outPref_(outPref) , r2_(radius * radius),
         halflife_(halflife), weightByDistance_(halflife > 0),
-        tileReader_(tileReader) , parser_(parser), localMin_(localMin),
+        tileReader_(&tileReader) , parser_(&parser), localMin_(localMin),
         binaryOutput_(binaryOutput),
         minNeighbor_(minNeighbor), weightByCount_(weightByCount),
         sparsityThreshold_(sparsityThreshold), debug_(debug) {
         std::vector<TileKey> tiles;
-        tileReader_.getTileList(tiles);
+        tileReader_->getTileList(tiles);
         int32_t ntiles = 0;
         for (auto &t : tiles) {
             tileQueue_.push(t);
@@ -37,6 +37,20 @@ public:
         tileQueue_.set_done();
         tau_ = (halflife_ > 0) ? log(2) / halflife_ / halflife_ : 0;
       }
+
+    using Counts = std::unordered_map<uint32_t, std::unordered_map<uint32_t, double>>;
+    using Marginals = std::unordered_map<uint32_t, std::array<uint64_t, 4>>;
+
+    Tiles2FeatureCooccurrence(const std::string& prefix, bool binary, bool distance, double sparse)
+        : nThreads_(0), r2_(0), halflife_(0), tau_(0), outPref_(prefix), localMin_(0),
+          weightByDistance_(distance), weightByCount_(false), binaryOutput_(binary),
+          minNeighbor_(0), sparsityThreshold_(sparse), debug_(0), tileReader_(nullptr), parser_(nullptr) {}
+
+    void writeDirect(Counts&& counts, Marginals&& marginals, const std::vector<std::string>& names) {
+        globalCounts_ = std::move(counts);
+        globalMargianls_ = std::move(marginals);
+        writeToFile(&names);
+    }
 
     bool run() {
         // launch workers
@@ -60,8 +74,8 @@ private:
     double sparsityThreshold_;
     int32_t debug_;
 
-    TileReader&   tileReader_;
-    lineParserUnival&   parser_;
+    TileReader*   tileReader_;
+    lineParserUnival*   parser_;
 
     ThreadSafeQueue<TileKey> tileQueue_;
     std::vector<std::thread>  threads_;
@@ -93,13 +107,13 @@ private:
             std::vector<uint8_t> counts;
             std::unordered_map<uint32_t, std::unordered_map<uint32_t, double>> localCounts;
             std::unordered_map<uint32_t, std::array<uint64_t, 4> > localMarginals;
-            bool checkBounds = tileReader_.isPartial(tile);
+            bool checkBounds = tileReader_->isPartial(tile);
 
-            auto iter = tileReader_.get_tile_iterator(tile.row, tile.col);
+            auto iter = tileReader_->get_tile_iterator(tile.row, tile.col);
             std::string line;
             while (iter->next(line)) {
                 RecordT<float> px;
-                if (parser_.parse(px, line, checkBounds) < 0) continue;
+                if (parser_->parse(px, line, checkBounds) < 0) continue;
                 cloud.pts.emplace_back(px.x, px.y);  // z=0
                 feats.push_back(px.idx);
                 if (weightByCount_) {
@@ -172,7 +186,7 @@ private:
         }
     }
 
-    void writeToFile() {
+    void writeToFile(const std::vector<std::string>* names = nullptr) {
         // write marginals
         // feature index, name, total counts, pixels, used pixels, counted neighbors
         std::string outFile = outPref_ + ".marginals.tsv";
@@ -181,7 +195,8 @@ private:
             error("Cannot open output: %s", outFile.c_str());
         }
         std::vector<std::string> featureList;
-        if (parser_.getFeatureList(featureList) < 0) {
+        if (names) featureList = *names;
+        if (!names && parser_->getFeatureList(featureList) < 0) {
             warning("Feature names are not found");
             for (auto &kv : globalMargianls_) {
                 fprintf(ofs, "%u\t%u\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\n",

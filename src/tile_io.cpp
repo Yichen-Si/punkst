@@ -49,6 +49,7 @@ LoadedTileIndexData loadBinaryIndexData(std::ifstream& in, const std::string& in
     if (!in.read(reinterpret_cast<char*>(&loaded.header), sizeof(loaded.header))) {
         error("%s: Error reading index file: %s", __func__, indexFile.c_str());
     }
+    if (loaded.header.mode & 0x80u) error("Weighted molecule binary input is unsupported by this operation");
     if ((loaded.header.mode & 0x40u) != 0u) {
         if (loaded.header.featureCount == 0 || loaded.header.featureNameSize == 0) {
             error("%s: feature-bearing index %s must store featureCount and featureNameSize",

@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +23,42 @@
 namespace flexio {
 
 namespace {
+
+thread_local long http_status = 0;
+
+struct LimitedBody {
+    std::string& buffer;
+    uint64_t limit;
+};
+
+size_t append_limited(void* ptr, size_t size, size_t count, void* userdata) {
+    auto& body = *static_cast<LimitedBody*>(userdata);
+    if (size && count > (body.limit - body.buffer.size()) / size) return 0;
+    const auto length = size * count;
+    body.buffer.append(static_cast<const char*>(ptr), length);
+    return length;
+}
+
+bool matches_range(const std::string& headers, uint64_t offset, uint64_t length) {
+    std::istringstream lines(headers);
+    std::string line;
+    bool matched = false;
+    while (std::getline(lines, line)) {
+        if (line.compare(0, 5, "HTTP/") == 0) matched = false;
+        const auto colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        auto name = line.substr(0, colon);
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+        if (name != "content-range") continue;
+        std::istringstream range(line.substr(colon + 1));
+        std::string unit;
+        uint64_t first = 0, last = 0;
+        char dash = 0, slash = 0;
+        matched = (range >> unit >> first >> dash >> last >> slash) && unit == "bytes" &&
+            dash == '-' && slash == '/' && first == offset && last == offset + length - 1;
+    }
+    return matched;
+}
 
 constexpr const char* kS3Prefix = "s3://";
 constexpr const char* kHttpPrefix = "http://";
@@ -209,6 +247,8 @@ std::string normalize_uri(const std::string& uri) {
     return "https://" + bucket + ".s3.amazonaws.com/" + key;
 }
 
+long last_http_status() { return http_status; }
+
 const std::string& last_error() {
     return lastError;
 }
@@ -392,19 +432,23 @@ bool FlexHttpReader::probe_range_support(bool reportUrl) {
 #else
     std::string headers;
     std::string body;
+    LimitedBody limited{body, 1};
     CURL* curl = static_cast<CURL*>(curl_);
     curl_easy_setopt(curl, CURLOPT_URL, url_.c_str());
     curl_easy_setopt(curl, CURLOPT_NOBODY, 0L);
     curl_easy_setopt(curl, CURLOPT_RANGE, "0-0");
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, append_to_string);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &headers);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_to_string);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_limited);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &limited);
 
     errbuf_[0] = '\0';
+    ++requests_;
     const CURLcode rc = curl_easy_perform(curl);
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    bytes_ += body.size();
+    http_status = code;
     if (rc != CURLE_OK) {
         record_failure(rc, code, reportUrl);
         return false;
@@ -418,6 +462,10 @@ bool FlexHttpReader::probe_range_support(bool reportUrl) {
         return false;
     }
 
+    if (body.size() != 1 || !matches_range(headers, 0, 1)) {
+        set_last_error("Invalid Content-Range for range probe");
+        return false;
+    }
     if (const std::optional<uint64_t> total = parse_content_range_total(headers)) {
         size_ = *total;
     }
@@ -439,6 +487,7 @@ bool FlexHttpReader::probe_size_with_head() {
     curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
 
     errbuf_[0] = '\0';
+    ++requests_;
     const CURLcode rc = curl_easy_perform(curl);
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
@@ -471,6 +520,7 @@ bool FlexHttpReader::probe_size_with_head() {
 
 bool FlexHttpReader::open(const std::string& uri) {
     close();
+    http_status = 0;
     url_ = normalize_uri(uri);
     if (!init_handle()) {
         return false;
@@ -495,6 +545,10 @@ bool FlexHttpReader::read_at(uint64_t offset, uint64_t length, std::string& buff
         return true;
     }
 
+    if (length > SIZE_MAX || length - 1 > UINT64_MAX - offset) {
+        set_last_error("Invalid HTTP range");
+        return false;
+    }
     const std::string range = std::to_string(offset) + "-" + std::to_string(offset + length - 1);
     constexpr int32_t maxAttempts = 4;
 #if !PUNKST_ENABLE_REMOTE_IO
@@ -506,22 +560,27 @@ bool FlexHttpReader::read_at(uint64_t offset, uint64_t length, std::string& buff
     CURL* curl = static_cast<CURL*>(curl_);
     CURLcode rc = CURLE_OK;
     long code = 0;
+    LimitedBody limited{buffer, length};
+    std::string headers;
     for (int32_t attempt = 0; attempt < maxAttempts; ++attempt) {
+        headers.clear();
         buffer.clear();
         curl_easy_setopt(curl, CURLOPT_URL, url_.c_str());
         curl_easy_setopt(curl, CURLOPT_NOBODY, 0L);
         curl_easy_setopt(curl, CURLOPT_RANGE, range.c_str());
-        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, nullptr);
-        curl_easy_setopt(curl, CURLOPT_HEADERDATA, nullptr);
-        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_to_string);
-        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &buffer);
+        curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, append_to_string);
+        curl_easy_setopt(curl, CURLOPT_HEADERDATA, &headers);
+        curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_limited);
+        curl_easy_setopt(curl, CURLOPT_WRITEDATA, &limited);
 
         errbuf_[0] = '\0';
+        ++requests_;
         rc = curl_easy_perform(curl);
+        bytes_ += buffer.size();
         code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
         if (rc == CURLE_OK) {
-            if (code == 206 && buffer.size() == length) {
+            if (code == 206 && buffer.size() == length && matches_range(headers, offset, length)) {
                 return true;
             }
             if (code == 200 && offset == 0 && size_ == length && buffer.size() == length) {
@@ -535,8 +594,7 @@ bool FlexHttpReader::read_at(uint64_t offset, uint64_t length, std::string& buff
         break;
     }
     if (rc == CURLE_OK && code == 206) {
-        set_last_error("server returned " + std::to_string(buffer.size()) + " bytes for range " +
-            range + " (" + std::to_string(length) + " expected); URL " + url_);
+        set_last_error("Invalid Content-Range or response length for range " + range + "; URL " + url_);
     } else {
         record_failure(rc, code);
     }
@@ -557,7 +615,11 @@ void FlexHttpReader::close() {
 #endif
         curl_ = nullptr;
     }
-    size_ = 0;
+    if (requests_ && std::getenv("PUNKST_REPORT_HTTP_IO")) {
+        notice("HTTP I/O %s: %llu requests, %llu buffered body bytes", url_.c_str(),
+            static_cast<unsigned long long>(requests_), static_cast<unsigned long long>(bytes_));
+    }
+    size_ = requests_ = bytes_ = 0;
     is_open_ = false;
 }
 

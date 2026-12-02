@@ -2,63 +2,19 @@
 
 **PMTiles utilities in `punkst` currently cover:**
 
-- [Extract generic vector PMTiles](#extract-generic-vector-pmtiles)
 - [Export PMTiles for TileOperator](#export-pmtiles-as-tsv)
+- [Extract generic vector PMTiles](#extract-generic-vector-pmtiles)
 - [Write mono raster PMTiles from tiled counts](#write-mono-raster-pmtiles)
 - [Write single-level polygon-only PMTiles](#write-single-zoom-polygon-pmtiles)
 - [Write generic polygon PMTiles from arbitrary properties](#write-generic-polygon-pmtiles-from-arbitrary-properties)
 - [Build PMTiles pyramids](#build-pmtiles-pyramids)
+- [Analyze data from PMTiles](#analyze-data-from-pmtiles)
 
 Point and simple-polygon PMTiles support both [MLT](https://maplibre.org/maplibre-tile-spec/) and MVT.
 
 For writing point/pixel-only PMTiles, see [tile-op](tileop.md).
 
 Acknowledgement: PMTiles support in `punkst` depends on [Clipper2](https://github.com/AngusJohnson/Clipper2) for polygon operations, borrows from [tippecanoe](https://github.com/felt/tippecanoe) (which supports MVT) and [MLT's cpp implementation](https://github.com/maplibre/maplibre-tile-spec/tree/main/cpp).
-
-## Extract generic vector PMTiles
-
-Use `export-pmtiles --generic` to decode arbitrary point and/or polygon layers.
-The input can be a local file, an HTTP(S) URL, or a public `s3://` URL.
-Generic export supports MVT and the MLT v1 encodings, with uncompressed or
-gzip-compressed PMTiles sections.
-
-```bash
-punkst export-pmtiles --generic \
-  --in s3://cartostore/path/to/cell-boundaries.pmtiles \
-  --extract-region-geojson roi.geojson \
-  --geometry polygons --roi-status --polygon-format json \
-  --polygon-margin 50 --out cells
-```
-
-- `--extract-region-geojson` specifies a GeoJSON file defining the ROI to extract from the input PMTiles. Specify all four of `--xmin`, `--xmax`, `--ymin`, and `--ymax` to extract a rectangular region. Omit the ROI to export the selected level in full. If both GeoJSON and the bounding box flags are provided, the intersection is used.
-- `--zoom Z` or `--zoom-min A --zoom-max B` for an inclusive range. The default is to extract data stored at the highest zoom level.
-- `--geometry points|polygons|both` (default `both`) specifies which types of geometries to extract.
-- `--layer NAME` specifies one or multiple layers to extract.
-- A polygon qualifies when it overlaps the ROI by positive area. By default polygons overlapping the ROI partially are exported as is. Use `--clip-to-roi` to output polygons clipped to the ROI. add `--roi-status` to record an additional field labeling each exported polygon as `inside` or `partial`.
-- `--polygon-margin` is a nonnegative distance in the coordinate units, such as
-  micrometres for tissue coordinates or degrees with `--coordinates lonlat`.
-  Because PMTiles may store each polygon only once even when it overlaps with multiple tiles, we may need to check tiles that themselves do not overlap with the ROI to ensure all relevant polygons are considered. By default, we expand the search area by one tile.
-  Use `--full-zoom-scan` to check every tile at the selected zooms, which is only necessary for unusual overhangs or disconnected fragments.
-- For polygons that are split across multiple tiles, we can merge the fragments back to the original polygon based on their unique identifier. Supply the identifier by `--id-property`, otherwise we attempt to look for archive-declared canonical IDs, `cell_id`, or `barcode`. Records without an ID and records with the same ID but conflicting properties are preserved with a warning. Use `--keep-tile-records` to request the original tile records directly.
-
-Output:
-
-Points are written to `<out>.points.tsv`. Its first columns are `x`, `y`,
-`zoom`, `layer`, `tile_x`, `tile_y`, and `feature_id`, followed by observed
-properties in sorted order. Property names that collide with these columns are
-prefixed with `property.`. Fields use standard CSV quoting with a tab delimiter.
-Missing values use `.` by default. Set `--missing-value TOKEN` to choose a
-different TSV marker. A real value equal to the marker, or beginning with
-the escape character, receives an escape prefix. The escape character is a
-backslash by default and a tilde when the marker begins with two backslashes.
-
-Polygon outputs use `--polygon-format jsonl|json|geojson`. JSONL (default)
-writes one feature per line to `<out>.polygons.jsonl`, and JSON writes a
-single array to `<out>.polygons.json`. For a cartloader UMAP point archive,
-use `--coordinates lonlat` to export the embedding axes.
-GeoJSON writes a WGS84 FeatureCollection to `<out>.polygons.geojson`.
-Polygon records include typed source properties, layer, zoom,
-stable identity, and the contributing tile records.
 
 ## Export PMTiles as TSV
 
@@ -89,6 +45,90 @@ Region filters are supported in this mode:
 - `--zmin`, `--zmax`
 
 For simple-polygon archives, add `--polygon`. Polygon export writes only `path/prefix.tsv`; `--tile-size` is not required. `--zoom` is also supported for polygon export.
+
+## Export molecule annotations to indexed binary
+
+Use `export-pmtiles --binary` to keep a local copy of a molecule ROI for
+repeated analyses. The output is a `<out>.bin` and `<out>.index` pair.
+Both files are needed. The command accepts local MVT or MLT archives,
+HTTP(S) URLs, and public S3 URLs.
+
+```bash
+punkst export-pmtiles --binary --in molecules.pmtiles --out roi \
+  --extract-region-geojson roi.geojson \
+  --pmtiles-factor-prefix model_a model_b --K 24 48
+punkst tile-op --in roi --binary --prob-dot --threads 4 --out roi-products
+punkst tile-op --in roi --binary --confusion 0 --factor-model model_a \
+  --threads 4 --out roi-confusion
+```
+
+Omit the ROI to export the full selected zoom. The default zoom is the
+archive maximum. The rectangle flags use lower-inclusive, upper-exclusive
+bounds in tissue units. Supplying a rectangle and GeoJSON selects their
+intersection. The output index groups records into regular tiles of
+500 tissue units by default. Use `--tile-size` to change that size.
+Molecules keep their individual coordinates, including coincident points.
+
+`--pmtiles-layer` selects one point layer. The default field names are
+`gene` or `feature` for the feature and `count` or `ct` for its positive
+integer count. Use `--pmtiles-feature-field` and `--pmtiles-count-field`
+to override them. For several factor models, list the prefixes in output
+order. When the archive supplies all selected models’ full factor counts,
+`--K` can be omitted. The export keeps the precision available in the
+archive, subject to the binary format’s float coordinates and probabilities.
+
+Keep output names new for each export. An all-unit tile stores no count
+footer. The resulting pair requires a Punkst version with weighted binary
+support. For a one-off analysis, use [PMTiles input](#analyze-data-from-pmtiles)
+when the command supports it. For reusable ROIs, the export cost is
+amortized over the analyses.
+
+## Extract generic vector PMTiles
+
+Use `export-pmtiles --generic` to decode arbitrary point and/or polygon layers.
+The input can be a local file, an HTTP(S) URL, or a public `s3://` URL.
+Generic export supports MVT and the MLT v1 encodings, with uncompressed or
+gzip-compressed PMTiles sections.
+
+```bash
+punkst export-pmtiles --generic \
+  --in s3://cartostore/path/to/cell-boundaries.pmtiles \
+  --extract-region-geojson roi.geojson \
+  --geometry polygons --roi-status --polygon-format json \
+  --polygon-margin 50 --out cells
+```
+
+- `--extract-region-geojson` specifies a GeoJSON file defining the ROI to extract from the input PMTiles. Specify all four of `--xmin`, `--xmax`, `--ymin`, and `--ymax` to extract a rectangular region. Omit the ROI to export the selected level in full. If both GeoJSON and the bounding box flags are provided, the intersection is used.
+- `--zoom Z` or `--zoom-min A --zoom-max B` for an inclusive range. The default is to extract data stored at the highest zoom level.
+- `--layer NAME` specifies one or multiple layers to extract.
+- `--geometry points|polygons|both` (default `both`) specifies which types of geometries to extract.
+- For PMTiles that contain hexagons and are generated by punkst, use `--canonical-hexagons --geometry polygons`.
+- A polygon qualifies when it overlaps the ROI by positive area. By default polygons overlapping the ROI partially are exported as is. Use `--clip-to-roi` to output polygons clipped to the ROI. add `--roi-status` to record an additional field labeling each exported polygon as `inside` or `partial`.
+- `--polygon-margin` specifies a nonnegative distance in the coordinate units, such as
+  micrometres for tissue coordinates or degrees with `--coordinates lonlat`.
+  Because PMTiles may store each polygon only once even when it overlaps with multiple tiles, we may need to check tiles that themselves do not overlap with the ROI to ensure all relevant polygons are considered. By default, we expand the search area by one tile.
+  Use `--full-zoom-scan` to check every tile at the selected zooms, which is only necessary for unusual overhangs or disconnected fragments.
+- For polygons that are split across multiple tiles, we can merge the fragments back to the original polygon based on their unique identifier. Supply the identifier by `--id-property`, otherwise we attempt to look for archive-declared canonical IDs, `cell_id`, or `barcode`. Records without an ID and records with the same ID but conflicting properties are preserved with a warning. Use `--keep-tile-records` to request the original tile records directly.
+
+
+Output:
+
+Points are written to `<out>.points.tsv`. Its first columns are `x`, `y`,
+`zoom`, `layer`, `tile_x`, `tile_y`, and `feature_id`, followed by observed
+properties in sorted order. Property names that collide with these columns are
+prefixed with `property.`. Fields use standard CSV quoting with a tab delimiter.
+Missing values use `.` by default. Set `--missing-value TOKEN` to choose a
+different TSV marker. A real value equal to the marker, or beginning with
+the escape character, receives an escape prefix. The escape character is a
+backslash by default and a tilde when the marker begins with two backslashes.
+
+Polygon outputs use `--polygon-format jsonl|json|geojson`. JSONL (default)
+writes one feature per line to `<out>.polygons.jsonl`, and JSON writes a
+single array to `<out>.polygons.json`. For a cartloader UMAP point archive,
+use `--coordinates lonlat` to export the embedding axes.
+GeoJSON writes a WGS84 FeatureCollection to `<out>.polygons.geojson`.
+Polygon records include typed source properties, layer, zoom,
+stable identity, and the contributing tile records.
 
 ## Write mono raster PMTiles
 
@@ -163,6 +203,7 @@ punkst poly2pmtiles \
   --in-tsv path/model.results.tsv.gz \
   --hex-grid-dist 12 \
   --pmtiles-zoom 18 \
+  --threads 4 \
   --out path/model.hex.z18.pmtiles
 ```
 
@@ -184,6 +225,7 @@ punkst poly2pmtiles \
   --g-icol-x 1 \
   --g-icol-y 2 \
   --pmtiles-zoom 18 \
+  --threads 4 \
   --out path/cells.z18.pmtiles
 ```
 
@@ -254,6 +296,7 @@ punkst poly2pmtiles-generic \
   --format MVT \
   --pmtiles-zoom 18 \
   --layer-name cell_boundaries \
+  --threads 4 \
   --out cell_stats.z18.pmtiles
 ```
 
@@ -277,6 +320,7 @@ punkst build-pyramid \
   --polygon-id-col cell_id \
   --icol-id 0 --icol-x 1 --icol-y 2 --icol-order 3 \
   --min-zoom 10 \
+  --threads 4 \
   --out cell_stats.pmtiles
 ```
 
@@ -347,6 +391,7 @@ If a single input PMTiles already contains both point and polygon layers, use th
 punkst build-pyramid --mixed \
   --in path/mixed.z18.pmtiles \
   --min-zoom 10 \
+  --threads 4 \
   --out path/mixed.pyramid.pmtiles
 ```
 
@@ -422,3 +467,150 @@ Input PMTiles handling:
 
 - if the input already contains zoom levels down to or below `--min-zoom`, the command exits directly
 - if the input already contains some lower zoom levels but not enough, those existing levels are preserved byte-for-byte and only the missing coarser levels are built
+
+## Analyze data from PMTiles
+
+Use `--pmtiles` to read a vector PMTiles archive in any of the operations below.
+
+- Region and grid aggregation with [`tiles2rois`](tiles2rois.md) and [`tiles2hex`](tiles2hex.md).
+- Visualization with [`draw-pixel-features`](visualization.md#high-resolution-image-of-selected-pixel-level-features) and [`draw-pixel-factors`](visualization.md#high-resolution-image-of-pixel-level-factorization-results).
+- Factor and cell summaries with [`tile-op --prob-dot`](tileop.md#compute-joint-probability-distributions), [`--confusion`](tileop.md#compute-confusion-matrix), and [`--annotate-cell`](tileop.md#aggregate-results-by-cell).
+- Raster analysis with [`tile-op --smooth-top-labels`](tileop.md#denoise-top-labels), [`--spatial-metrics`](tileop.md#compute-basic-spatial-metrics), and [`--shell-surface`](tileop.md#shell-and-surface-profiles).
+- Factor mask analysis with [`tile-op --hard-factor-mask`](tileop.md#hard-factor-mask), [`--soft-factor-mask`](tileop.md#soft-factor-mask), [`--profile-one-factor-mask`](tileop.md#profile-the-area-covered-by-one-focal-factor), and [`--soft-mask-composition`](tileop.md#soft-mask-composition).
+- Gene co-occurrence with [`cooccurrence`](coexp.md#co-occurrence).
+- Conditional differential expression with [`conditional-de-region-pixel`](de.md#conditional-de-region-pixel) and [`multi-conditional-de-pixel`](de.md#multi-conditional-de-pixel).
+
+### Shared point input options
+
+Pass a local path, HTTP(S) URL, or public S3 URL to `--pmtiles`. Both MVT and
+MLT point tiles are supported. Point analysis reads the archive's highest zoom by default. Use `--pmtiles-zoom` to select
+another level. Coordinates, GeoJSON ROIs, grid sizes, and neighborhood radii
+use the original coordinate units recovered from the archive's `coord_scale`.
+Rasterization and binning operate in those units. PMTiles precision can
+move points near bin and ROI edges. Point analyses assume every point is
+present in its containing tile and skip copies encoded outside it. For
+archives from the point writer that assigns each point to one tile before
+rounding, analyses also retain home points rounded onto the tile's outer edge.
+
+- `--pmtiles-layer` selects a point layer when the archive contains multiple layers.
+- `--pmtiles-feature-field` and `--pmtiles-count-field` name the properties to
+  read when the archive uses names other than `gene`/`feature` and `count`/`ct`.
+  Use `--pmtiles-unit-count` if each point represents one observation and has
+  no count property.
+- `--pmtiles-factor-prefix` selects a group of ranked K/P properties. For example,
+  use `--pmtiles-factor-prefix model` for `model_K1`, `model_P1`, and related fields.
+  Supply the full number of factors with `--K`, even when only a few ranked
+  pairs are stored. For example, `tile-op --prob-dot` can compare two models
+  using `--pmtiles-factor-prefix model_a model_b --K 24 48`.
+- `--pmtiles-roi` restricts analysis to the polygons in a GeoJSON file. The
+  Conditional DE commands use their own region and field options, described
+  in the [Conditional DE guide](de.md#shared-inputs-and-options).
+
+### Aggregate molecules by region or grid
+
+`tiles2rois` takes transcript points to count and polygons that define the
+regions of interest (ROIs). Use `--pmtiles molecules.pmtiles` for the points.
+Choose exactly one polygon source in the same coordinate system as the points.
+
+- `--geojson regions.geojson` reads the ROI polygons from a GeoJSON file.
+- `--pmtiles-domain cells.pmtiles` reads the ROI polygons from a separate
+  PMTiles archive, such as one containing cell boundaries or hexagons.
+
+```bash
+punkst tiles2rois --pmtiles molecules.pmtiles --geojson regions.geojson \
+  --pmtiles-factor-prefix model --K 24 --out regions
+
+punkst tiles2rois --pmtiles molecules.pmtiles --pmtiles-domain cells.pmtiles \
+  --out cell_counts
+```
+
+The command counts transcripts by gene in each ROI, even when ROIs overlap.
+Select a factor group to also report hard assignments and posterior-weighted
+counts by factor and by gene and factor. For polygon PMTiles, pieces with the
+same stable ID are merged. Each input polygon needs a stable ID. Use `--pmtiles-domain-id-field` to name the ID
+property or `--pmtiles-domain-layer` to select a polygon layer.
+
+`tiles2hex` bins molecule counts into regular two-dimensional units. Use
+`--hex-size` or `--hex-grid-dist` for hexagons, or `--square-grid-size` for the
+side length of square bins.
+
+### Draw feature and factor maps
+
+`draw-pixel-features` renders selected genes with an optional
+`--density-background`. `draw-pixel-factors` renders one factor group.
+Choose the group with `--pmtiles-factor-prefix` if the archive contains
+more than one model. Use `--xmin`, `--xmax`, `--ymin`, and `--ymax` to
+set the image bounds for either command.
+
+### Summarize factor probabilities and cell composition
+
+`tile-op --prob-dot` accepts one or more factor groups and computes marginal,
+joint, and cross-model posterior summaries. `tile-op --confusion` uses one
+group and accumulates probabilities on a square analysis grid. Pass
+`--confusion 0` to accumulate an outer product for each observation.
+Use `--threads` to decode point tiles and accumulate partial results in
+parallel. This works for both `--confusion 0` and a positive grid size.
+Points in several PMTiles tiles can contribute to the same confusion grid
+cell. Punkst combines those contributions before normalizing the cell's
+factor probabilities.
+
+```bash
+punkst tile-op --pmtiles molecules.pmtiles --pmtiles-roi crop.geojson \
+  --pmtiles-factor-prefix model_a model_b --K 24 48 \
+  --prob-dot --threads 4 --out products
+
+punkst tile-op --pmtiles molecules.pmtiles --pmtiles-roi crop.geojson \
+  --pmtiles-factor-prefix model_a --K 24 \
+  --confusion 10 --threads 4 --out confusion
+```
+
+`tile-op --annotate-cell` reads preassigned IDs from `cell_id` by default.
+Use `--pmtiles-cell-field` and `--pmtiles-component-field` to select other
+properties. Supply a polygon archive with `--pmtiles-cell-boundaries` to
+assign points whose cell ID is missing. Points that match multiple
+boundaries are left unassigned and counted in the summary.
+
+### Analyze raster labels and factor masks
+
+Raster operations take one factor group and accept
+`--pmtiles-point-kind pixel` or `molecule`. Set `--raster-pixel-res` to the
+pixel width in the original coordinate units for molecules, or for pixel
+archives that lack `pixel_resolution`. Mask and shell radii are measured in
+analysis pixels.
+
+With `--threads`, Punkst decodes point tiles and builds pixel partials in
+parallel. It merges contributions that land in the same analysis pixel
+before running the raster operation with the same thread limit.
+
+Molecules in the same pixel contribute a count-weighted mean of their
+stored posteriors. The accompanying `<out>.raster_mass.tsv` reports raw
+posterior mass and total counts. Soft masks and smoothing use neighboring
+pixels across analysis block edges. Hard and soft masks merge connected
+components across those edges. `--profile-one-factor-mask` requires the
+selected raster to fit in one analysis window under the memory budget.
+
+```bash
+punkst tile-op --pmtiles molecules.pmtiles --pmtiles-roi crop.geojson \
+  --pmtiles-factor-prefix model --K 24 --pmtiles-point-kind molecule \
+  --raster-pixel-res 2 --hard-factor-mask --threads 4 --out masks
+```
+
+### Measure gene co-occurrence
+
+`cooccurrence` counts pairs of genes within a distance, including pairs that
+span source tile edges. When an ROI is supplied, both points in each
+counted pair must lie inside it. Use `--threads` to parallelize the
+neighbor counts within each tile window.
+
+```bash
+punkst cooccurrence --pmtiles molecules.pmtiles --pmtiles-roi crop.geojson \
+  --radius 20 --weight-by-count --threads 4 --out cooccurrence
+```
+
+### Run conditional differential expression
+
+Both commands read annotated point archives with gene, count, and factor
+properties. Use `conditional-de-region-pixel` for two regions in one
+archive. Use `multi-conditional-de-pixel` for comparisons across datasets or
+dataset-region pairs. A multi-dataset contrast design file can specify the
+archive for each row in its `pmtiles` column.

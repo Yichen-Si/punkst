@@ -813,9 +813,15 @@ const DecodedLayer& require_single_layer(const std::vector<DecodedLayer>& layers
 
 namespace mvt_pmtiles {
 
-void visit_features(const std::string& rawTile, const pm_vector::FeatureVisitor& visitor) {
+void visit_features(const std::string& rawTile, const pm_vector::FeatureVisitor& visitor,
+    const std::function<bool(const std::string&)>& includeProperty) {
     for (const auto& layer : decode_layers(rawTile, true)) {
         if (layer.extent == 0) error("MVT layer '%s' has zero extent", layer.name.c_str());
+        std::vector<uint8_t> included;
+        if (includeProperty) {
+            included.reserve(layer.keys.size());
+            for (const auto& key : layer.keys) included.push_back(includeProperty(key));
+        }
         for (size_t row = 0; row < layer.features.size(); ++row) {
             const auto& feature = layer.features[row];
             if (feature.type != GEOM_POINT && feature.type != GEOM_POLYGON) continue;
@@ -864,7 +870,9 @@ void visit_features(const std::string& rawTile, const pm_vector::FeatureVisitor&
                 if (key >= layer.keys.size() || value >= layer.exactValues.size()) {
                     error("MVT feature tag out of range");
                 }
-                out.properties[layer.keys[key]] = layer.exactValues[value];
+                if (included.empty() || included[key]) {
+                    out.properties[layer.keys[key]] = layer.exactValues[value];
+                }
             }
             visitor(layer.name, layer.extent, std::move(out));
         }
@@ -944,7 +952,8 @@ DecodedPointTile decode_point_tile(const std::string& rawTile) {
 
 DecodedPointTile decode_point_tile_select(
     const std::string& rawTile,
-    const std::vector<std::string>& includeColumns) {
+    const std::vector<std::string>& includeColumns,
+    const std::function<bool(const std::string&)>& includeProperty) {
     const std::unordered_set<std::string> include(includeColumns.begin(), includeColumns.end());
     const std::vector<DecodedLayer> layers = decode_layers(rawTile);
     const DecodedLayer& layer = require_single_layer(layers);
@@ -959,7 +968,8 @@ DecodedPointTile decode_point_tile_select(
     out.schema.idIsUint64 = fullSchema.idIsUint64;
     std::vector<size_t> selectedSourceColumns;
     for (size_t c = 0; c < fullSchema.columns.size(); ++c) {
-        if (include.count(fullSchema.columns[c].name) == 0) {
+        if (include.count(fullSchema.columns[c].name) == 0 &&
+            (!includeProperty || !includeProperty(fullSchema.columns[c].name))) {
             continue;
         }
         selectedSourceColumns.push_back(c);

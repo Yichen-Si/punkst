@@ -41,12 +41,14 @@ std::string encode_polygon_tile_subset(const FeatureTableSchema& schema,
     size_t rowCount,
     const GlobalStringDictionary* stringDictionary);
 
-void visit_features(const std::string& rawTile, const pm_vector::FeatureVisitor& visitor);
+void visit_features(const std::string& rawTile, const pm_vector::FeatureVisitor& visitor,
+    const std::function<bool(const std::string&)>& includeProperty = {});
 
 DecodedPointTile decode_point_tile(const std::string& rawTile);
 DecodedPointTile decode_point_tile_select(
     const std::string& rawTile,
-    const std::vector<std::string>& includeColumns);
+    const std::vector<std::string>& includeColumns,
+    const std::function<bool(const std::string&)>& includeProperty = {});
 DecodedPolygonTile decode_polygon_tile(const std::string& rawTile);
 uint64_t count_features(const std::string& rawTile);
 
