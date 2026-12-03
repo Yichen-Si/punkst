@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from test_pmtiles_mixed_types import archive, layer, read_tsv
+from test_pmtiles_mixed_types import archive, archive_tiles, layer, read_tsv
 
 
 def roi(name, left, right):
@@ -78,7 +78,56 @@ def indexed_fixture(prefix, records, widths, binary, *, xy=None, genes=None, cou
     return path
 
 
+def check_tile_edges(binary, root):
+    def points(rows):
+        return layer("molecules", [(None, False, [[xy]], {"gene": gene}) for xy, gene in rows])
+
+    tiles = [
+        (1, points([((4096, 4096), "corner")])),
+        (2, points([((4096, 16), "east"), ((4096, 16), "east"), ((4097, 16), "outside")])),
+        (3, points([((16, 16), "interior")])),
+        (4, points([((16, 4096), "south")])),
+    ]
+    buffered = tiles.copy()
+    buffered[1] = (2, points([((4096, 16), "east")]))
+    buffered[2] = (3, points([((16, 16), "interior"), ((0, 16), "east")]))
+    source = root / "edge.pmtiles"
+    geo = root / "seam.geojson"
+    out = root / "seam"
+
+    def check(raw, expected, bounds=(-1, -1, 1, 1)):
+        source.write_bytes(raw)
+        x0, y0, x1, y1 = bounds
+        ring = [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]
+        geo.write_text(json.dumps({"type": "Polygon", "coordinates": [ring]}))
+        result = subprocess.run([binary, "tiles2rois", "--pmtiles", str(source),
+                                 "--geojson", str(geo), "--out", str(out), "--threads", "1"],
+                                text=True, capture_output=True)
+        assert result.returncode == 0, result.stderr
+        actual = int(out.with_suffix(".tsv").read_text().split("\t")[4])
+        assert actual == expected, (bounds, actual, expected)
+
+    tippecanoe = {"generator": "tippecanoe v2.55.0"}
+    for args in ("--no-duplication --no-clipping --buffer 0", "-pcD",
+                 "-p D", "'--prevent=cD'", "--prevent D",
+                 "-n 'a name with a \"quote\"' --no-duplication"):
+        single = archive_tiles(1, tiles, **tippecanoe, generator_options=f"tippecanoe {args}")
+        check(single, 5)
+        check(single, 5, (0, -1, 1, 0))
+    for args in ("--buffer 5", "--buffer 0 --no-clipping", "--name --no-duplication",
+                 "--name '-pD title'", "-- --no-duplication", "-nD", "-n -pD", "'--no-duplication"):
+        check(archive_tiles(1, buffered, **tippecanoe, generator_options=f"tippecanoe {args}"), 2)
+    check(archive_tiles(1, buffered, **tippecanoe), 2)
+    check(archive_tiles(1, buffered), 2)
+    check(archive_tiles(1, tiles, generator="pmpoint build-point-pmtiles"), 5)
+
+    root_zoom = archive_tiles(0, [(0, points([((4096, 2048), "edge"), ((4095, 2048), "interior")]))],
+                              **tippecanoe, generator_options="tippecanoe --no-duplication")
+    check(root_zoom, 1, (199, -1, 201, 1))
+
+
 def main(binary, root):
+    check_tile_edges(binary, root)
     source = root / "molecules.pmtiles"
     points = [
         (2028, "A", 2, 0, 0, 0.75),

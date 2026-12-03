@@ -638,7 +638,7 @@ PmtilesCdeMetadata scanPmtilesCdeMetadata(const std::string& pmtilesPath,
         error("%s: --pmtiles-zoom must be -1 or in [0, 31]", __func__);
     }
     const uint8_t zoom = options.zoom >= 0 ? static_cast<uint8_t>(options.zoom) : archive.header.max_zoom;
-    const bool includeUpperEdge = archive.rounds_home_points_to_edge();
+    const bool includeUpperEdge = archive.rounds_home_points_to_edge(zoom);
     auto entries = archive.tiles(zoom, pm_scan::Archive::world_tiles(zoom));
     pm_scan::Archive::sort_payloads(entries);
     const auto columns = inspectPmtilesCdeColumns(archive, entries, useMvt, options);
@@ -801,7 +801,7 @@ std::vector<std::unordered_map<int32_t, TileOperator::Slice>> aggOnePmtilesCdeMu
         for (const auto* region : regions) {
             const auto& b = region->bbox_f;
             const auto box = frame.tiles({b.xmin, b.ymin, b.xmax, b.ymax}, zoom, 0, 0,
-                archive.rounds_home_points_to_edge());
+                archive.rounds_home_points_to_edge(zoom));
             for (const auto& tile : archive.tiles(zoom, box)) {
                 if (seen.emplace(tile.x, tile.y).second) candidateEntries.push_back(tile);
             }
@@ -834,7 +834,7 @@ std::vector<std::unordered_map<int32_t, TileOperator::Slice>> aggOnePmtilesCdeMu
     tbb::enumerable_thread_specific<PmtilesAggLocal> tls([&] {
         return PmtilesAggLocal(regions.size(), union_key, union_key, needConfusion);
     });
-    const bool includeUpperEdge = archive.rounds_home_points_to_edge();
+    const bool includeUpperEdge = archive.rounds_home_points_to_edge(zoom);
     const auto processEntry = [&](const pmtiles::entry_zxy& entry, const std::string& rawTile, PmtilesAggLocal& local) {
         const auto decodedLayers = decodePointLayersSelect(rawTile, useMvt, columns.includeColumns, options);
         for (const auto& decoded : decodedLayers) {

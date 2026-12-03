@@ -83,14 +83,15 @@ def archive(raw_tile):
     return archive_tiles(0, [(0, raw_tile)])
 
 
-def archive_tiles(zoom, tiles):
+def archive_tiles(zoom, tiles, **metadata_fields):
     payloads = [gzip.compress(tile) for _, tile in tiles]
     n = len(tiles)
     deltas = [tile_id - (tiles[i - 1][0] if i else 0) for i, (tile_id, _) in enumerate(tiles)]
     # One directory entry per tile. Zero offsets after the first payload indicate contiguous data.
     root = gzip.compress(varints([n, *deltas, *([1] * n), *map(len, payloads), 1, *([0] * (n - 1))]))
     data = b"".join(payloads)
-    metadata = gzip.compress(b'{"coordinate_mode":"epsg3857","coord_scale":100000}')
+    metadata = gzip.compress(json.dumps(
+        {"coordinate_mode": "epsg3857", "coord_scale": 100000, **metadata_fields}).encode())
     metadata_offset = 127 + len(root)
     data_offset = metadata_offset + len(metadata)
     header = b"PMTiles\x03" + struct.pack(

@@ -5,10 +5,90 @@
 #include "tile_io.hpp"
 #include "tile_work.hpp"
 
+#include <cctype>
 #include <set>
+#include <string_view>
 
 namespace pm_scan {
 namespace {
+
+// Tippecanoe's format_commandline uses single quotes and emits an embedded
+// apostrophe as a double-quoted fragment between two single-quoted fragments.
+std::vector<std::string> tippecanoe_arguments(std::string_view command) {
+    std::vector<std::string> args;
+    std::string word;
+    char quote = '\0';
+    bool inWord = false;
+    for (char ch : command) {
+        if (quote) {
+            if (ch == quote) quote = '\0';
+            else word.push_back(ch);
+        } else if (ch == '\'' || ch == '"') {
+            quote = ch;
+            inWord = true;
+        } else if (std::isspace(static_cast<unsigned char>(ch))) {
+            if (inWord) {
+                args.push_back(std::move(word));
+                word.clear();
+                inWord = false;
+            }
+        } else {
+            word.push_back(ch);
+            inWord = true;
+        }
+    }
+    if (quote) return {};
+    if (inWord) args.push_back(std::move(word));
+    return args;
+}
+
+bool tippecanoe_no_duplication(std::string_view command) {
+    // Use the documented option arities from Tippecanoe 2.55 to skip values
+    // such as the title in --name --no-duplication.
+    static constexpr std::string_view shortWithValue = "oenANlLszZRDdmxyTYEJjrBKkgSbCcMOtUpa";
+    static constexpr std::string_view longWithValue[] = {
+        "accumulate-attribute", "additional", "attribute-description", "attribute-type", "attribution",
+        "base-zoom", "buffer", "clip-bounding-box", "cluster-distance", "cluster-maxzoom", "description",
+        "drop-denser", "drop-rate", "exclude", "extend-zooms-if-still-dropping-maximum", "extra-detail",
+        "feature-filter", "feature-filter-file", "full-detail", "gamma", "include", "layer",
+        "limit-tile-feature-count", "limit-tile-feature-count-at-maximum-zoom", "low-detail",
+        "maximum-tile-bytes", "maximum-tile-features", "maximum-zoom", "minimum-detail", "minimum-zoom",
+        "name", "named-layer", "one-tile", "order-by", "order-descending-by", "output",
+        "output-to-directory", "postfilter", "prefilter", "preserve-point-density-threshold", "prevent",
+        "progress-interval", "projection", "retain-points-multiplier", "set-attribute", "simplification",
+        "simplification-at-maximum-zoom", "smallest-maximum-zoom-guess", "temporary-directory",
+        "tile-stats-attributes-limit", "tile-stats-sample-values-limit", "tile-stats-values-limit",
+        "tiny-polygon-size", "unidecode-data", "use-attribute-for-id",
+    };
+    const auto args = tippecanoe_arguments(command);
+    for (size_t i = 1; i < args.size(); ++i) {
+        const std::string_view arg = args[i];
+        if (arg == "--") break;
+        if (arg == "--no-duplication") return true;
+        if (arg.size() < 2 || arg[0] != '-') continue;
+        if (arg[1] == '-') {
+            const auto equal = arg.find('=');
+            const auto name = arg.substr(2, equal == arg.npos ? arg.npos : equal - 2);
+            if (equal != arg.npos) {
+                if (name == "prevent" && arg.substr(equal + 1).find('D') != arg.npos) return true;
+            } else if (std::find(std::begin(longWithValue), std::end(longWithValue), name)
+                != std::end(longWithValue)) {
+                if (++i == args.size()) return false;
+                if (name == "prevent" && args[i].find('D') != std::string::npos) return true;
+            }
+            continue;
+        }
+        const auto valueOption = arg.find_first_of(shortWithValue, 1);
+        if (valueOption == arg.npos) continue;
+        auto value = arg.substr(valueOption + 1);
+        if (value.empty()) {
+            if (++i == args.size()) return false;
+            value = args[i];
+        }
+        if (arg[valueOption] == 'p' && value.find('D') != value.npos) return true;
+    }
+    return false;
+}
 
 const json* property(const json& properties, const std::string& field) {
     const auto it = properties.find(field);
@@ -50,6 +130,20 @@ void collect_regions(const json& value, const Frame& frame, const std::string& f
 }
 
 } // namespace
+
+void Archive::read_point_ownership() {
+    const auto generator = metadata.find("generator");
+    if (generator == metadata.end() || !generator->is_string()) return;
+    pmpointSingleTile_ = *generator == "pmpoint build-point-pmtiles";
+    const auto& writer = generator->get_ref<const std::string&>();
+    constexpr std::string_view tippecanoePrefix = "tippecanoe v";
+    if (header.tile_type != pmtiles::TILETYPE_MVT ||
+        writer.compare(0, tippecanoePrefix.size(), tippecanoePrefix) != 0) return;
+    const auto options = metadata.find("generator_options");
+    if (options != metadata.end() && options->is_string()) {
+        tippecanoeSingleTile_ = tippecanoe_no_duplication(options->get_ref<const std::string&>());
+    }
+}
 
 void PointOptions::add_options(ParamList& params, bool withZoom) {
     params.add_option("pmtiles", "Point PMTiles input (local, HTTP(S), or public S3)", source)
@@ -385,7 +479,7 @@ void PointSource::select(const std::vector<Box>& boxes, double halo) {
         std::set<std::pair<uint32_t, uint32_t>> seen;
         for (const auto& box : query) {
             for (const auto& tile : archive_.tiles(zoom_, frame_.tiles(box, zoom_, halo, 0,
-                archive_.rounds_home_points_to_edge()))) {
+                archive_.rounds_home_points_to_edge(zoom_)))) {
                 if (seen.emplace(tile.x, tile.y).second) tiles_.push_back(tile);
             }
         }
@@ -425,7 +519,7 @@ PointSource::~PointSource() {
 
 void PointSource::decode_tile(const Tile& tile, const std::string& raw, DecodeState& state,
     const PointVisitor& visit, std::map<std::string, uint32_t>* rankWidths) const {
-    const bool includeUpperEdge = archive_.rounds_home_points_to_edge();
+    const bool includeUpperEdge = archive_.rounds_home_points_to_edge(zoom_);
     const auto decoder = archive_.header.tile_type == pmtiles::TILETYPE_MVT
         ? mvt_pmtiles::visit_features : mlt_pmtiles::visit_features;
     const auto includeProperty = [&](const std::string& field) {

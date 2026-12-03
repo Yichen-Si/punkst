@@ -82,6 +82,7 @@ public:
                 header.internal_compression));
             if (!metadata.is_object()) error("PMTiles metadata must be a JSON object");
         }
+        read_point_ownership();
     }
 
     std::vector<Tile> tiles(uint8_t zoom, const TileBox& box) {
@@ -104,11 +105,9 @@ public:
 
     bool profiling() const { return profile_; }
 
-    // This writer assigns the source coordinate to exactly one tile, then rounds
-    // tile-local coordinates. A point at the upper extent may be a home record.
-    bool rounds_home_points_to_edge() const {
-        const auto generator = metadata.find("generator");
-        return generator != metadata.end() && *generator == "pmpoint build-point-pmtiles";
+    // Tippecanoe bypasses single-tile ownership at zoom 0 for date-line clipping.
+    bool rounds_home_points_to_edge(uint8_t zoom) const {
+        return pmpointSingleTile_ || (zoom > 0 && tippecanoeSingleTile_);
     }
 
     ~Archive() {
@@ -191,6 +190,8 @@ public:
     json metadata = json::object();
 
 private:
+    void read_point_ownership();
+
     std::string read(uint64_t offset, uint64_t length) const {
         const auto size = reader_->size_hint();
         if (length > SIZE_MAX || length > UINT64_MAX - offset ||
@@ -257,6 +258,8 @@ private:
         return false;
     }
 
+    bool pmpointSingleTile_ = false;
+    bool tippecanoeSingleTile_ = false;
     bool profile_ = std::getenv("PUNKST_REPORT_PMTILES") != nullptr;
     mutable uint64_t readCount_ = 0, readBytes_ = 0;
     mutable double readSeconds_ = 0;
