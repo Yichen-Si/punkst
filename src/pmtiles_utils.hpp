@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -87,6 +88,14 @@ void write_pmtiles_archive_from_blob_file(const std::string& outFile,
     const std::string& blobFile,
     std::vector<StoredTilePayloadRef> tiles,
     const ArchiveOptions& options);
+
+using TilePayloadRead = std::function<void(const StoredTilePayloadRef&, uint64_t offset,
+    size_t bytes, std::string&)>;
+
+// The offset is relative to the start of the specified tile payload.
+void write_pmtiles_archive_from_reader(const std::string& outFile,
+    std::vector<StoredTilePayloadRef> tiles, const ArchiveOptions& options,
+    const TilePayloadRead& read);
 
 } // namespace pm_core
 

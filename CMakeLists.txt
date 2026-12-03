@@ -412,6 +412,7 @@ set(SOURCE_FILES
     src/pmtiles_export.cpp
     src/pmtiles_points.cpp
     src/pmtiles_analysis.cpp
+    src/analysis_points.cpp
     src/weighted_tiles.cpp
     src/pmtiles_raster.cpp
     src/pmtiles_pyramid.hpp

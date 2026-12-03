@@ -21,10 +21,12 @@
 #include "tile_array.hpp"
 
 class TileProbabilitySums;
+struct PairedProbabilityCoverage;
 struct PreparedRegionMask2D;
 struct PreparedRegionRasterMask2D;
 enum class RegionPixelState : uint8_t;
 namespace tileoperator_detail { class TileLookup; }
+namespace pm_scan { class PointRegion; }
 namespace tileoperator_detail { namespace feature { struct FeatureRemapPlan; } }
 
 struct SparseObsDict {
@@ -84,8 +86,8 @@ public:
         float xmax = -1.0f;
         float ymin = 0.0f;
         float ymax = -1.0f;
-        float zmin = std::numeric_limits<float>::quiet_NaN();
-        float zmax = std::numeric_limits<float>::quiet_NaN();
+        double zmin = std::numeric_limits<double>::quiet_NaN();
+        double zmax = std::numeric_limits<double>::quiet_NaN();
         int32_t zoom = -1;
     };
 
@@ -180,7 +182,7 @@ public:
     int32_t next(PixTopProbs<int32_t>& out);
     int32_t next(PixTopProbs3D<int32_t>& out);
     // (if rawCoord = false) int (pixel) ->float (world) conversion
-    int32_t next(PixTopProbs<float>& out, bool rawCoord = false);
+    int32_t next(PixTopProbs<float>& out, bool rawCoord = false, std::string* text = nullptr);
     int32_t next(PixTopProbs3D<float>& out, bool rawCoord = false);
 
     /* Basics */
@@ -238,8 +240,12 @@ public:
 
     /* Factor-distribution summaries */
     // For each pair of (k1,k2) compute \sum_i p1_i * p2_i
-    void probDot(const std::string& outPrefix, int32_t probDigits = 4);
-    void probDot_multi(const std::vector<std::string>& otherFiles, const std::string& outPrefix, std::vector<uint32_t> k2keep = {}, int32_t probDigits = 4);
+    void probDot(const std::string& outPrefix, int32_t probDigits = 4,
+        bool paired = false, const std::vector<uint32_t>& keepRanks = {}, int32_t countColumn = -1,
+        const pm_scan::PointRegion* region = nullptr);
+    void probDot_multi(const std::vector<std::string>& otherFiles, const std::string& outPrefix,
+        std::vector<uint32_t> k2keep = {}, int32_t probDigits = 4, bool paired = false, int32_t countColumn = -1,
+        const pm_scan::PointRegion* region = nullptr);
     // Compute confusion matrix among factors given a resolution
     Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>
         computeConfusionMatrix(double resolution, const char* outPref = nullptr, int32_t probDigits = 4) const;
@@ -338,7 +344,9 @@ private:
         FILE* fp, int fdIndex, long& currentOffset) const;
     std::unique_ptr<tileoperator_detail::TileLookup> loadTileLookup(const TileKey& tile, size_t pairs,
         uint64_t tableBytes, const std::vector<int32_t>* featureRemap,
-        const std::filesystem::path& scratch, bool parallelSort = true) const;
+        const std::filesystem::path& scratch, bool parallelSort = true,
+        std::map<std::array<int32_t, 4>, double>* weights = nullptr, int32_t countColumn = -1,
+        const pm_scan::PointRegion* region = nullptr) const;
     void writeMergedTiles(const std::vector<TileKey>& tiles, const std::vector<MergeSourcePlan>& plans,
         const tileoperator_detail::feature::FeatureRemapPlan* remap, bool keepAllMain, bool keepAll,
         bool binaryOutput, FILE* fp, int fdMain, int fdIndex, long& currentOffset) const;
@@ -429,7 +437,7 @@ private:
     // Get the next line of text input
     bool readNextTextLine(std::string& line);
     // Get the next record within the bounded query region
-    int32_t nextBounded(PixTopProbs<float>& out, bool rawCoord = false);
+    int32_t nextBounded(PixTopProbs<float>& out, bool rawCoord = false, std::string* text = nullptr);
     int32_t nextBounded(PixTopProbs<int32_t>& out);
     int32_t nextBounded(PixTopProbs3D<float>& out, bool rawCoord = false);
     int32_t nextBounded(PixTopProbs3D<int32_t>& out);
@@ -463,12 +471,19 @@ private:
     bool readBinaryRecord3D(std::istream& dataStream, PixTopProbsFeature3D<float>& out,
         bool rawCoord = false) const;
     // Read one record and convert coordinates to integer pixel space.
-    bool readNextRecord2DAsPixel(std::istream& dataStream, uint64_t& pos, uint64_t endPos, int32_t& recX, int32_t& recY, TopProbs& rec) const;
-    bool readNextRecord3DAsPixel(std::istream& dataStream, uint64_t& pos, uint64_t endPos, int32_t& recX, int32_t& recY, int32_t& recZ, TopProbs& rec) const;
+    bool readNextRecord2DAsPixel(std::istream& dataStream, uint64_t& pos, uint64_t endPos, int32_t& recX,
+        int32_t& recY, TopProbs& rec, std::string* text = nullptr,
+        const pm_scan::PointRegion* region = nullptr) const;
+    bool readNextRecord3DAsPixel(std::istream& dataStream, uint64_t& pos, uint64_t endPos, int32_t& recX,
+        int32_t& recY, int32_t& recZ, TopProbs& rec, std::string* text = nullptr,
+        const pm_scan::PointRegion* region = nullptr) const;
     bool readNextRecord2DFeatureAsPixel(std::istream& dataStream, uint64_t& pos, uint64_t endPos,
-        int32_t& recX, int32_t& recY, uint32_t& featureIdx, TopProbs& rec) const;
+        int32_t& recX, int32_t& recY, uint32_t& featureIdx, TopProbs& rec,
+        const pm_scan::PointRegion* region = nullptr) const;
     bool readNextRecord3DFeatureAsPixel(std::istream& dataStream, uint64_t& pos, uint64_t endPos,
-        int32_t& recX, int32_t& recY, int32_t& recZ, uint32_t& featureIdx, TopProbs& rec) const;
+        int32_t& recX, int32_t& recY, int32_t& recZ, uint32_t& featureIdx, TopProbs& rec,
+        const pm_scan::PointRegion* region = nullptr) const;
+    std::pair<double, double> nativeTextXY(const std::string& line) const;
     // Parse only 2 coordinates with int->float conversion
     // (store world coordinates regardless of the input data type)
     void decodeBinaryXY(const char* recBuf, float& x, float& y) const;
@@ -488,9 +503,11 @@ private:
     // Impl for probDot
     size_t probDotJoinedTiles(const std::set<TileKey>& commonTiles,
         const std::vector<TileOperator*>& sources, const std::vector<uint32_t>& k2keep,
-        const tileoperator_detail::feature::FeatureRemapPlan* remap, TileProbabilitySums& sums);
+        const tileoperator_detail::feature::FeatureRemapPlan* remap, TileProbabilitySums& sums,
+        PairedProbabilityCoverage* coverage, int32_t countColumn, const pm_scan::PointRegion* region);
     void probDotMultiSingleMolecule(const std::vector<std::string>& otherFiles,
-        const std::string& outPrefix, std::vector<uint32_t> k2keep, int32_t probDigits);
+        const std::string& outPrefix, std::vector<uint32_t> k2keep, int32_t probDigits, bool paired,
+        const pm_scan::PointRegion* region);
     // Impl for annotate
     void annotateSingleMolecule(const std::string& ptPrefix,
         const std::string& outPrefix,

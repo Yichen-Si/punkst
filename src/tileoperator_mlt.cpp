@@ -292,8 +292,8 @@ struct ExportRegionFilter {
     bool hasPolygon = false;
     PreparedRegionMask2D polygon;
     bool hasZRange = false;
-    float zmin = std::numeric_limits<float>::quiet_NaN();
-    float zmax = std::numeric_limits<float>::quiet_NaN();
+    double zmin = std::numeric_limits<double>::quiet_NaN();
+    double zmax = std::numeric_limits<double>::quiet_NaN();
 };
 
 struct BinTileKey {
@@ -818,22 +818,49 @@ size_t find_schema_column_index(const pm_vector::FeatureTableSchema& schema,
     return schema.columns.size();
 }
 
-float export_z_value_at_row(const pm_vector::ColumnSchema& schema,
+template<class Integer>
+bool integer_z_at_least(Integer value, double bound) {
+    // Compare the integer to the integral cutoff without first rounding the value to double.
+    const double cutoff = std::ceil(bound);
+    const double limit = std::ldexp(1.0, std::numeric_limits<Integer>::digits);
+    if (cutoff >= limit) return false;
+    if (cutoff <= (std::numeric_limits<Integer>::is_signed ? -limit : 0.0)) return true;
+    return value >= static_cast<Integer>(cutoff);
+}
+
+bool export_z_in_range(const pm_vector::ColumnSchema& schema,
     const pm_vector::PropertyColumn& column,
-    size_t row) {
+    size_t row, const nlohmann::json* original, const ExportRegionFilter& filter) {
     const bool present = !schema.nullable || column.present.empty() || column.present[row];
     if (!present) {
         error("%s: z column cannot be null in exported PMTiles rows", __func__);
     }
+    if (original) {
+        if (original->is_number_unsigned()) {
+            const auto z = original->get<uint64_t>();
+            return integer_z_at_least(z, filter.zmin) && !integer_z_at_least(z, filter.zmax);
+        }
+        if (original->is_number_integer()) {
+            const auto z = original->get<int64_t>();
+            return integer_z_at_least(z, filter.zmin) && !integer_z_at_least(z, filter.zmax);
+        }
+        if (!original->is_number()) error("%s: z column must be numeric", __func__);
+        const auto z = original->get<double>();
+        return !(z < filter.zmin || z >= filter.zmax);
+    }
+    double z;
     switch (schema.type) {
     case pm_vector::ScalarType::FLOAT:
-        return column.floatValues[row];
+        z = column.floatValues[row];
+        break;
     case pm_vector::ScalarType::INT_32:
-        return static_cast<float>(column.intValues[row]);
+        z = column.intValues[row];
+        break;
     default:
         error("%s: unsupported z column type %d", __func__, static_cast<int>(schema.type));
-        return 0.0f;
+        return false;
     }
+    return !(z < filter.zmin || z >= filter.zmax);
 }
 
 double export_coord_scale_from_metadata(const nlohmann::json& metadata) {
@@ -954,16 +981,38 @@ std::vector<uint32_t> infer_export_kvec(const std::vector<std::string>& headerCo
     return out;
 }
 
-std::string format_prob_value(float value, int32_t digits) {
+std::string format_prob_value(double value, int32_t digits) {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.*e", digits, static_cast<double>(value));
+    std::snprintf(buf, sizeof(buf), "%.*e", digits, value);
     return buf;
+}
+
+std::string format_present_export_value(const pm_vector::ColumnSchema& schema,
+    const pm_vector::PropertyColumn& column, size_t row, const nlohmann::json* original,
+    bool coordinate, const TileOperator::ExportPmtilesOptions& options) {
+    switch (schema.type) {
+    case pm_vector::ScalarType::BOOLEAN:
+        return column.boolValues[row] ? "1" : "0";
+    case pm_vector::ScalarType::INT_32:
+        return std::to_string(column.intValues[row]);
+    case pm_vector::ScalarType::FLOAT: {
+        // MVT permits integers and floating-point values in the same property.
+        if (original && original->is_number_integer()) return original->dump();
+        const double value = original ? original->get<double>() : column.floatValues[row];
+        return coordinate ? fp_to_string(value, options.coordDigits) : format_prob_value(value, options.probDigits);
+    }
+    case pm_vector::ScalarType::STRING:
+        return column.stringValues[row];
+    default:
+        error("%s: unsupported export column type %d", __func__, static_cast<int>(schema.type));
+        return {};
+    }
 }
 
 std::string format_export_column_value(const pm_vector::ColumnSchema& schema,
     const pm_vector::PointTileData& tile,
     const pm_vector::PropertyColumn& column, size_t row,
-    const ExportColumnPlan& plan,
+    const ExportColumnPlan& plan, const nlohmann::json* original,
     const TileOperator::ExportPmtilesOptions& options) {
     const bool present = !schema.nullable || column.present.empty() || column.present[row];
     if (!present) {
@@ -984,44 +1033,7 @@ std::string format_export_column_value(const pm_vector::ColumnSchema& schema,
         return "NA";
     }
 
-    switch (schema.type) {
-    case pm_vector::ScalarType::BOOLEAN:
-        return column.boolValues[row] ? "1" : "0";
-    case pm_vector::ScalarType::INT_32:
-        return std::to_string(column.intValues[row]);
-    case pm_vector::ScalarType::FLOAT:
-        if (plan.isZ) {
-            return fp_to_string(column.floatValues[row], options.coordDigits);
-        }
-        return format_prob_value(column.floatValues[row], options.probDigits);
-    case pm_vector::ScalarType::STRING:
-        return column.stringValues[row];
-    default:
-        error("%s: unsupported export column type %d", __func__, static_cast<int>(schema.type));
-        return std::string();
-    }
-}
-
-std::string format_polygon_export_column_value(const pm_vector::ColumnSchema& schema,
-    const pm_vector::PropertyColumn& column, size_t row,
-    const TileOperator::ExportPmtilesOptions& options) {
-    const bool present = !schema.nullable || column.present.empty() || column.present[row];
-    if (!present) {
-        return "NA";
-    }
-    switch (schema.type) {
-    case pm_vector::ScalarType::BOOLEAN:
-        return column.boolValues[row] ? "1" : "0";
-    case pm_vector::ScalarType::INT_32:
-        return std::to_string(column.intValues[row]);
-    case pm_vector::ScalarType::FLOAT:
-        return format_prob_value(column.floatValues[row], options.probDigits);
-    case pm_vector::ScalarType::STRING:
-        return column.stringValues[row];
-    default:
-        error("%s: unsupported polygon export column type %d", __func__, static_cast<int>(schema.type));
-        return std::string();
-    }
+    return format_present_export_value(schema, column, row, original, plan.isZ, options);
 }
 
 std::vector<std::string> maybe_load_query_header_columns(
@@ -2410,8 +2422,9 @@ void TileOperator::exportPMTiles(const std::string& pmtilesFile,
             }
             const std::string rawTile =
                 pm_core::read_pmtiles_tile_payload(*archive.reader, archive.header, entry);
+            mvt_pmtiles::ExportNumericProperties original;
             const pm_vector::DecodedPolygonTile decoded = isMvt
-                ? mvt_pmtiles::decode_polygon_tile(rawTile, /*normalizeMixedProperties=*/true)
+                ? mvt_pmtiles::decode_polygon_tile(rawTile, /*normalizeMixedProperties=*/true, &original)
                 : mlt_pmtiles::decode_polygon_tile(rawTile);
             if (!haveSchema) {
                 referenceSchema = decoded.schema;
@@ -2484,8 +2497,11 @@ void TileOperator::exportPMTiles(const std::string& pmtilesFile,
                 }
                 for (size_t c = 0; c < decoded.schema.columns.size(); ++c) {
                     line.push_back('\t');
-                    line += format_polygon_export_column_value(
-                        decoded.schema.columns[c], decoded.tile.columns[c], row, options);
+                    const auto& schema = decoded.schema.columns[c];
+                    const auto& column = decoded.tile.columns[c];
+                    const bool present = !schema.nullable || column.present.empty() || column.present[row];
+                    line += present ? format_present_export_value(schema, column, row, original.at(c, row), false, options)
+                                    : "NA";
                 }
                 line.push_back('\n');
                 if (std::fwrite(line.data(), 1, line.size(), fp) != line.size()) {
@@ -2538,8 +2554,9 @@ void TileOperator::exportPMTiles(const std::string& pmtilesFile,
         ++candidateEntryCount;
         const std::string rawTile =
             pm_core::read_pmtiles_tile_payload(*archive.reader, archive.header, entry);
+        mvt_pmtiles::ExportNumericProperties original;
         const pm_vector::DecodedPointTile decoded = isMvt
-            ? mvt_pmtiles::decode_point_tile(rawTile, /*normalizeMixedProperties=*/true)
+            ? mvt_pmtiles::decode_point_tile(rawTile, /*normalizeMixedProperties=*/true, &original)
             : mlt_pmtiles::decode_point_tile(rawTile);
         if (!haveSchema) {
             referenceSchema = decoded.schema;
@@ -2584,13 +2601,9 @@ void TileOperator::exportPMTiles(const std::string& pmtilesFile,
             if (!export_row_matches_spatial_region(xf, yf, outTile, regionFilter)) {
                 continue;
             }
-            if (regionFilter.hasZRange) {
-                const float z = export_z_value_at_row(
-                    decoded.schema.columns[zSchemaIndex],
-                    decoded.tile.columns[zSchemaIndex], row);
-                if (z < regionFilter.zmin || z >= regionFilter.zmax) {
-                    continue;
-                }
+            if (regionFilter.hasZRange && !export_z_in_range(decoded.schema.columns[zSchemaIndex],
+                decoded.tile.columns[zSchemaIndex], row, original.at(zSchemaIndex, row), regionFilter)) {
+                continue;
             }
             auto [it, inserted] = tileBuckets.emplace(outTile, ExportTextTile(outTile.row, outTile.col));
             (void)inserted;
@@ -2604,7 +2617,7 @@ void TileOperator::exportPMTiles(const std::string& pmtilesFile,
                 line += format_export_column_value(
                     decoded.schema.columns[plan.schemaIndex], decoded.tile,
                     decoded.tile.columns[plan.schemaIndex], row,
-                    plan, options);
+                    plan, original.at(plan.schemaIndex, row), options);
             }
             line.push_back('\n');
             bucket.text += line;

@@ -1,4 +1,5 @@
 #include "tileoperator.hpp"
+#include "pmtiles_points.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -14,7 +15,7 @@ float effective_single_molecule_pixel_resolution(float resolution) {
 
 } // namespace
 
-bool TileOperator::readNextRecord2DAsPixel(std::istream& dataStream, uint64_t& pos, uint64_t endPos, int32_t& recX, int32_t& recY, TopProbs& rec) const {
+bool TileOperator::readNextRecord2DAsPixel(std::istream& dataStream, uint64_t& pos, uint64_t endPos, int32_t& recX, int32_t& recY, TopProbs& rec, std::string* text, const pm_scan::PointRegion* region) const {
     if (coord_dim_ != 2) {
         error("%s: Only 2D records are supported by this helper", __func__);
     }
@@ -47,10 +48,15 @@ bool TileOperator::readNextRecord2DAsPixel(std::istream& dataStream, uint64_t& p
                     error("%s: Invalid text record", __func__);
                 }
             }
+            if (region) {
+                const auto [x, y] = native_indexed_xy(mode_, resXY, temp.x, temp.y);
+                if (!region->contains(x, y)) continue;
+            }
             recX = temp.x;
             recY = temp.y;
             rec.ks = std::move(temp.ks);
             rec.ps = std::move(temp.ps);
+            if (text) *text = std::move(line);
             return true;
         }
         // float mode, read and rescale
@@ -77,17 +83,22 @@ bool TileOperator::readNextRecord2DAsPixel(std::istream& dataStream, uint64_t& p
             }
         }
  
+        if (region) {
+            const auto [x, y] = (mode_ & 1u) ? std::pair<double, double>{temp.x, temp.y} : nativeTextXY(line);
+            if (!region->contains(x, y)) continue;
+        }
         recX = static_cast<int32_t>(std::floor(temp.x / resXY));
         recY = static_cast<int32_t>(std::floor(temp.y / resXY));
         rec.ks = std::move(temp.ks);
         rec.ps = std::move(temp.ps);
+        if (text) *text = std::move(line);
         return true;
     }
     return false;
 }
 
 bool TileOperator::readNextRecord3DAsPixel(std::istream& dataStream, uint64_t& pos, uint64_t endPos,
-    int32_t& recX, int32_t& recY, int32_t& recZ, TopProbs& rec) const {
+    int32_t& recX, int32_t& recY, int32_t& recZ, TopProbs& rec, std::string* text, const pm_scan::PointRegion* region) const {
     if (coord_dim_ != 3) {
         error("%s: Only 3D records are supported by this helper", __func__);
     }
@@ -121,11 +132,16 @@ bool TileOperator::readNextRecord3DAsPixel(std::istream& dataStream, uint64_t& p
                     error("%s: Invalid text record", __func__);
                 }
             }
+            if (region) {
+                const auto [x, y] = native_indexed_xy(mode_, resXY, temp.x, temp.y);
+                if (!region->contains(x, y)) continue;
+            }
             recX = temp.x;
             recY = temp.y;
             recZ = temp.z;
             rec.ks = std::move(temp.ks);
             rec.ps = std::move(temp.ps);
+            if (text) *text = std::move(line);
             return true;
         }
         // float mode, read and rescale
@@ -152,18 +168,23 @@ bool TileOperator::readNextRecord3DAsPixel(std::istream& dataStream, uint64_t& p
             }
         }
  
+        if (region) {
+            const auto [x, y] = (mode_ & 1u) ? std::pair<double, double>{temp.x, temp.y} : nativeTextXY(line);
+            if (!region->contains(x, y)) continue;
+        }
         recX = static_cast<int32_t>(std::floor(temp.x / resXY));
         recY = static_cast<int32_t>(std::floor(temp.y / resXY));
         recZ = static_cast<int32_t>(std::floor(temp.z / resZ));
         rec.ks = std::move(temp.ks);
         rec.ps = std::move(temp.ps);
+        if (text) *text = std::move(line);
         return true;
     }
     return false;
 }
 
 bool TileOperator::readNextRecord2DFeatureAsPixel(std::istream& dataStream, uint64_t& pos, uint64_t endPos,
-    int32_t& recX, int32_t& recY, uint32_t& featureIdx, TopProbs& rec) const {
+    int32_t& recX, int32_t& recY, uint32_t& featureIdx, TopProbs& rec, const pm_scan::PointRegion* region) const {
     if (coord_dim_ != 2) {
         error("%s: Only 2D records are supported by this helper", __func__);
     }
@@ -185,6 +206,10 @@ bool TileOperator::readNextRecord2DFeatureAsPixel(std::istream& dataStream, uint
                 error("%s: Corrupted binary data", __func__);
             }
             pos += formatInfo_.recordSize;
+            if (region) {
+                const auto [x, y] = native_indexed_xy(mode_, resXY, temp.x, temp.y);
+                if (!region->contains(x, y)) continue;
+            }
             recX = temp.x;
             recY = temp.y;
             featureIdx = temp.featureIdx;
@@ -198,6 +223,10 @@ bool TileOperator::readNextRecord2DFeatureAsPixel(std::istream& dataStream, uint
             error("%s: Corrupted binary data", __func__);
         }
         pos += formatInfo_.recordSize;
+        if (region) {
+            const auto [x, y] = std::pair<double, double>{temp.x, temp.y};
+            if (!region->contains(x, y)) continue;
+        }
         recX = static_cast<int32_t>(std::floor(temp.x / resXY));
         recY = static_cast<int32_t>(std::floor(temp.y / resXY));
         featureIdx = temp.featureIdx;
@@ -209,7 +238,7 @@ bool TileOperator::readNextRecord2DFeatureAsPixel(std::istream& dataStream, uint
 }
 
 bool TileOperator::readNextRecord3DFeatureAsPixel(std::istream& dataStream, uint64_t& pos, uint64_t endPos,
-    int32_t& recX, int32_t& recY, int32_t& recZ, uint32_t& featureIdx, TopProbs& rec) const {
+    int32_t& recX, int32_t& recY, int32_t& recZ, uint32_t& featureIdx, TopProbs& rec, const pm_scan::PointRegion* region) const {
     if (coord_dim_ != 3) {
         error("%s: Only 3D records are supported by this helper", __func__);
     }
@@ -232,6 +261,10 @@ bool TileOperator::readNextRecord3DFeatureAsPixel(std::istream& dataStream, uint
                 error("%s: Corrupted binary data", __func__);
             }
             pos += formatInfo_.recordSize;
+            if (region) {
+                const auto [x, y] = native_indexed_xy(mode_, resXY, temp.x, temp.y);
+                if (!region->contains(x, y)) continue;
+            }
             recX = temp.x;
             recY = temp.y;
             recZ = temp.z;
@@ -246,6 +279,10 @@ bool TileOperator::readNextRecord3DFeatureAsPixel(std::istream& dataStream, uint
             error("%s: Corrupted binary data", __func__);
         }
         pos += formatInfo_.recordSize; 
+        if (region) {
+            const auto [x, y] = std::pair<double, double>{temp.x, temp.y};
+            if (!region->contains(x, y)) continue;
+        }
         recX = static_cast<int32_t>(std::floor(temp.x / resXY));
         recY = static_cast<int32_t>(std::floor(temp.y / resXY));
         recZ = static_cast<int32_t>(std::floor(temp.z / resZ));
@@ -257,6 +294,18 @@ bool TileOperator::readNextRecord3DFeatureAsPixel(std::istream& dataStream, uint
     return false;
 }
 
+
+std::pair<double, double> TileOperator::nativeTextXY(const std::string& line) const {
+    std::vector<std::string> fields;
+    const auto last = std::max(icol_x_, icol_y_);
+    split(fields, "\t", line, last + 1);
+    double x, y;
+    if (fields.size() <= last || !str2num<double>(fields[icol_x_], x) ||
+        !str2num<double>(fields[icol_y_], y) || !std::isfinite(x) || !std::isfinite(y)) {
+        error("Invalid indexed TSV coordinates");
+    }
+    return native_indexed_xy(mode_, formatInfo_.pixelResolution, x, y);
+}
 
 bool TileOperator::parseLine(const std::string& line, PixTopProbs<float>& R) const {
     if (rawCoordinatesAreScaled()) {

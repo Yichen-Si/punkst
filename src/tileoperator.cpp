@@ -1,5 +1,6 @@
 #include "tileoperator.hpp"
 #include "tile_probability.hpp"
+#include "pmtiles_points.hpp"
 #include "tileoperator_common.hpp"
 #include "tile_work.hpp"
 #include "region_query.hpp"
@@ -1036,12 +1037,19 @@ void TileOperator::reorgTilesBinary(const std::string& outPrefix, int32_t tileSi
     return;
 }
 
-void TileOperator::probDot(const std::string& outPrefix, int32_t probDigits) {
+void TileOperator::probDot(const std::string& outPrefix, int32_t probDigits,
+    bool paired, const std::vector<uint32_t>& keepRanks, int32_t countColumn,
+    const pm_scan::PointRegion* region) {
+    if (countColumn >= 0 && (mode_ & 1u)) error("--icol-count for prob-dot requires TSV input");
+    if (paired && (kvec_.size() != 2 || kvec_[0] == 0 || kvec_[1] == 0)) {
+        error("--prob-dot-paired requires two models with stored factor ranks");
+    }
     if (k_ <= 0 || kvec_.empty()) {
         warning("%s: k is 0 or unknown, nothing to do", __func__);
         return;
     }
     size_t nSets = kvec_.size();
+    check_probability_rank_limits(keepRanks, nSets);
 
     PixTopProbs<float> recFloat;
     PixTopProbs<int32_t> recInt;
@@ -1055,14 +1063,34 @@ void TileOperator::probDot(const std::string& outPrefix, int32_t probDigits) {
     TileProbabilitySums sums(offsets, threads_, maxRamBytes_, tempDir_);
 
     size_t count = 0;
+    PairedProbabilityCoverage coverage;
+    const auto accumulate = [&](const auto& ks, const auto& ps, TileProbabilitySums::Partial& partial,
+                                 PairedProbabilityCoverage& localCoverage, double weight) {
+        if (weight == 0) return;
+        if (paired && !localCoverage.observe(sums.hasPairedTopLabels(ks, ps), weight)) return;
+        sums.accumulate(ks, ps, partial, keepRanks, weight);
+        sums.submit(partial);
+    };
+    const bool binary = (mode_ & 1u) != 0;
+    const bool needText = !binary && (region || countColumn >= 0);
+    const auto includes_binary = [&](const auto& record) {
+        if (!region) return true;
+        const auto [x, y] = native_indexed_xy(mode_, formatInfo_.pixelResolution, record.x, record.y);
+        return region->contains(x, y);
+    };
+    const auto includes_text = [&](const std::string& text) {
+        if (!region) return true;
+        const auto [x, y] = nativeTextXY(text);
+        return region->contains(x, y);
+    };
     const bool canParallelizeByBlock = !bounded_ && !blocks_.empty() &&
-        ((mode_ & 0x1) != 0 || canSeekTextInput());
-    if (canParallelizeByBlock && (threads_ > 1 || maxRamBytes_)) {
+        (binary || canSeekTextInput());
+    if (canParallelizeByBlock && (threads_ > 1 || maxRamBytes_ || region)) {
         TileWorkScheduler scheduler(threads_, maxRamBytes_);
-        const bool binary = (mode_ & 1u) != 0;
         if (binary && formatInfo_.recordSize == 0) error("Probability summary: binary input requires a record size");
         std::vector<std::pair<uint64_t, uint64_t>> ranges;
         for (const auto& block : blocks_) {
+            if (region && !region->intersects(block.idx)) continue;
             const auto cuts = indexed_range_cuts(dataFile_, block.idx.st, block.idx.ed, scheduler.slots(),
                 binary ? formatInfo_.recordSize : 0);
             for (size_t i = 0; i + 1 < cuts.size(); ++i) {
@@ -1075,20 +1103,28 @@ void TileOperator::probDot(const std::string& outPrefix, int32_t probDigits) {
         }, [&](size_t i, size_t) {
             TileProbabilitySums::Partial partial;
             size_t records = 0;
+            PairedProbabilityCoverage localCoverage;
             const auto [begin, end] = ranges[i];
             PixTopProbs<float> rec;
-            const auto accumulate = [&] {
-                sums.accumulate(rec.ks, rec.ps, partial, false);
-                sums.submit(partial);
+            const auto add_record = [&](const auto& record, double weight) {
+                accumulate(record.ks, record.ps, partial, localCoverage, weight);
                 ++records;
             };
             if (binary) {
                 std::ifstream in(dataFile_, std::ios::binary);
                 in.seekg(static_cast<std::streamoff>(begin));
                 if (!in) error("Probability summary: cannot seek input %s", dataFile_.c_str());
-                for (uint64_t pos = begin; pos < end; pos += formatInfo_.recordSize) {
-                    if (!readBinaryRecord2D(in, rec, true)) error("Probability summary: truncated binary record");
-                    accumulate();
+                const auto read_range = [&](auto& record, const auto& read) {
+                    for (uint64_t pos = begin; pos < end; pos += formatInfo_.recordSize) {
+                        if (!read(record)) error("Probability summary: truncated binary record");
+                        if (includes_binary(record)) add_record(record, 1);
+                    }
+                };
+                if (mode_ & 4u) {
+                    PixTopProbs<int32_t> raw;
+                    read_range(raw, [&](auto& record) { return readBinaryRecord2DInt(in, record); });
+                } else {
+                    read_range(rec, [&](auto& record) { return readBinaryRecord2D(in, record, true); });
                 }
             } else {
                 BoundedReadline in(dataFile_, begin, end, true);
@@ -1096,45 +1132,56 @@ void TileOperator::probDot(const std::string& outPrefix, int32_t probDigits) {
                 while (in.next(line)) {
                     if (line.empty() || line[0] == '#') continue;
                     if (!decodeTextRecord2D(line, rec, true)) error("Probability summary: invalid text record");
-                    accumulate();
+                    if (includes_text(line)) add_record(rec, probability_tsv_count(line, countColumn));
                 }
             }
             sums.submit(partial, true);
             const std::lock_guard<std::mutex> lock(countMutex);
             count += records;
+            coverage.merge(localCoverage);
         });
     } else {
         TileProbabilitySums::Partial partial;
         resetReader();
+        std::string text;
+        const bool integer = !needText && (mode_ & 4u);
         while (true) {
             int32_t ret = 0;
-            if (mode_ & 0x4) {
+            if (integer) {
                 ret = next(recInt);
                 ksPtr = &recInt.ks;
                 psPtr = &recInt.ps;
             } else {
-                ret = next(recFloat, true);
+                ret = next(recFloat, true, needText ? &text : nullptr);
                 ksPtr = &recFloat.ks;
                 psPtr = &recFloat.ps;
             }
             if (ret == -1) break;
             if (ret == 0) continue;
+            const bool selected = binary ? (integer ? includes_binary(recInt) : includes_binary(recFloat))
+                                         : includes_text(text);
+            if (!selected) continue;
             std::vector<int32_t>& ks = *ksPtr;
             std::vector<float>& ps = *psPtr;
 
             count++;
-            sums.accumulate(ks, ps, partial, false);
-            sums.submit(partial);
+            accumulate(ks, ps, partial, coverage, probability_tsv_count(text, countColumn));
         }
         sums.submit(partial, true);
     }
 
     notice("%s: Processed %lu records", __func__, count);
-    sums.write(outPrefix, probDigits);
+    if (paired) coverage.write(sums, outPrefix, probDigits);
+    else sums.write(outPrefix, probDigits);
 }
 
-void TileOperator::probDot_multi(const std::vector<std::string>& otherFiles, const std::string& outPrefix, std::vector<uint32_t> k2keep, int32_t probDigits) {
-    if (k2keep.size() > 0) {assert(k2keep.size() == otherFiles.size() + 1);}
+void TileOperator::probDot_multi(const std::vector<std::string>& otherFiles, const std::string& outPrefix,
+    std::vector<uint32_t> k2keep, int32_t probDigits, bool paired, int32_t countColumn,
+    const pm_scan::PointRegion* region) {
+    if (countColumn >= 0 && ((mode_ & 1u) || hasFeatureIndex()))
+        error("--icol-count with --merge-emb requires a TSV primary input without embedded feature indices");
+    if (paired && otherFiles.size() != 1) error("--prob-dot-paired requires two models");
+    check_probability_rank_limits(k2keep, otherFiles.size() + 1);
     assert(!otherFiles.empty());
 
     // 1. Setup operators
@@ -1157,7 +1204,7 @@ void TileOperator::probDot_multi(const std::vector<std::string>& otherFiles, con
         if (!hasFeatureIndex()) {
             error("%s: single-molecule prob-dot requires all inputs to carry feature indices", __func__);
         }
-        probDotMultiSingleMolecule(otherFiles, outPrefix, std::move(k2keep), probDigits);
+        probDotMultiSingleMolecule(otherFiles, outPrefix, std::move(k2keep), probDigits, paired, region);
         return;
     }
     uint32_t nSources = static_cast<uint32_t>(opPtrs.size());
@@ -1175,6 +1222,7 @@ void TileOperator::probDot_multi(const std::vector<std::string>& otherFiles, con
     }
 
     size_t nSets = nSources;
+    if (paired) check_probability_rank_limits(k2keep, nSets);
     for (auto* op : opPtrs) {
         if (op->coord_dim_ != coord_dim_) {
             error("%s: Mixed 2D/3D inputs are not supported", __func__);
@@ -1186,10 +1234,6 @@ void TileOperator::probDot_multi(const std::vector<std::string>& otherFiles, con
 
     // 2. Identify common tiles (Intersection)
     std::set<TileKey> commonTiles;
-    if (opPtrs[0]->tile_lookup_.empty()) {
-        warning("%s: No tiles in the base dataset", __func__);
-        return;
-    }
     for (const auto& kv : opPtrs[0]->tile_lookup_) {
         commonTiles.insert(kv.first);
     }
@@ -1202,17 +1246,16 @@ void TileOperator::probDot_multi(const std::vector<std::string>& otherFiles, con
         }
         commonTiles = currentTiles;
     }
-    if (commonTiles.empty()) {
-        warning("%s: No overlapping tiles found for merge", __func__);
-        return;
-    }
 
     notice("%s: Start computing on %u files (%lu shared tiles)", __func__, nSources, commonTiles.size());
 
     TileProbabilitySums sums(offsets, threads_, maxRamBytes_, tempDir_);
-    const size_t count = probDotJoinedTiles(commonTiles, opPtrs, k2keep, nullptr, sums);
+    PairedProbabilityCoverage coverage;
+    const size_t count = probDotJoinedTiles(commonTiles, opPtrs, k2keep, nullptr, sums,
+        paired ? &coverage : nullptr, countColumn, region);
     notice("%s: Processed %lu shared pixels", __func__, count);
-    sums.write(outPrefix, probDigits);
+    if (paired) coverage.write(sums, outPrefix, probDigits);
+    else sums.write(outPrefix, probDigits);
 }
 
 std::unordered_map<int32_t, TileOperator::Slice> TileOperator::aggOneTile(

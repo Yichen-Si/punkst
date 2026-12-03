@@ -16,6 +16,12 @@
 
 // Magic for binary index
 #define PUNKST_INDEX_MAGIC 0x50554E4B53544958ULL
+
+inline std::pair<double, double> native_indexed_xy(uint32_t mode, double resolution, double x, double y) {
+    const double scale = (mode & 0x2u) ? resolution : 1.0;
+    return {x * scale, y * scale};
+}
+
 // Index header
 struct IndexHeader {
     uint64_t magic = 0;

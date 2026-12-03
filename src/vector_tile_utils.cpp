@@ -13,8 +13,8 @@ void append_row_value(const ColumnSchema& schema,
     const PropertyColumn& src,
     size_t row,
     PropertyColumn& dst) {
-    if (schema.nullable && !src.present.empty()) {
-        dst.present.push_back(src.present[row]);
+    if (schema.nullable) {
+        dst.present.push_back(src.present.empty() || src.present[row]);
     }
     switch (schema.type) {
     case ScalarType::INT_32:
@@ -74,16 +74,20 @@ void append_child_row_to_parent_tile(const DecodedPointTile& child,
             __func__, childX, childY, parentX, parentY);
     }
 
-    parentOut.localX.push_back(
-        remap_child_local_to_parent_local(child.tile.localX[row], dx, extent));
-    parentOut.localY.push_back(
-        remap_child_local_to_parent_local(child.tile.localY[row], dy, extent));
-    if (!child.tile.featureIds.empty()) {
-        parentOut.featureIds.push_back(child.tile.featureIds[row]);
+    append_point_row(child.schema, child.tile, row,
+        remap_child_local_to_parent_local(child.tile.localX[row], dx, extent),
+        remap_child_local_to_parent_local(child.tile.localY[row], dy, extent), parentOut);
+}
+
+void append_point_row(const FeatureTableSchema& schema, const PointTileData& source,
+    size_t row, int32_t x, int32_t y, PointTileData& out) {
+    out.localX.push_back(x);
+    out.localY.push_back(y);
+    if (!source.featureIds.empty()) {
+        out.featureIds.push_back(source.featureIds[row]);
     }
-    for (size_t colIdx = 0; colIdx < child.schema.columns.size(); ++colIdx) {
-        append_row_value(child.schema.columns[colIdx], child.tile.columns[colIdx], row,
-            parentOut.columns[colIdx]);
+    for (size_t colIdx = 0; colIdx < schema.columns.size(); ++colIdx) {
+        append_row_value(schema.columns[colIdx], source.columns[colIdx], row, out.columns[colIdx]);
     }
 }
 

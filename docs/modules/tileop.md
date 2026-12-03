@@ -574,19 +574,28 @@ A TSV file `path/cellular_results.pseudobulk.tsv` containing the sum of factor p
 
 ### Compute Joint Probability Distributions
 
-Use `--pmtiles` to compute summaries from ranked factor annotations in a point archive.
-[PMTiles factor and cell summaries](pmtiles.md#summarize-factor-probabilities-and-cell-composition)
-
-This operation sums products of the stored top-K posterior probabilities
-within and across models. It sums over pixels for pixel-level input and over
-records for molecule-level input, including PMTiles molecule annotations.
-With PMTiles or weighted binary input, each record contributes in proportion
-to its count. To compare factors at different spatial resolutions, use the
-confusion matrix operation below.
+This operation sums pairwise products of the stored top-K posterior probabilities
+within and across models. It operates at the pixel or single molecule level depending on the input.
+To compare factors at different spatial resolutions, use the confusion matrix operation below.
 
 Note: the pixel level factor probabilities are not to be interpreted as full Bayesian posterior probabilities as they are from approximated computation with mean-field variational inference.
 
 Likely use cases: comparing factor sets; comparing factors with cell types.
+
+Use `--in [--binary]` to provide input in the indexed TSV or binary format.
+Use `--pmtiles` to provide input in the [PMTiles](pmtiles.md#summarize-factor-probabilities-and-cell-composition) format.
+For indexed TSV, pass `--icol-count` with the zero-based count column
+to weight each record by its molecule count. Indexed TSV without a selected
+count column and legacy binary give records unit weight. Weighted binary
+and PMTiles read stored counts.
+
+Use `--geojson` to restrict any input format to a Polygon or MultiPolygon
+ROI. Polygon boundaries are included and holes are honored. The four flags
+`--xmin`, `--ymin`, `--xmax`, and `--ymax` specify a rectangle in native
+coordinate units with inclusive lower bounds and exclusive upper bounds.
+Supplying both filters selects their intersection. With `--prob-dot`,
+`--pmtiles-roi` and `--extract-region-geojson` are aliases for `--geojson`.
+An empty selection produces header-only probability tables.
 
 #### Single Input
 
@@ -606,6 +615,27 @@ and for the parallel path on seekable indexed TSV or binary input.
 
 If the file contains multiple sets of results (e.g. a merged file), the output is the same as the multi-input case below, where it stores marginal and within-model joint output for each source separately, and produces cross-source products (e.g., `path/out_prefix.0v1.cross.tsv`).
 
+#### Restrict summaries to paired records
+
+Use `--prob-dot-paired` with two models to select records that have a top
+label (`K1`) in both models. The selection applies to the marginal, joint,
+and cross-model summaries. All stored factor-probability pairs in each retained
+record contribute by default. Set `--k2keep 3 3`, for example, to include only
+the first three pairs per model.
+
+```bash
+punkst tile-op --in path/merged --binary --prob-dot --prob-dot-paired \
+  --threads 4 --out path/paired
+```
+
+The paired option writes `<out>.coverage.tsv` with `total_count` for all
+selected records and `both_count` for records with both top labels. These
+totals use the same weights as the probability summaries. With
+`--merge-emb`, Punkst applies the region to the primary input's original
+coordinates. Both totals refer to selected records matched by the join.
+An empty selection reports zero for both counts.
+[PMTiles contingency table example](pmtiles.md#summarize-factor-probabilities-and-cell-composition)
+
 #### Merging and Computing on the Fly
 
 You can also compute these statistics while merging multiple inference result files on the fly, without writing the merged file to disk.
@@ -616,7 +646,9 @@ punkst tile-op --prob-dot --in path/result1 [--binary] \
   --out path/out_prefix --threads 4
 ```
 
-This supports `--k2keep` to reduce the number of top-K factors used in each source before computing the products.
+This supports `--k2keep` to reduce the number of top-K factors used in each
+source. When the primary input is a TSV without embedded feature indices,
+`--icol-count` applies the primary record's count to the matching pair.
 
 `--threads` - (Optional) Number of worker threads for shared-tile accumulation across input sources.
 

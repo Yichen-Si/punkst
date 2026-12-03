@@ -36,7 +36,7 @@ Requirements and behavior:
 - use `--zoom <z>` to export a specific PMTiles zoom level; the command errors if the archive has no tiles at that zoom
 - output columns are `x`, `y`, optional `z`, then the decoded PMTiles schema columns
 - missing `K` and `P` values are rendered as `-1` and `0`; other nullable fields are rendered as `NA`
-- for legacy MVT point and polygon TSV export, property types are resolved per tile. Integers mixed with floats are exported as numbers. In numeric or boolean columns, the strings `NA`, `nan`, `NaN`, `null`, and the empty string count as missing values. Columns with other text mixed with numbers retain both as text. An integer outside the signed 32-bit range (a 64-bit cell ID, for example) also makes its column text in that tile, so every digit is kept.
+- legacy MVT point and polygon TSV export resolves property types per tile. Integer values keep every decimal digit, including in columns that contain floats. Floating-point values in numeric columns are formatted from the stored precision using the selected output digits. In numeric or boolean columns, the strings `NA`, `nan`, `NaN`, `null`, and the empty string count as missing values. Columns containing other text or an integer outside the signed 32-bit range retain the original values as text.
 
 
 Region filters are supported in this mode:
@@ -276,7 +276,7 @@ Boundary behavior:
 - with `--no-duplication`, each polygon is assigned to a single tile and stored there intact
 - `--no-duplication` is mainly useful when polygons are much smaller than the tile size
 
-For CartoScope cell-level PMTiles and deployment packaging, see [Deploy punkst results to CartoScope](../workflows/deploy_carto.md#write-cell-level-pmtiles-for-cartoscope).
+For CartoScope cell-level PMTiles and deployment packaging, see [Deploy punkst results to CartoScope](../workflows/deploy_carto.md#write-cell-level-pmtiles-separately).
 
 ## Write generic polygon PMTiles from arbitrary properties
 
@@ -330,6 +330,10 @@ punkst build-pyramid \
 `punkst build-pyramid` builds an MLT or MVT PMTiles pyramid from existing max-zoom PMTiles inputs.
 
 Use `--point-in` for point PMTiles, `--polygon-in` for simple-polygon PMTiles, or both to write one mixed point+polygon pyramid. The older `--point --in ...` and `--polygon --in ...` forms are still accepted for compatibility.
+
+For dense inputs, use `--max-ram-gb` to set a best-effort RAM target in decimal GB. It defaults to 0 (disabled). A single large parent tile can exceed the target.
+
+Use `--temp-dir` to place intermediate point pyramid files on a scratch disk. It defaults to the parent directory of `--out`.
 
 ### Point-only pyramids
 
@@ -496,8 +500,9 @@ rounding, analyses also retain home points rounded onto the tile's outer edge.
 - `--pmtiles-layer` selects a point layer when the archive contains multiple layers.
 - `--pmtiles-feature-field` and `--pmtiles-count-field` name the properties to
   read when the archive uses names other than `gene`/`feature` and `count`/`ct`.
+  An explicitly selected count property must be present on each selected record.
   Use `--pmtiles-unit-count` if each point represents one observation and has
-  no count property.
+  no count property. Choose either `--pmtiles-count-field` or `--pmtiles-unit-count`.
 - `--pmtiles-factor-prefix` selects a group of ranked K/P properties. For example,
   use `--pmtiles-factor-prefix model` for `model_K1`, `model_P1`, and related fields.
   Supply the full number of factors with `--K`, even when only a few ranked
@@ -519,17 +524,20 @@ Choose exactly one polygon source in the same coordinate system as the points.
 
 ```bash
 punkst tiles2rois --pmtiles molecules.pmtiles --geojson regions.geojson \
-  --pmtiles-factor-prefix model --K 24 --out regions
+  --pmtiles-factor-prefix model --K 24 --roi-top-rank --threads 4 --out regions
 
 punkst tiles2rois --pmtiles molecules.pmtiles --pmtiles-domain cells.pmtiles \
-  --out cell_counts
+  --threads 4 --out cell_counts
 ```
 
 The command counts transcripts by gene in each ROI, even when ROIs overlap.
 Select a factor group to also report hard assignments and posterior-weighted
-counts by factor and by gene and factor. For polygon PMTiles, pieces with the
-same stable ID are merged. Each input polygon needs a stable ID. Use `--pmtiles-domain-id-field` to name the ID
-property or `--pmtiles-domain-layer` to select a polygon layer.
+counts by factor and by gene and factor. Each input polygon needs a stable
+ID. Use `--pmtiles-domain-id-field` to name the ID property and
+`--pmtiles-domain-layer` to select a polygon layer. Pieces with the same
+ID are combined. Use `--roi-pool-id NAME` to report the union as one
+region, with each record counted once.
+[Factor and record counts](tiles2rois.md#factor-summaries)
 
 `tiles2hex` bins molecule counts into regular two-dimensional units. Use
 `--hex-size` or `--hex-grid-dist` for hexagons, or `--square-grid-size` for the
@@ -538,7 +546,8 @@ side length of square bins.
 ### Draw feature and factor maps
 
 `draw-pixel-features` renders selected genes with an optional
-`--density-background`. `draw-pixel-factors` renders one factor group.
+`--density-background` and uses `--threads` for point decoding and image
+accumulation. `draw-pixel-factors` renders one factor group.
 Choose the group with `--pmtiles-factor-prefix` if the archive contains
 more than one model. Use `--xmin`, `--xmax`, `--ymin`, and `--ymax` to
 set the image bounds for either command.
@@ -556,14 +565,20 @@ cell. Punkst combines those contributions before normalizing the cell's
 factor probabilities.
 
 ```bash
-punkst tile-op --pmtiles molecules.pmtiles --pmtiles-roi crop.geojson \
+punkst tile-op --pmtiles molecules.pmtiles --geojson crop.geojson \
   --pmtiles-factor-prefix model_a model_b --K 24 48 \
-  --prob-dot --threads 4 --out products
+  --prob-dot --prob-dot-paired --k2keep 3 3 --threads 4 --out products
 
 punkst tile-op --pmtiles molecules.pmtiles --pmtiles-roi crop.geojson \
   --pmtiles-factor-prefix model_a --K 24 \
   --confusion 10 --threads 4 --out confusion
 ```
+
+The paired option uses records that have a top label in both models for
+all probability summaries. It reports the total and paired molecule counts
+in `<out>.coverage.tsv`. The separate rank limits in this example use the
+first three stored factor-probability pairs per model for the contingency
+table. [Paired records across input formats](tileop.md#restrict-summaries-to-paired-records)
 
 `tile-op --annotate-cell` reads preassigned IDs from `cell_id` by default.
 Use `--pmtiles-cell-field` and `--pmtiles-component-field` to select other
@@ -598,15 +613,22 @@ punkst tile-op --pmtiles molecules.pmtiles --pmtiles-roi crop.geojson \
 
 ### Measure gene co-occurrence
 
-`cooccurrence` counts pairs of genes within a distance, including pairs that
-span source tile edges. When an ROI is supplied, both points in each
-counted pair must lie inside it. Use `--threads` to parallelize the
-neighbor counts within each tile window.
+`cooccurrence` counts gene pairs at or below the radius. Both points must
+be in the same analysis window and inside the ROI when supplied. A window
+can include multiple source tiles. By default, the window side length is
+a whole number of tiles at the selected zoom, as close to 500 coordinate
+units as possible. Use `--threads` to parallelize decoding and neighbor
+counts.
 
 ```bash
-punkst cooccurrence --pmtiles molecules.pmtiles --pmtiles-roi crop.geojson \
+punkst cooccurrence --pmtiles molecules.pmtiles --geojson crop.geojson \
   --radius 20 --weight-by-count --threads 4 --out cooccurrence
 ```
+
+Use `--radii` to report distance rings per window. To match the windows
+across input formats, specify the same `--window-size` and `--window-origin`.
+For hard factor labels, supply one `--pmtiles-factor-prefix` and its full
+factor count with `--K`. [Windowed co-occurrence](coexp.md#windowed-co-occurrence)
 
 ### Run conditional differential expression
 

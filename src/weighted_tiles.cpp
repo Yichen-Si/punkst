@@ -519,37 +519,40 @@ void parallel_ranges(Reader& input, const std::string& data, const std::string& 
 }
 
 void probability_summary(Reader& input, const std::string& data, const std::string& index,
-    const std::vector<pm_scan::Box>& boxes, const std::string& output, int digits, int threads,
-    uint64_t budget, const std::filesystem::path& scratch) {
-    input.select(boxes);
+    const pm_scan::PointRegion& region, const std::string& output, int digits, int threads,
+    uint64_t budget, const std::filesystem::path& scratch, bool paired,
+    const std::vector<uint32_t>& keepRanks) {
+    check_probability_rank_limits(keepRanks, input.models.size());
+    if (paired && input.models.size() != 2) error("--prob-dot-paired requires two models");
+    const bool empty = region.restricted() && region.candidates().empty();
+    if (!empty) input.select(region.candidates());
     std::vector<uint32_t> offsets{0};
     for (const auto& model : input.models) {
         if (uint64_t(offsets.back()) + model.count > UINT32_MAX) error("Too many stored factors");
         offsets.push_back(offsets.back() + model.count);
     }
     TileProbabilitySums sums(offsets, threads, budget, scratch);
-    const auto process = [&](Reader& reader, TileProbabilitySums::Partial& partial, pm_scan::Point& point) {
-        bool found = false;
+    const auto process = [&](Reader& reader, TileProbabilitySums::Partial& partial, pm_scan::Point& point,
+                             PairedProbabilityCoverage& coverage) {
         while (reader.next(point)) {
-            if (!contains(boxes, point.x, point.y)) continue;
-            found = true;
-            pm_scan::accumulate_probability(point, partial);
+            if (!region.contains(point.x, point.y)) continue;
+            if (paired && !coverage.observe(pm_scan::has_paired_top_labels(point), point.count)) continue;
+            pm_scan::accumulate_probability(point, partial, keepRanks);
             sums.submit(partial);
         }
-        return found;
     };
-    bool found = false;
-    if (threads <= 1) {
+    PairedProbabilityCoverage coverage;
+    if (!empty && threads <= 1) {
         pm_scan::Point point;
         TileProbabilitySums::Partial partial;
-        found = process(input, partial, point);
+        process(input, partial, point, coverage);
         sums.submit(partial, true);
-    } else {
+    } else if (!empty) {
         struct Worker {
             std::unique_ptr<Reader> reader;
             TileProbabilitySums::Partial partial;
             pm_scan::Point point;
-            bool found = false;
+            PairedProbabilityCoverage coverage;
         };
         const auto ranges = input.ranges();
         tbb::enumerable_thread_specific<Worker> workers;
@@ -559,16 +562,16 @@ void probability_summary(Reader& input, const std::string& data, const std::stri
                 auto& worker = workers.local();
                 if (!worker.reader) worker.reader = std::make_unique<Reader>(data, index);
                 worker.reader->seek(ranges[i]);
-                worker.found |= process(*worker.reader, worker.partial, worker.point);
+                process(*worker.reader, worker.partial, worker.point, worker.coverage);
             });
         });
         for (auto& worker : workers) {
-            found |= worker.found;
+            coverage.merge(worker.coverage);
             sums.submit(worker.partial, true);
         }
     }
-    if (!found) error("No weighted molecule records within the selection");
-    sums.write(output, digits);
+    if (paired) coverage.write(sums, output, digits);
+    else sums.write(output, digits);
 }
 
 void dump(Reader& input, const std::string& output, const std::vector<pm_scan::Box>& boxes,
