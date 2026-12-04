@@ -2,6 +2,10 @@
 #include <algorithm>
 #include <limits>
 
+namespace {
+constexpr double outputTieRatio = 0.25;
+}
+
 template<typename T>
 Tiles2SLDA<T>::Tiles2SLDA(int nThreads, double supportRadius, double paddingRadius,
         const std::string& outPref, const std::string& tmpDir,
@@ -86,7 +90,8 @@ void Tiles2SLDA<T>::setProfileEStep() {
     if (!profileStream_) error("Cannot open E-step profile for %s", outPref.c_str());
     profileStream_ << "phase\tsource\tticket\tobservations\tanchors\tfeatures\ttopics\titerations\tparallel_rows\ttotal_ms"
         "\tsetup_ms\ttheta_ms\tphi_update_ms\tphi_normalize_ms\tpsi_update_ms\tpsi_normalize_ms"
-        "\tgamma_ms\tbackground_ms\tconvergence_ms\tsufficient_stats_ms\tother_ms\tpostprocess_ms\tcompact_rows\tcompact_entries\tindexed_row_sweeps\tfirst_anchor_rows\tsecond_anchor_rows\tretry_extra_candidates\tfull_score_rows\n";
+        "\tgamma_ms\tbackground_ms\tconvergence_ms\tsufficient_stats_ms\tother_ms\tpostprocess_ms\tcompact_rows\tcompact_entries"
+        "\tindexed_row_sweeps\tfirst_anchor_rows\tsecond_anchor_rows\tretry_extra_candidates\tfull_score_rows\tphi_index_probe_ms\tphi_indexed_ms\n";
     profileEStep_ = true;
 }
 
@@ -517,7 +522,7 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
 
     MatrixXf topVals;
     MatrixXi topIds;
-    findTopK(topVals, topIds, minibatch.phi, topk_);
+    findTopK(topVals, topIds, minibatch.phi, topk_, outputTieRatio);
     ResultBuf result = Base::formatPixelResult(tileData, topVals, topIds, ticket, phi0_ptr);
     Base::submitPixelResult(std::move(result), threadId);
     if (profilePtr) {
@@ -532,7 +537,8 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
         profileStream_ << '\t' << ticket << '\t' << minibatch.N << '\t' << minibatch.n
             << '\t' << M_ << '\t' << K_ << '\t' << n_iter << '\t' << parallelRows
             << '\t' << totalMs;
-        for (double ms : profile.ms) profileStream_ << '\t' << ms;
+        for (int stage = 0; stage < EStepProfile::PhiIndexProbe; ++stage)
+            profileStream_ << '\t' << profile.ms[stage];
         int64_t compactRows = 0, compactEntries = 0;
         for (const auto& support : minibatch.topicSupports) {
             compactRows += support.size > 0;
@@ -540,13 +546,14 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
         }
         profileStream_ << '\t' << std::chrono::duration<double, std::milli>(
             EStepProfile::Clock::now() - postStart).count() << '\t' << compactRows << '\t' << compactEntries << '\t' << profile.indexedRows << '\t' << profile.indexedRows - profile.retriedRows
-            << '\t' << profile.retriedRows << '\t' << profile.retryCandidates << '\t' << profile.fullScoredRows << '\n' << std::flush;
+            << '\t' << profile.retriedRows << '\t' << profile.retryCandidates << '\t' << profile.fullScoredRows
+            << '\t' << profile.ms[EStepProfile::PhiIndexProbe] << '\t' << profile.ms[EStepProfile::PhiIndexed] << '\n' << std::flush;
     }
     if (Base::outputAnchor_) {
         MatrixXf prob = rowNormalize(minibatch.gamma);
         MatrixXf anchorTopVals;
         MatrixXi anchorTopIds;
-        findTopK(anchorTopVals, anchorTopIds, prob, topk_);
+        findTopK(anchorTopVals, anchorTopIds, prob, topk_, outputTieRatio);
         auto anchorResult = Base::formatAnchorResult(
             anchors, anchorTopVals, anchorTopIds, ticket,
             tileData.xmin, tileData.xmax, tileData.ymin, tileData.ymax);

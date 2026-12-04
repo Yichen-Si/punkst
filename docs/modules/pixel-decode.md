@@ -131,7 +131,9 @@ externally loaded anchors are not currently used.
 
 ### Algorithm Parameters
 
-`--topic-kernel` defaults to `dense`. Use `--topic-kernel adaptive` for SLDA with at least 128 factors and no background model. With `--single-molecule` or `--single-feature-pixel`, adaptive decoding automatically uses one-anchor scoring when `--top-k` is 1–16. Ordinary pixels and larger output ranks use full topic scoring.
+`--topic-kernel` defaults to `dense`.
+Use `--topic-kernel adaptive` for SLDA with at least 128 factors.
+With `--single-molecule` or `--single-feature-pixel`, adaptive decoding automatically uses one-anchor scoring when `--top-k` is 1–16. Ordinary pixels and larger output ranks use full topic scoring.
 
 <!-- `--algo` - Decoding algorithm: `slda` (default) or `nmf`. -->
 
@@ -209,6 +211,7 @@ shortest z interval used in adaptive thin 3D. Default: `0.95`.
 `--profile-scheduler` - Write memory scheduler decisions and allocation snapshots to `<out-pref>.scheduler_profile.tsv`; available for both SLDA and NMF.
 
 `--profile-e-step` - Write per-region SLDA stage timings to `<out-pref>.estep_profile.tsv`. Available for standard pixels without background and either feature-specific mode with or without background; unavailable for NMF.
+The `phi_index_probe_ms` column measures the index probe. The `phi_indexed_ms` column measures the index completion, scoring, and normalization for sweeps that use the index. The `phi_update_ms` and `phi_normalize_ms` columns measure scoring and normalization on sweeps with separate passes.
 
 `--seed` - Random seed for reproducibility. If not set or ≤0, a random seed will be generated.
 

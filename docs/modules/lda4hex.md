@@ -127,7 +127,7 @@ unit by setting `--min-count 1`.
 
 ### LDA fitting options
 
-Use `--topic-kernel adaptive` to speed up LDA when ther number of topics is large ($>100$).
+Use `--topic-kernel adaptive` to speed up LDA with at least 128 topics.
 The same option works with `lda-transform`.
 
 `--n-topics`

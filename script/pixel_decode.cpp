@@ -565,13 +565,13 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
     RowMajorMatrixXd betaT = beta.transpose(); // K x M
     LatentDirichletAllocation lda(betaT, seed, 1);
     lda.set_svb_parameters(maxIter, mDelta);
-    const bool compactTopics = topicKernel == "adaptive" && !fit_background && K_model >= 128;
-    const bool indexedTopics = compactTopics && featureSpecificMode != FeatureSpecificMode::Off
-        && SpatialTopicIndex::supports(K_model)
-        && topK > 0 && topK <= TopicSupport::capacity;
-    lda.set_adaptive_kernel(compactTopics);
+    const bool adaptiveAnchors = topicKernel == "adaptive" && !fit_background && SpatialTopicIndex::supports(K_model);
+    const bool compactTopics = adaptiveAnchors && OnlineSLDA::supportsCompactWidth(topK);
+    const bool indexedTopics = compactTopics && featureSpecificMode != FeatureSpecificMode::Off;
+    lda.set_adaptive_kernel(adaptiveAnchors);
     if (topicKernel == "adaptive")
-        notice("SLDA topic kernel: %s", indexedTopics ? "adaptive (one-anchor scoring)" : (compactTopics ? "adaptive" : "dense"));
+        notice("SLDA topic kernel: %s", indexedTopics ? "adaptive (one-anchor scoring)" :
+            (compactTopics ? "adaptive" : (adaptiveAnchors ? "dense (adaptive anchor initialization)" : "dense")));
     lda.topic_names_ = factorNames;
     // Process each dataset
     for (const auto& ds : datasets) {

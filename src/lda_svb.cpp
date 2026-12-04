@@ -33,22 +33,35 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
     }
 
     // Feature ownership avoids one K-by-vocabulary statistics matrix per
-    // worker. Each posting list preserves document order and duplicate counts.
+    // worker. Store postings only for observed features, in document order.
     const bool featureOwned = adaptive_kernel_ && n_topics_ >= 128;
     struct Observation { int document; double count; };
-    std::vector<std::vector<Observation>> postings;
+    std::vector<Observation> postings;
     std::vector<int> features;
+    std::vector<size_t> postingOffsets;
     MatrixXd documentTheta;
     if (featureOwned) {
-        postings.resize(n_features_);
-        for (int d = 0; d < minibatch_size; ++d) {
-            for (size_t j = 0; j < docs[d].ids.size(); ++j) {
-                const int g = docs[d].ids[j];
-                if (postings[g].empty()) features.push_back(g);
-                postings[g].push_back({d, docs[d].cnts[j]});
-            }
-        }
+        std::unordered_map<int, size_t> cursors;
+        for (const auto& doc : docs)
+            for (int g : doc.ids)
+                ++cursors[g];
+        features.reserve(cursors.size());
+        for (const auto& [feature, count] : cursors)
+            features.push_back(feature);
         std::sort(features.begin(), features.end());
+        postingOffsets.reserve(features.size() + 1);
+        size_t offset = 0;
+        for (int g : features) {
+            postingOffsets.push_back(offset);
+            auto& cursor = cursors.at(g);
+            offset += cursor;
+            cursor = postingOffsets.back();
+        }
+        postingOffsets.push_back(offset);
+        postings.resize(offset);
+        for (int d = 0; d < minibatch_size; ++d)
+            for (size_t j = 0; j < docs[d].ids.size(); ++j)
+                postings[cursors.at(docs[d].ids[j])++] = {d, docs[d].cnts[j]};
         documentTheta.resize(n_topics_, minibatch_size);
         if (verbose_ <= 2) prepare_svb_features(features);
     }
@@ -116,7 +129,8 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
                     const int g = features[j];
                     auto counts = ss.col(j);
                     counts.setZero();
-                    for (const auto& obs : postings[g]) {
+                    for (size_t p = postingOffsets[j]; p < postingOffsets[j + 1]; ++p) {
+                        const auto& obs = postings[p];
                         phi = documentTheta.col(obs.document).array() * exp_Elog_beta_.col(g).array();
                         phi /= phi.sum() + eps_;
                         counts += phi * obs.count;

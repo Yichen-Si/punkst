@@ -950,7 +950,7 @@ template<typename Derived>
 void findTopK(Eigen::Matrix<typename Derived::Scalar,
                 Eigen::Dynamic,Eigen::Dynamic>& topVals,
     Eigen::Matrix<int,Eigen::Dynamic,Eigen::Dynamic>& topIds,
-    const Eigen::MatrixBase<Derived>& mtx, int k)
+    const Eigen::MatrixBase<Derived>& mtx, int k, double tieRatio = 1.0)
 {
     using Scalar = typename Derived::Scalar;
     int nRows = mtx.rows();
@@ -958,14 +958,24 @@ void findTopK(Eigen::Matrix<typename Derived::Scalar,
     k = std::min(k, nCols);
     topVals.resize(nRows,k);
     topIds.resize(nRows,k);
+    const bool breakTies = tieRatio < 1.0;
     for (int i = 0; i < nRows; ++i) {
+        const double tieThreshold = breakTies && nCols ? tieRatio * mtx.row(i).maxCoeff() : 0;
         std::vector<std::pair<Scalar,int>> rowData;
         rowData.reserve(nCols);
         for (int j = 0; j < nCols; ++j) {
             rowData.emplace_back(mtx(i,j), j);
         }
         std::partial_sort(rowData.begin(), rowData.begin()+k, rowData.end(),
-            [](auto &a, auto &b){ return a.first > b.first; }
+            [breakTies, tieThreshold](const auto& a, const auto& b) {
+                if (breakTies) {
+                    if (a.first > b.first) return true;
+                    if (a.first < b.first) return false;
+                    if (a.first == b.first) return a.first > tieThreshold && a.second < b.second;
+                    return !std::isnan(a.first) && std::isnan(b.first);
+                }
+                return a.first > b.first;
+            }
         );
         for (int j = 0; j < k; ++j) {
             topVals(i,j) = rowData[j].first;
