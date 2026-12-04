@@ -351,8 +351,10 @@ Derived dirichlet_entropy_1d(const Eigen::MatrixBase<Derived>& alpha,
 }
 
 // exp(E[log X]) for X ~ Dir(\alpha), \alpha_0 := \sum_k \alpha_k
+inline constexpr double dirichlet_expectation_epsilon = 1e-6;
+
 template<typename Derived>
-Derived dirichlet_expectation_2d(const Eigen::MatrixBase<Derived>& alpha, bool colwise = false, double eps = 1e-6) {
+Derived dirichlet_expectation_2d(const Eigen::MatrixBase<Derived>& alpha, bool colwise = false, double eps = dirichlet_expectation_epsilon) {
     using Scalar = typename Derived::Scalar;
     if (colwise) {
         int32_t K = alpha.rows();

@@ -86,7 +86,7 @@ void Tiles2SLDA<T>::setProfileEStep() {
     if (!profileStream_) error("Cannot open E-step profile for %s", outPref.c_str());
     profileStream_ << "phase\tsource\tticket\tobservations\tanchors\tfeatures\ttopics\titerations\tparallel_rows\ttotal_ms"
         "\tsetup_ms\ttheta_ms\tphi_update_ms\tphi_normalize_ms\tpsi_update_ms\tpsi_normalize_ms"
-        "\tgamma_ms\tbackground_ms\tconvergence_ms\tsufficient_stats_ms\tother_ms\tpostprocess_ms\n";
+        "\tgamma_ms\tbackground_ms\tconvergence_ms\tsufficient_stats_ms\tother_ms\tpostprocess_ms\tcompact_rows\tcompact_entries\tindexed_row_sweeps\tfirst_anchor_rows\tsecond_anchor_rows\tretry_extra_candidates\tfull_score_rows\n";
     profileEStep_ = true;
 }
 
@@ -462,10 +462,22 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
             count *= static_cast<float>(lineParser_.weights[feature]);
         float background = 0.0f;
         if (fitBackground_) background = phi0[row].at(feature);
-        localPseudobulk.row(feature) += (count * (1.0f - background)) * minibatch.phi.row(row);
+        addTopicRow(localPseudobulk.row(feature), count * (1.0f - background), minibatch.phi.row(row), minibatch.support(row));
         if (fitBackground_) localBackground(feature) += count * background;
     }
     RowMajorMatrixXf local_cmtx = RowMajorMatrixXf::Zero(K_, K_);
+    auto addConfusion = [&](RowMajorMatrixXf& part, int row) {
+        const auto* support = minibatch.support(row);
+        const auto phi = minibatch.phi.row(row);
+        if (!support || !support->size) {
+            part.noalias() += phi.transpose() * phi;
+            return;
+        }
+        for (int j = 0; j < support->size; ++j) {
+            const int k = support->ids[j];
+            addTopicRow(part.row(k), phi[k], phi, support);
+        }
+    };
     const int confusionShards = Base::usesFeatureSpecificMode() && parallelRows
         ? std::min(static_cast<int>(tbb::this_task_arena::max_concurrency()), minibatch.N / 4096) : 0;
     if (confusionShards >= 2) {
@@ -477,14 +489,14 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
             const int last = static_cast<int>(static_cast<int64_t>(minibatch.N) * (shard + 1) / confusionShards);
             for (int row = first; row < last; ++row) {
                 if (internalRows[row])
-                    part.noalias() += minibatch.phi.row(row).transpose() * minibatch.phi.row(row);
+                    addConfusion(part, row);
             }
         });
         for (const auto& part : parts) local_cmtx += part;
     } else {
         for (int32_t row = 0; row < minibatch.N; ++row) {
             if (internalRows[row])
-                local_cmtx.noalias() += minibatch.phi.row(row).transpose() * minibatch.phi.row(row);
+                addConfusion(local_cmtx, row);
         }
     }
     {
@@ -521,8 +533,14 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
             << '\t' << M_ << '\t' << K_ << '\t' << n_iter << '\t' << parallelRows
             << '\t' << totalMs;
         for (double ms : profile.ms) profileStream_ << '\t' << ms;
+        int64_t compactRows = 0, compactEntries = 0;
+        for (const auto& support : minibatch.topicSupports) {
+            compactRows += support.size > 0;
+            compactEntries += support.size;
+        }
         profileStream_ << '\t' << std::chrono::duration<double, std::milli>(
-            EStepProfile::Clock::now() - postStart).count() << '\n' << std::flush;
+            EStepProfile::Clock::now() - postStart).count() << '\t' << compactRows << '\t' << compactEntries << '\t' << profile.indexedRows << '\t' << profile.indexedRows - profile.retriedRows
+            << '\t' << profile.retriedRows << '\t' << profile.retryCandidates << '\t' << profile.fullScoredRows << '\n' << std::flush;
     }
     if (Base::outputAnchor_) {
         MatrixXf prob = rowNormalize(minibatch.gamma);

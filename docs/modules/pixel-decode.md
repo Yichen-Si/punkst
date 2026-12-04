@@ -131,6 +131,8 @@ externally loaded anchors are not currently used.
 
 ### Algorithm Parameters
 
+`--topic-kernel` defaults to `dense`. Use `--topic-kernel adaptive` for SLDA with at least 128 factors and no background model. With `--single-molecule` or `--single-feature-pixel`, adaptive decoding automatically uses one-anchor scoring when `--top-k` is 1–16. Ordinary pixels and larger output ranks use full topic scoring.
+
 <!-- `--algo` - Decoding algorithm: `slda` (default) or `nmf`. -->
 
 `--single-feature-pixel` - Enables feature-specific decoding on collapsed pixel/voxel bins. Decoding still uses the user-specified `--pixel-res` / `--pixel-res-z`, but factor probabilities are computed separately for each feature within the same pixel or voxel.

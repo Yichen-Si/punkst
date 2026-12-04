@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <optional>
 #include <numeric>
+#include <mutex>
 #include <unordered_map>
 #include "numerical_utils.hpp"
 #include "dataunits.hpp"
@@ -94,9 +95,11 @@ public:
         return algo_;
     }
     const RowMajorMatrixXd& get_model() const {
+        materialize_svb();
         return components_;
     }
     const MatrixXd& get_allocation_kernel() const {
+        materialize_svb();
         return exp_Elog_beta_;
     }
     const VectorXd& get_background_model() const {
@@ -120,6 +123,7 @@ public:
         return b0_;
     }
     RowMajorMatrixXd copy_model() const {
+        materialize_svb();
         return components_;
     }
     VectorXd copy_background_model() const {
@@ -162,6 +166,10 @@ public:
     }
 
     // Set engine specific parameters
+    void set_adaptive_kernel(bool enabled) {
+        if (!enabled) materialize_svb();
+        adaptive_kernel_ = enabled;
+    }
     void set_svb_parameters(int32_t max_iter = 100, double tol = -1.);
     void set_scvb0_parameters(double s_beta = 1, double s_theta = 1, double tau_theta = 10, double kappa_theta = 0.9, int32_t burnin = 10);
     void set_background_prior(const VectorXd& eta0, double a0, double b0, bool fixed = false);
@@ -239,6 +247,7 @@ private:
     template <typename Docs, typename DocAccessor>
     RowMajorMatrixXd transform_common(const Docs& docs, DocAccessor&& doc_of,
                                      std::optional<uint64_t> tileStream = std::nullopt) {
+        materialize_svb();
         const int n_docs = static_cast<int>(docs.size());
         const int ncol = algo_ == InferenceType::SVB_DN ? n_topics_ + 1 : n_topics_;
         RowMajorMatrixXd gamma(n_docs, ncol);
@@ -308,6 +317,7 @@ private:
                 && algo_ != InferenceType::SVB_DN) {
             error("%s: raw gamma transform requires SVB", __func__);
         }
+        materialize_svb();
         const int n_docs = static_cast<int>(docs.size());
         const int ncol = algo_ == InferenceType::SVB_DN
             ? n_topics_ + 1 : n_topics_;
@@ -352,20 +362,36 @@ private:
     int seed_;
     int total_doc_count_;
     int nThreads_;
-    RowMajorMatrixXd components_; // lambda in SVB or N_kw in SCVB, K x M
+    mutable RowMajorMatrixXd components_; // lambda in SVB or N_kw in SCVB, K x M
     double alpha_ = -1; // prior for theta
     double eta_ = -1; // prior for beta
     double eps_;
     double learning_decay_  = -1; // kappa
     double learning_offset_ = -1; // tau
     int update_count_; // number of processed minibatches
+    int64_t svb_documents_seen_ = 0;
     int32_t verbose_;
     bool deterministic_rng_ = false;
     std::mt19937 random_engine_;
     std::unique_ptr<tbb::global_control> tbb_ctrl_;
 
     // SVB specific parameters
-    MatrixXd exp_Elog_beta_; // exp(E[log beta]), K x M
+    // During adaptive training, each column stores lambda at its own decay
+    // timestamp. Whole-model readers materialize the ordinary dense matrices.
+    struct LazySvbState {
+        MatrixXd values;
+        VectorXd totals;
+        std::vector<double> stamps;
+        double logDecay = 0;
+        std::mutex readerMutex;
+    };
+    std::unique_ptr<LazySvbState> lazySvb_;
+    void prepare_svb_features(const std::vector<int>& features);
+    void update_svb_features(const std::vector<int>& features, const MatrixXd& stats,
+                             double rho, double scaledRho);
+    void materialize_svb() const;
+    mutable MatrixXd exp_Elog_beta_; // exp(E[log beta]), K x M
+    bool adaptive_kernel_ = false;
     int max_doc_update_iter_ = -1; // for per document inner loop
     double mean_change_tol_  = -1; // for per document inner loop
     // SVB_DN specific parameters
@@ -390,7 +416,7 @@ private:
     // doc_topic: current/prior document-topic vector (K x 1).
     // Returns the updated document-topic vectors (K x 1).
     int32_t svb_fit_one_document(VectorXd& gamma, VectorXd& exp_Elog_theta,
-        const Document &doc, uint64_t rng_stream = 0);
+        const Document &doc, uint64_t rng_stream = 0, bool refineSupport = true);
     struct SvbDnDocumentFit {
         int32_t iterations = 0;
         double background_count = 0.0;

@@ -25,6 +25,10 @@ public:
 
     void setLloydIter(int32_t nIter) { nLloydIter_ = nIter; }
     void setSpatialPriorV1(bool enabled = true);
+    void setCompactTopics(bool indexed = false) {
+        compactTopics_ = true;
+        slda_.set_compact_width(topk_, indexed && Base::usesFeatureSpecificMode());
+    }
     void setProfileEStep();
     void set_background_prior(VectorXf& eta0, double a0, double b0, bool outputExpand = false);
     void set_background_prior(std::string& bgModelFile, double a0, double b0, bool outputExpand = false);
@@ -40,12 +44,14 @@ public:
             (std::ceil(width / (step * 0.866025403784)) + 3)));
     }
     uint64_t memoryScratch(uint64_t rows, uint64_t anchors) const override {
-        if (fitBackground_ || rows < 8192 || !anchors) return 0;
+        uint64_t supports = compactTopics_ ? tile_memory_bytes(static_cast<long double>(rows) * sizeof(TopicSupport)) : 0;
+        supports = tile_memory_add(supports, slda_.indexScratch(anchors));
+        if (fitBackground_ || rows < 8192 || !anchors) return supports;
         const uint64_t per = tile_memory_bytes(static_cast<long double>(anchors) * K_ * sizeof(float));
         const uint64_t cap = Base::usesFeatureSpecificMode() ? 96u * 1024u * 1024u : 16u * 1024u * 1024u;
         const uint64_t shards = per ? std::min({static_cast<uint64_t>(Base::nThreads), rows / 4096,
             cap / per, Base::usesFeatureSpecificMode() ? UINT64_MAX : uint64_t(8)}) : 0;
-        return shards >= 2 ? per * shards : 0;
+        return tile_memory_add(supports, shards >= 2 ? per * shards : 0);
     }
 
     protected:
@@ -79,6 +85,7 @@ public:
     RowMajorMatrixXf confusion_; // K x K
     std::mutex pseudobulkMutex_; // Protects pseudobulk
     bool fitBackground_ = false;
+    bool compactTopics_ = false;
     bool spatialPriorV1_ = false;
     bool profileEStep_ = false;
     std::ofstream profileStream_;

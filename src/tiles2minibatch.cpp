@@ -256,6 +256,7 @@ void Tiles2MinibatchBase<T>::observeJobMemory(int slot, const TileData<T>& data,
         live = tile_memory_add(live, tile_vector_bytes(batch->featureIdx) + tile_vector_bytes(batch->featureWeight) +
             tile_vector_bytes(batch->rowOffsets) + tile_vector_bytes(batch->edgeAnchorIdx) +
             tile_vector_bytes(batch->wijVal) + tile_vector_bytes(batch->psiVal));
+        live = tile_memory_add(live, tile_vector_bytes(batch->topicSupports));
         edges = batch->storageMode == Minibatch::StorageMode::SingleMolecule ? batch->edgeAnchorIdx.size() : batch->wij.nonZeros();
         if (batch->storageMode == Minibatch::StorageMode::SingleMolecule) {
             edgeBytes = tile_memory_add(tile_vector_bytes(batch->rowOffsets), tile_memory_add(tile_vector_bytes(batch->edgeAnchorIdx),

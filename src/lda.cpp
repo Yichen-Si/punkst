@@ -1,6 +1,7 @@
 #include "lda.hpp"
 
 void LatentDirichletAllocation::compute_global_mtx() {
+    lazySvb_.reset();
     if (algo_ == InferenceType::SCVB0) {
         Nk_ = components_.rowwise().sum();
     } else {
@@ -9,6 +10,7 @@ void LatentDirichletAllocation::compute_global_mtx() {
 }
 
 void LatentDirichletAllocation::sort_topics() {
+    materialize_svb();
     // sort topics by decreasing total weight
     VectorXd topic_weights = components_.rowwise().sum();
     std::vector<int> indices(n_topics_);
@@ -39,6 +41,7 @@ void LatentDirichletAllocation::prune_topics(
     if (keep.size() < 2 || keep.size() > static_cast<size_t>(n_topics_)) {
         throw std::invalid_argument("LDA pruning must retain at least two topics");
     }
+    materialize_svb();
     std::vector<bool> seen(static_cast<size_t>(n_topics_), false);
     RowMajorMatrixXd retained(keep.size(), n_features_);
     std::vector<std::string> retained_names;
@@ -242,13 +245,21 @@ const std::vector<std::string>& LatentDirichletAllocation::get_topic_names() {
 
 void LatentDirichletAllocation::get_topic_abundance(std::vector<double>& weights) const {
     weights.resize(n_topics_);
-    for (int k = 0; k < n_topics_; k++) {
+    if (lazySvb_) {
+        std::lock_guard<std::mutex> lock(lazySvb_->readerMutex);
+        if (lazySvb_->values.size()) {
+            Eigen::Map<VectorXd> abundance(weights.data(), n_topics_);
+            abundance = lazySvb_->totals;
+            const double total = abundance.sum();
+            if (total > 0) abundance /= total;
+            return;
+        }
+    }
+    for (int k = 0; k < n_topics_; k++)
         weights[k] = components_.row(k).sum();
-    }
     double total = std::accumulate(weights.begin(), weights.end(), 0.0);
-    for (int k = 0; k < n_topics_; k++) {
-        weights[k] /= total;
-    }
+    if (total > 0)
+        for (double& weight : weights) weight /= total;
 }
 
 void LatentDirichletAllocation::set_nthreads(int nThreads) {

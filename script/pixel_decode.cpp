@@ -99,6 +99,7 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
     bool outputOritinalData = false;
     bool singleFeaturePixel = false;
     bool singleMolecule = false;
+    std::string topicKernel = "dense";
     bool profileEStep = false;
     bool profileScheduler = false;
     bool featureIsIndex = false;
@@ -167,6 +168,7 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
       .add_option("max-concurrent-tiles", "Maximum simultaneously processed tiles (default: --threads)", maxConcurrentTiles)
       .add_option("max-ram-gb", "Best-effort RAM target in decimal GB (default: no target)", maxRamGb)
       .add_option("profile-scheduler", "Write memory admission decisions to <out-pref>.scheduler_profile.tsv", profileScheduler)
+      .add_option("topic-kernel", "Large-K SLDA topic kernel: dense or adaptive", topicKernel)
       .add_option("profile-e-step", "Write per-minibatch SLDA E-step timing TSV", profileEStep)
       .add_option("seed", "Random seed", seed);
     // Background model options
@@ -222,6 +224,9 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
 
     if (algo != "slda" && algo != "nmf") {
         error("Invalid --algo (%s). Must be either \"slda\" or \"nmf\"", algo.c_str());
+    }
+    if (topicKernel != "dense" && topicKernel != "adaptive") {
+        error("Unknown --topic-kernel '%s'. Use dense or adaptive.", topicKernel.c_str());
     }
     if (profileEStep && algo != "slda") error("--profile-e-step requires --algo slda");
     if (spatialPriorV1 && algo != "slda") {
@@ -560,6 +565,13 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
     RowMajorMatrixXd betaT = beta.transpose(); // K x M
     LatentDirichletAllocation lda(betaT, seed, 1);
     lda.set_svb_parameters(maxIter, mDelta);
+    const bool compactTopics = topicKernel == "adaptive" && !fit_background && K_model >= 128;
+    const bool indexedTopics = compactTopics && featureSpecificMode != FeatureSpecificMode::Off
+        && SpatialTopicIndex::supports(K_model)
+        && topK > 0 && topK <= TopicSupport::capacity;
+    lda.set_adaptive_kernel(compactTopics);
+    if (topicKernel == "adaptive")
+        notice("SLDA topic kernel: %s", indexedTopics ? "adaptive (one-anchor scoring)" : (compactTopics ? "adaptive" : "dense"));
     lda.topic_names_ = factorNames;
     // Process each dataset
     for (const auto& ds : datasets) {
@@ -579,6 +591,7 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
                 tiles2slda.set_background_prior(eta0, a0, b0, outBgExpand);
             }
             configure_decoder(tiles2slda, ds.anchorFile, !use3D);
+            if (compactTopics) tiles2slda.setCompactTopics(indexedTopics);
             if (profileEStep) tiles2slda.setProfileEStep();
             tiles2slda.setParallelLimits(maxConcurrentTiles, maxRamGb);
             tiles2slda.setProfileScheduler(profileScheduler);
@@ -590,6 +603,7 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
                 tiles2slda.set_background_prior(eta0, a0, b0, outBgExpand);
             }
             configure_decoder(tiles2slda, ds.anchorFile, !use3D);
+            if (compactTopics) tiles2slda.setCompactTopics(indexedTopics);
             if (profileEStep) tiles2slda.setProfileEStep();
             tiles2slda.setParallelLimits(maxConcurrentTiles, maxRamGb);
             tiles2slda.setProfileScheduler(profileScheduler);
