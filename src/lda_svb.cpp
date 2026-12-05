@@ -24,9 +24,11 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
     if (docs.empty()) return;
     int minibatch_size = docs.size();
     const bool refineSupport = update_count_ >= 8 && 20 * svb_documents_seen_ >= total_doc_count_;
-    if (adaptive_kernel_ && n_topics_ >= 128 && verbose_ > 0)
+    if (adaptive_kernel_ && n_topics_ >= 128 && verbose_ > 0 && last_svb_refinement_notice_ != refineSupport) {
         notice("SVB topic support refinement: %s (%d completed minibatches, %lld documents)",
             refineSupport ? "active" : "warm-up", update_count_, static_cast<long long>(svb_documents_seen_));
+        last_svb_refinement_notice_ = refineSupport;
+    }
     MatrixXd gamma;
     if (verbose_ > 2) {
         gamma = MatrixXd::Zero(minibatch_size, n_topics_);
@@ -40,8 +42,9 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
     std::vector<int> features;
     std::vector<size_t> postingOffsets;
     MatrixXd documentTheta;
+    std::unordered_map<int, size_t> cursors;
+    FeatureBetaSums betaSums;
     if (featureOwned) {
-        std::unordered_map<int, size_t> cursors;
         for (const auto& doc : docs)
             for (int g : doc.ids)
                 ++cursors[g];
@@ -63,7 +66,12 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
             for (size_t j = 0; j < docs[d].ids.size(); ++j)
                 postings[cursors.at(docs[d].ids[j])++] = {d, docs[d].cnts[j]};
         documentTheta.resize(n_topics_, minibatch_size);
-        if (verbose_ <= 2) prepare_svb_features(features);
+        betaSums.upper.resize(features.size());
+        betaSums.featureSlots = &cursors;
+        for (size_t j = 0; j < features.size(); ++j)
+            cursors.at(features[j]) = j;
+        if (verbose_ <= 2) prepare_svb_features(features, betaSums.upper);
+        else fill_svb_beta_sums(features, betaSums.upper);
     }
     tbb::combinable<MatrixXd> ss_acc{
         [&]{ return MatrixXd::Zero(n_topics_, n_features_); }
@@ -90,7 +98,8 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
             const auto& doc = docs[d];
             int n_ids = doc.ids.size();
             VectorXd gamma_d, exp_Elog_theta_d;
-            int iter = svb_fit_one_document(gamma_d, exp_Elog_theta_d, doc, rng_stream, refineSupport);
+            int iter = svb_fit_one_document(gamma_d, exp_Elog_theta_d, doc, rng_stream, refineSupport,
+                featureOwned ? &betaSums : nullptr);
             if (verbose_ > 2) {
                 gamma.row(d) = gamma_d.transpose();
             }
@@ -190,6 +199,7 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
             components_.col(features[j]).noalias() += scaled_rho * ss.col(j);
     }
     exp_Elog_beta_ = dirichlet_expectation_2d(components_);
+    invalidate_svb_beta_sums();
 }
 
 namespace {
@@ -205,7 +215,32 @@ void catch_up_svb_column(Column values, double previous, double current, double 
 
 } // namespace
 
-void LatentDirichletAllocation::prepare_svb_features(const std::vector<int>& features) {
+void LatentDirichletAllocation::invalidate_svb_beta_sums() const {
+    std::lock_guard<std::mutex> lock(beta_sums_mutex_);
+    frozen_beta_sums_.reset();
+}
+
+std::shared_ptr<const LatentDirichletAllocation::FeatureBetaSums> LatentDirichletAllocation::get_svb_beta_sums() const {
+    if (!adaptive_kernel_ || algo_ != InferenceType::SVB || n_topics_ < 128)
+        return {};
+    std::lock_guard<std::mutex> lock(beta_sums_mutex_);
+    if (!frozen_beta_sums_) {
+        auto sums = std::make_shared<FeatureBetaSums>();
+        sums->upper = exp_Elog_beta_.colwise().sum().transpose();
+        for (double& sum : sums->upper)
+            sum = lda_support_bounds::upper_sum(sum, n_topics_);
+        frozen_beta_sums_ = std::move(sums);
+    }
+    return frozen_beta_sums_;
+}
+
+void LatentDirichletAllocation::fill_svb_beta_sums(const std::vector<int>& features, VectorXd& upper) const {
+    tbb::parallel_for(size_t{0}, features.size(), [&](size_t j) {
+        upper[j] = lda_support_bounds::upper_sum(exp_Elog_beta_.col(features[j]).sum(), n_topics_);
+    });
+}
+
+void LatentDirichletAllocation::prepare_svb_features(const std::vector<int>& features, VectorXd& upper) {
     if (!lazySvb_) lazySvb_ = std::make_unique<LazySvbState>();
     auto& state = *lazySvb_;
     if (state.values.size() == 0) {
@@ -215,6 +250,7 @@ void LatentDirichletAllocation::prepare_svb_features(const std::vector<int>& fea
         state.values = components_;
         components_.resize(0, 0);
         // The eager allocation cache already represents this initial state.
+        fill_svb_beta_sums(features, upper);
         return;
     }
     constexpr double eps = dirichlet_expectation_epsilon;
@@ -226,10 +262,13 @@ void LatentDirichletAllocation::prepare_svb_features(const std::vector<int>& fea
                 auto col = state.values.col(g);
                 catch_up_svb_column(col, state.stamps[g], state.logDecay, eta_);
                 state.stamps[g] = state.logDecay;
-                exp_Elog_beta_.col(g) = ((col.array() + eps).unaryExpr([](double x){ return psi(x); })
-                                         - denominator.array()).exp();
+                auto beta = exp_Elog_beta_.col(g);
+                beta = ((col.array() + eps).unaryExpr([](double x){ return psi(x); })
+                         - denominator.array()).exp();
+                upper[j] = lda_support_bounds::upper_sum(beta.sum(), n_topics_);
             }
         });
+    invalidate_svb_beta_sums();
 }
 
 void LatentDirichletAllocation::update_svb_features(const std::vector<int>& features,
@@ -269,11 +308,13 @@ void LatentDirichletAllocation::materialize_svb() const {
     }
     components_ = state.values;
     exp_Elog_beta_ = dirichlet_expectation_2d(components_);
+    invalidate_svb_beta_sums();
     state.values.resize(0, 0);
 }
 
 int32_t LatentDirichletAllocation::svb_fit_one_document(
-    VectorXd& gamma, VectorXd& exp_Elog_theta, const Document &doc, uint64_t rng_stream, bool refineSupport) {
+    VectorXd& gamma, VectorXd& exp_Elog_theta, const Document &doc, uint64_t rng_stream, bool refineSupport,
+    const FeatureBetaSums* betaSums) {
     int n_ids = doc.ids.size();
     if (gamma.size() != n_topics_) {
         gamma.resize(n_topics_);
@@ -312,7 +353,7 @@ int32_t LatentDirichletAllocation::svb_fit_one_document(
     VectorXd last_gamma(n_topics_);
     VectorXd norm_phi(n_ids);
     VectorXd ratio(n_ids);
-    const bool adaptive = adaptive_kernel_ && n_topics_ >= 128 && n_ids > 0;
+    const bool adaptive = betaSums != nullptr;
     std::vector<int> active;
     MatrixXd packed;
     VectorXd packedTheta, omittedBeta;
@@ -339,9 +380,13 @@ int32_t LatentDirichletAllocation::svb_fit_one_document(
             if (active.size() > static_cast<size_t>(n_topics_ / 4)) active.clear();
             if (!active.empty()) {
                 pack();
-                // Summing all nonnegative rows also bounds the omitted rows,
-                // without cancellation when the retained mass is near one.
-                omittedBeta = exp_Elog_beta_local.colwise().sum().transpose();
+                omittedBeta.resize(n_ids);
+                for (int j = 0; j < n_ids; ++j) {
+                    const double bound = lda_support_bounds::omitted_upper(
+                        betaSums->upper_for(doc.ids[j]), packed.col(j).sum(), static_cast<int>(active.size()));
+                    // The full nonnegative column sum also bounds the omitted mass.
+                    omittedBeta[j] = std::isfinite(bound) ? bound : exp_Elog_beta_local.col(j).sum();
+                }
             }
         }
         if (!active.empty()) {
@@ -802,6 +847,7 @@ void LatentDirichletAllocation::svbdn_partial_fit(const std::vector<Document>& d
     components_.array() += rho * eta_;
     components_.noalias() += (rho * scale) * ss;
     exp_Elog_beta_ = dirichlet_expectation_2d(components_);
+    invalidate_svb_beta_sums();
     if (!fix_background_) {
         lambda0_ *= 1.0 - rho;
         lambda0_.noalias() += rho * eta0_;

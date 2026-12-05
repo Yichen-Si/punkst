@@ -888,8 +888,16 @@ private:
     }
 
     double compact_log_cutoff(const RowMajorMatrixXf& theta, double featureRange) const {
+        constexpr double edgeErrorBudget = 1e-3;
+        // Twice the L2 norm bounds the anchor score range. Use half the
+        // crossover range to leave room for floating-point rounding.
+        const double fastRangeLimit = 0.25 * edgeErrorBudget * std::exp(-TopicSupport::maxLogCutoff) / K_;
+        const double thetaLimit = 0.5 * (fastRangeLimit - featureRange);
+        if (thetaLimit >= 0 && theta.squaredNorm() <= thetaLimit * thetaLimit)
+            return TopicSupport::maxLogCutoff;
+
         const double range = featureRange + (double(theta.maxCoeff()) - theta.minCoeff());
-        return std::log(0.5 * std::min(1e-4, 1e-3 / std::max(1.0, range)) / K_);
+        return std::log(0.5 * std::min(1e-4, edgeErrorBudget / std::max(1.0, range)) / K_);
     }
 
     template<class UpdatePhi>
@@ -909,7 +917,7 @@ private:
         if (profile) profile->mark(EStepProfile::PhiIndexProbe);
         if (hits < SpatialTopicIndex::probeRows / 2) return false;
 
-        index.complete(theta);
+        index.complete(theta, parallelRows);
         batch.topicSupports.resize(batch.N);
         struct Counts {
             int64_t certified = 0;

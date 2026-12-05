@@ -2,6 +2,7 @@
 
 #include "topic_support.hpp"
 #include "tiles2minibatch.hpp"
+#include <tbb/parallel_for.h>
 
 // For each observation, select the anchor whose prefix certifies the largest
 // reduction in the upper bound on excluded scores. All neighbors still
@@ -14,6 +15,10 @@ class SpatialTopicIndex {
     };
     std::vector<Anchor> anchors_;
     std::vector<std::pair<uint32_t, Anchor>> probeAnchors_;
+
+    static int completionShards(uint64_t count) {
+        return static_cast<int>(std::clamp<uint64_t>(count / 64, 1, 8));
+    }
 
     static Anchor buildAnchor(const RowMajorMatrixXf& theta, uint32_t id, std::vector<float>& work) {
         const auto row = theta.row(id);
@@ -48,8 +53,11 @@ public:
 
     static uint64_t memoryBytes(uint64_t anchors, int topics) {
         const auto probeCount = std::min<uint64_t>(anchors, probeRows * maxEdges);
+        const int shards = completionShards(anchors);
+        const auto maskBytes = shards > 1 ? anchors : 0;
         return tile_memory_bytes(static_cast<long double>(anchors) * sizeof(Anchor) +
-            probeCount * sizeof(std::pair<uint32_t, Anchor>) + static_cast<long double>(topics) * sizeof(float));
+            probeCount * sizeof(std::pair<uint32_t, Anchor>) + maskBytes +
+            static_cast<long double>(shards) * topics * sizeof(float));
     }
     static bool supports(int k) { return k >= 128; }
 
@@ -75,16 +83,33 @@ public:
             probeAnchors_.emplace_back(*id, buildAnchor(theta, *id, work));
     }
 
-    void complete(const RowMajorMatrixXf& theta) {
+    void complete(const RowMajorMatrixXf& theta, bool parallelRows = false) {
         anchors_.resize(theta.rows());
-        std::vector<float> work(theta.cols());
-        auto probe = probeAnchors_.begin();
-        for (uint32_t a = 0; a < anchors_.size(); ++a) {
-            if (probe != probeAnchors_.end() && probe->first == a) {
-                anchors_[a] = std::move(probe->second);
-                ++probe;
-            } else {
-                anchors_[a] = buildAnchor(theta, a, work);
+        const int shards = parallelRows ? std::min(completionShards(anchors_.size() - probeAnchors_.size()),
+            tbb::this_task_arena::max_concurrency()) : 1;
+        if (shards > 1) {
+            std::vector<uint8_t> prepared(anchors_.size(), 0);
+            for (auto& [id, anchor] : probeAnchors_) {
+                anchors_[id] = std::move(anchor);
+                prepared[id] = 1;
+            }
+            tbb::parallel_for(0, shards, [&](int shard) {
+                std::vector<float> work(theta.cols());
+                const auto first = anchors_.size() * shard / shards;
+                const auto last = anchors_.size() * (shard + 1) / shards;
+                for (auto a = first; a < last; ++a)
+                    if (!prepared[a]) anchors_[a] = buildAnchor(theta, a, work);
+            });
+        } else {
+            std::vector<float> work(theta.cols());
+            auto probe = probeAnchors_.begin();
+            for (uint32_t a = 0; a < anchors_.size(); ++a) {
+                if (probe != probeAnchors_.end() && probe->first == a) {
+                    anchors_[a] = std::move(probe->second);
+                    ++probe;
+                } else {
+                    anchors_[a] = buildAnchor(theta, a, work);
+                }
             }
         }
         std::vector<std::pair<uint32_t, Anchor>>().swap(probeAnchors_);
@@ -144,7 +169,7 @@ public:
         auto certify = [&](const int* ids, int n, const float* scores, double bound) {
             if (n < outputWidth) return false;
             const float maximum = *std::max_element(scores, scores + n);
-            const double cutoff = double(maximum) + std::min(-34.0, logCutoff);
+            const double cutoff = double(maximum) + std::min(TopicSupport::maxLogCutoff, logCutoff);
             if (!std::isfinite(maximum) || !(bound < cutoff)) return false;
             TopicSupport support{};
             TopicSupport::Scores shifted = TopicSupport::Scores::Constant(-std::numeric_limits<float>::infinity());

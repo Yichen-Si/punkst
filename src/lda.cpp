@@ -6,6 +6,7 @@ void LatentDirichletAllocation::compute_global_mtx() {
         Nk_ = components_.rowwise().sum();
     } else {
         exp_Elog_beta_ = dirichlet_expectation_2d(components_);
+        invalidate_svb_beta_sums();
     }
 }
 

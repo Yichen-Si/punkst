@@ -10,6 +10,7 @@
 // Only use indexed arithmetic when all significant probabilities fit here.
 struct TopicSupport {
     static constexpr int capacity = 16;
+    static constexpr double maxLogCutoff = -34.0;
     std::array<int, capacity> ids;
     int size = 0;  // zero selects the dense Eigen kernel
     using Scores = Eigen::Array<float, capacity, 1>;
@@ -21,7 +22,7 @@ struct TopicSupport {
         const float maximum = row.maxCoeff();
         if (!std::isfinite(maximum) || !std::isfinite(logRelativeCutoff)) return false;
         // Retain a margin below float precision even on well-conditioned rows.
-        const double cutoff = maximum + std::min(-34.0, logRelativeCutoff);
+        const double cutoff = maximum + std::min(maxLogCutoff, logRelativeCutoff);
         int n = 0;
         // Upper-bound each omitted exponential relative to the winning topic.
         // Skip entire contiguous blocks when they all lie below the cutoff.
@@ -85,7 +86,8 @@ struct TopicSupport {
         const Scores weights = shifted.exp();
         row.setZero();
         for (int j = 0; j < n; ++j) row[ids[j]] = weights[j];
-        row *= 1.0f / row.sum();
+        const float inverseSum = 1.0f / row.sum();
+        for (int j = 0; j < n; ++j) row[ids[j]] *= inverseSum;
         size = n;
     }
 };
