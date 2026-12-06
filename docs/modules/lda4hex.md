@@ -127,8 +127,12 @@ unit by setting `--min-count 1`.
 
 ### LDA fitting options
 
-Use `--topic-kernel adaptive` to speed up LDA with at least 128 topics.
-The same option works with `lda-transform`.
+Use `--topic-kernel adaptive` to speed up background-free document inference
+with at least 128 topics. The same option works with `lda-transform`.
+
+`--global-update-original`
+Use the original thread-local sufficient statistics and eager global updates
+for background-free training. Otherwise, lazy global updates are used.
 
 `--n-topics`
 Number of topics.

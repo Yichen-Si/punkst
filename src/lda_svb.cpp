@@ -23,8 +23,9 @@ DocumentFitDiagnostics combine_diagnostics(
 void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& docs) {
     if (docs.empty()) return;
     int minibatch_size = docs.size();
+    const bool adaptive = adaptive_kernel_ && n_topics_ >= 128;
     const bool refineSupport = update_count_ >= 8 && 20 * svb_documents_seen_ >= total_doc_count_;
-    if (adaptive_kernel_ && n_topics_ >= 128 && verbose_ > 0 && last_svb_refinement_notice_ != refineSupport) {
+    if (adaptive && verbose_ > 0 && last_svb_refinement_notice_ != refineSupport) {
         notice("SVB topic support refinement: %s (%d completed minibatches, %lld documents)",
             refineSupport ? "active" : "warm-up", update_count_, static_cast<long long>(svb_documents_seen_));
         last_svb_refinement_notice_ = refineSupport;
@@ -36,7 +37,8 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
 
     // Feature ownership avoids one K-by-vocabulary statistics matrix per
     // worker. Store postings only for observed features, in document order.
-    const bool featureOwned = adaptive_kernel_ && n_topics_ >= 128;
+    const bool featureOwned = !global_update_original_;
+    const bool lazyUpdates = featureOwned && verbose_ <= 2;
     struct Observation { int document; double count; };
     std::vector<Observation> postings;
     std::vector<int> features;
@@ -44,7 +46,7 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
     MatrixXd documentTheta;
     std::unordered_map<int, size_t> cursors;
     FeatureBetaSums betaSums;
-    if (featureOwned) {
+    if (featureOwned || adaptive) {
         for (const auto& doc : docs)
             for (int g : doc.ids)
                 ++cursors[g];
@@ -52,6 +54,8 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
         for (const auto& [feature, count] : cursors)
             features.push_back(feature);
         std::sort(features.begin(), features.end());
+    }
+    if (featureOwned) {
         postingOffsets.reserve(features.size() + 1);
         size_t offset = 0;
         for (int g : features) {
@@ -66,13 +70,15 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
             for (size_t j = 0; j < docs[d].ids.size(); ++j)
                 postings[cursors.at(docs[d].ids[j])++] = {d, docs[d].cnts[j]};
         documentTheta.resize(n_topics_, minibatch_size);
+    }
+    if (adaptive) {
         betaSums.upper.resize(features.size());
         betaSums.featureSlots = &cursors;
         for (size_t j = 0; j < features.size(); ++j)
             cursors.at(features[j]) = j;
-        if (verbose_ <= 2) prepare_svb_features(features, betaSums.upper);
-        else fill_svb_beta_sums(features, betaSums.upper);
     }
+    if (lazyUpdates) prepare_svb_features(features, adaptive ? &betaSums.upper : nullptr);
+    else if (adaptive) fill_svb_beta_sums(features, betaSums.upper);
     tbb::combinable<MatrixXd> ss_acc{
         [&]{ return MatrixXd::Zero(n_topics_, n_features_); }
     };
@@ -99,7 +105,7 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
             int n_ids = doc.ids.size();
             VectorXd gamma_d, exp_Elog_theta_d;
             int iter = svb_fit_one_document(gamma_d, exp_Elog_theta_d, doc, rng_stream, refineSupport,
-                featureOwned ? &betaSums : nullptr);
+                adaptive ? &betaSums : nullptr);
             if (verbose_ > 2) {
                 gamma.row(d) = gamma_d.transpose();
             }
@@ -186,7 +192,7 @@ void LatentDirichletAllocation::svb_partial_fit(const std::vector<Document>& doc
     double rho = std::pow(learning_offset_ + update_count_, -learning_decay_);
     const double scaled_rho = rho
         * static_cast<double>(total_doc_count_) / minibatch_size;
-    if (featureOwned && verbose_ <= 2) {
+    if (lazyUpdates) {
         update_svb_features(features, ss, rho, scaled_rho);
         return;
     }
@@ -240,7 +246,7 @@ void LatentDirichletAllocation::fill_svb_beta_sums(const std::vector<int>& featu
     });
 }
 
-void LatentDirichletAllocation::prepare_svb_features(const std::vector<int>& features, VectorXd& upper) {
+void LatentDirichletAllocation::prepare_svb_features(const std::vector<int>& features, VectorXd* upper) {
     if (!lazySvb_) lazySvb_ = std::make_unique<LazySvbState>();
     auto& state = *lazySvb_;
     if (state.values.size() == 0) {
@@ -250,7 +256,7 @@ void LatentDirichletAllocation::prepare_svb_features(const std::vector<int>& fea
         state.values = components_;
         components_.resize(0, 0);
         // The eager allocation cache already represents this initial state.
-        fill_svb_beta_sums(features, upper);
+        if (upper) fill_svb_beta_sums(features, *upper);
         return;
     }
     constexpr double eps = dirichlet_expectation_epsilon;
@@ -265,7 +271,7 @@ void LatentDirichletAllocation::prepare_svb_features(const std::vector<int>& fea
                 auto beta = exp_Elog_beta_.col(g);
                 beta = ((col.array() + eps).unaryExpr([](double x){ return psi(x); })
                          - denominator.array()).exp();
-                upper[j] = lda_support_bounds::upper_sum(beta.sum(), n_topics_);
+                if (upper) (*upper)[j] = lda_support_bounds::upper_sum(beta.sum(), n_topics_);
             }
         });
     invalidate_svb_beta_sums();

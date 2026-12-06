@@ -192,9 +192,10 @@ public:
     }
 
     // Set engine specific parameters
-    void set_adaptive_kernel(bool enabled) {
-        if (!enabled) materialize_svb();
-        adaptive_kernel_ = enabled;
+    void set_adaptive_kernel(bool enabled) { adaptive_kernel_ = enabled; }
+    void set_global_update_original(bool enabled = true) {
+        if (enabled) materialize_svb();
+        global_update_original_ = enabled;
     }
     void set_svb_parameters(int32_t max_iter = 100, double tol = -1.);
     void set_scvb0_parameters(double s_beta = 1, double s_theta = 1, double tau_theta = 10, double kappa_theta = 0.9, int32_t burnin = 10);
@@ -406,7 +407,7 @@ private:
     std::unique_ptr<tbb::global_control> tbb_ctrl_;
 
     // SVB specific parameters
-    // During adaptive training, each column stores lambda at its own decay
+    // During lazy training, each column stores lambda at its own decay
     // timestamp. Whole-model readers materialize the ordinary dense matrices.
     struct LazySvbState {
         MatrixXd values;
@@ -432,12 +433,13 @@ private:
     std::shared_ptr<const FeatureBetaSums> get_svb_beta_sums() const;
     void invalidate_svb_beta_sums() const;
     void fill_svb_beta_sums(const std::vector<int>& features, VectorXd& upper) const;
-    void prepare_svb_features(const std::vector<int>& features, VectorXd& upper);
+    void prepare_svb_features(const std::vector<int>& features, VectorXd* upper);
     void update_svb_features(const std::vector<int>& features, const MatrixXd& stats,
                              double rho, double scaledRho);
     void materialize_svb() const;
     mutable MatrixXd exp_Elog_beta_; // exp(E[log beta]), K x M
     bool adaptive_kernel_ = false;
+    bool global_update_original_ = false;
     std::optional<bool> last_svb_refinement_notice_;
     int max_doc_update_iter_ = -1; // for per document inner loop
     double mean_change_tol_  = -1; // for per document inner loop

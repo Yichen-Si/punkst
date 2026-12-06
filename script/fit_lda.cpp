@@ -156,6 +156,7 @@ int32_t cmdTopicModelSVI(int argc, char** argv) {
     std::string include_ftr_regex, exclude_ftr_regex;
     int32_t seed = -1;
     std::string topicKernel = "dense";
+    bool globalUpdateOriginal = false;
     int32_t nEpochs = 1, batchSize = 512;
     int32_t debug_ = 0, verbose = 0;
     int32_t nThreads = 0;
@@ -237,7 +238,8 @@ int32_t cmdTopicModelSVI(int argc, char** argv) {
       .add_option("tau0", "Learning offset", tau0)
       .add_option("eta", "Topic-word prior (default: 1/K)", eta)
       .add_option("max-iter", "Max iterations per doc", maxIter)
-      .add_option("topic-kernel", "Standard SVB topic kernel: dense or adaptive (K >= 128)", topicKernel)
+      .add_option("topic-kernel", "SVB document topic kernel: dense or adaptive (adaptive requires K >= 128)", topicKernel)
+      .add_option("global-update-original", "Use the original SVB statistics and eager global updates", globalUpdateOriginal)
       .add_option("mean-change-tol", "Convergence tolerance per doc", mDelta)
       .add_option("n-topics", "Number of topics", nTopics)
       .add_option("alpha", "Document-topic prior (default: 1/K)", alpha)
@@ -417,6 +419,7 @@ int32_t cmdTopicModelSVI(int argc, char** argv) {
         alpha, eta, kappa, tau0, nUnits,
         priorFile, priorScale, priorScaleRel, maxIter, mDelta);
     lda4hex->set_adaptive_kernel(topicKernel == "adaptive" && !fitBackground);
+    lda4hex->set_global_update_original(globalUpdateOriginal);
     lda4hex->set_reproducible_init(reproducible_init);
     if (fitBackground) {
         if (warmInitUnits < 0) {
