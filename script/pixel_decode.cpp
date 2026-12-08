@@ -113,6 +113,15 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
 
     std::string algo = "slda"; // or "nmf"
     bool spatialPriorV1 = false;
+    double docAlphaScale = -1.0;
+    double docAlphaFrac = 0.01;
+    bool anchorInitPosterior = false;
+    int32_t onlineBatchPasses = 0;     // refinement, active if >= 2
+    int32_t onlineMinibatchPasses = 0; // asynchronous per-tile update, active if >= 1
+    double onlinePriorScale = 1.0;
+    double onlineMinFactorCount = 50.0;
+    double onlineTotalCount = -1;
+    double exactIncrementRamGb = 0;
     double a0 = 1.0, b0 = 9.0;
     double pi0 = 0.1;
     std::string bgModelFile;
@@ -162,6 +171,15 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
       .add_option("max-iter", "Maximum number of iterations (default: 100)", maxIter)
       .add_option("mean-change-tol", "Mean change of document-topic probability tolerance for convergence (default: 1e-3)", mDelta)
       .add_option("spatial-prior-v1", "Use v1 spatial prior: log(w) followed by softmax normalization", spatialPriorV1)
+      .add_option("online-batch", "Exploratory refinement with n passes (active if n >= 2): the model is fixed within a pass and updated from main-tile statistics at the end of each pass; only the last pass writes output (default: 0, off)", onlineBatchPasses)
+      .add_option("online-minibatch", "Exploratory asynchronous update with n passes (active if n >= 1): the model is updated after each main tile; from the 2nd pass on, a tile replaces its share of the accumulated statistics; only the last pass writes output (default: 0, off)", onlineMinibatchPasses)
+      .add_option("online-prior-scale", "Weight of the input model, in units of one pass over the data (default: 1)", onlinePriorScale)
+      .add_option("online-min-factor-count", "A tile updates a factor only if that factor has at least this many molecules (expected counts) in the tile (default: 50)", onlineMinFactorCount)
+      .add_option("exact-increment-ram-gb", "With --online-minibatch n >= 2: replace a revisited tile's statistics exactly (incremental EM) by storing every tile's statistics, keeping up to this many GB in memory and the rest in temporary files (default: 0, off: approximate replacement)", exactIncrementRamGb)
+      .add_option("online-total-count", "Total molecule count of the input (e.g. sum of the pts2tiles features file); default: the number of records in the index", onlineTotalCount)
+      .add_option("doc-alpha-scale", "Symmetric Dirichlet prior for anchor topic proportions with total pseudocount s, i.e. s/K per factor; overrides --doc-alpha-frac", docAlphaScale)
+      .add_option("doc-alpha-frac", "Symmetric anchor prior with total pseudocount f x typical data mass per anchor (density from the index x area per anchor), one value for all tiles; 0 uses the anchor's clipped initial proportions (total 1) instead (default: 0.01; 2D slda only)", docAlphaFrac)
+      .add_option("anchor-init-posterior", "Exploratory: start each anchor from its LDA posterior (expected counts + prior) instead of the proportions normalized to 1; the default prior is unchanged", anchorInitPosterior)
       .add_option("radius", "Support radius", decoderRadius)
       .add_option("n-moves", "Number of steps to slide on each axis to create anchors", nMoves)
       .add_option("threads", "Number of threads to use (default: 1)", nThreads)
@@ -216,6 +234,13 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
     if (debug_ > 0) {
         logger::Logger::getInstance().setLevel(logger::LogLevel::DEBUG);
     }
+    if (onlineBatchPasses > 0 && onlineMinibatchPasses > 0)
+        error("--online-batch and --online-minibatch are mutually exclusive");
+    if (onlineBatchPasses == 1)
+        warning("--online-batch 1 has no effect (refinement needs at least 2 passes)");
+    const bool onlineUpdate = onlineBatchPasses >= 2 || onlineMinibatchPasses >= 1;
+    const bool onlineBatch = onlineBatchPasses >= 2;
+    const int32_t onlinePasses = onlineBatch ? onlineBatchPasses : onlineMinibatchPasses;
     if (nThreads < 1 || maxConcurrentTiles < 0 || maxConcurrentTiles > nThreads ||
         !std::isfinite(maxRamGb) || maxRamGb < 0 ||
         static_cast<long double>(maxRamGb) >= static_cast<long double>(std::numeric_limits<uint64_t>::max()) / 1e9L) {
@@ -232,6 +257,24 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
     if (spatialPriorV1 && algo != "slda") {
         error("--spatial-prior-v1 is supported only with --algo slda");
     }
+    if (onlineBatchPasses < 0 || onlineMinibatchPasses < 0 || !(onlineMinFactorCount >= 0))
+        error("--online-batch, --online-minibatch and --online-min-factor-count must be non-negative");
+    if (!std::isfinite(exactIncrementRamGb) || exactIncrementRamGb < 0)
+        error("--exact-increment-ram-gb must be a non-negative number");
+    if (exactIncrementRamGb > 0 && onlineMinibatchPasses < 2) {
+        warning("--exact-increment-ram-gb applies only with --online-minibatch n >= 2; ignored");
+        exactIncrementRamGb = 0;
+    }
+    const bool docAlphaFracGiven = pl.was_provided("doc-alpha-frac");
+    if (!(docAlphaFrac >= 0)) error("--doc-alpha-frac must be non-negative");
+    if (docAlphaScale > 0) {
+        if (docAlphaFracGiven && docAlphaFrac > 0)
+            error("--doc-alpha-scale and --doc-alpha-frac are mutually exclusive");
+        docAlphaFrac = 0;
+    }
+    if ((onlineUpdate || docAlphaScale > 0 || (docAlphaFracGiven && docAlphaFrac > 0) || anchorInitPosterior) && algo != "slda")
+        error("--online-batch, --online-minibatch, --doc-alpha-scale, --doc-alpha-frac and --anchor-init-posterior are supported only with --algo slda");
+    if (algo != "slda") docAlphaFrac = 0;
     if (thin3D && standard3D) {
         error("Use either --thin-3D or --standard-3D, not both");
     }
@@ -301,6 +344,11 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
 
     // Validate geometry related parameters
     const bool use3D = thin3D || standard3D;
+    if (use3D && docAlphaFrac > 0) {
+        if (docAlphaFracGiven) error("--doc-alpha-frac supports 2D input only");
+        notice("3D input: anchor prior uses the clipped initial proportions (--doc-alpha-frac applies to 2D only)");
+        docAlphaFrac = 0;
+    }
     const bool hasZMin = std::isfinite(zMin);
     const bool hasZMax = std::isfinite(zMax);
     const bool hasZRange = hasZMin || hasZMax;
@@ -587,24 +635,32 @@ int32_t cmdPixelDecode(int32_t argc, char** argv) {
         if (coordsAreInt) {
             Tiles2SLDA<int32_t> tiles2slda(nThreads, decoderRadius, decoderPadding, ds.outPref, tmpDirPath, lda, tileReader, parser, ioConfig, seed, minInitCount, halfLifeDist, pixelResolution, 0, topK, verbose, debug_, geometryUnitSize, nMoves, inMemory);
             tiles2slda.setSpatialPriorV1(spatialPriorV1);
+            if (docAlphaScale > 0) tiles2slda.setDocAlphaScale(docAlphaScale);
+            if (docAlphaFrac > 0) tiles2slda.setDocAlphaFrac(docAlphaFrac);
+            if (anchorInitPosterior) tiles2slda.setAnchorInitPosterior(true);
             if (fit_background) {
                 tiles2slda.set_background_prior(eta0, a0, b0, outBgExpand);
             }
             configure_decoder(tiles2slda, ds.anchorFile, !use3D);
             if (compactTopics) tiles2slda.setCompactTopics(indexedTopics);
             if (profileEStep) tiles2slda.setProfileEStep();
+            if (onlineUpdate) tiles2slda.enableOnlineUpdate(onlinePriorScale, onlineMinFactorCount, onlinePasses, onlineBatch, onlineTotalCount, seed, exactIncrementRamGb);
             tiles2slda.setParallelLimits(maxConcurrentTiles, maxRamGb);
             tiles2slda.setProfileScheduler(profileScheduler);
             tiles2slda.run();
         } else {
             Tiles2SLDA<float> tiles2slda(nThreads, decoderRadius, decoderPadding, ds.outPref, tmpDirPath, lda, tileReader, parser, ioConfig, seed, minInitCount, halfLifeDist, pixelResolution, 0, topK, verbose, debug_, geometryUnitSize, nMoves, inMemory);
             tiles2slda.setSpatialPriorV1(spatialPriorV1);
+            if (docAlphaScale > 0) tiles2slda.setDocAlphaScale(docAlphaScale);
+            if (docAlphaFrac > 0) tiles2slda.setDocAlphaFrac(docAlphaFrac);
+            if (anchorInitPosterior) tiles2slda.setAnchorInitPosterior(true);
             if (fit_background) {
                 tiles2slda.set_background_prior(eta0, a0, b0, outBgExpand);
             }
             configure_decoder(tiles2slda, ds.anchorFile, !use3D);
             if (compactTopics) tiles2slda.setCompactTopics(indexedTopics);
             if (profileEStep) tiles2slda.setProfileEStep();
+            if (onlineUpdate) tiles2slda.enableOnlineUpdate(onlinePriorScale, onlineMinFactorCount, onlinePasses, onlineBatch, onlineTotalCount, seed, exactIncrementRamGb);
             tiles2slda.setParallelLimits(maxConcurrentTiles, maxRamGb);
             tiles2slda.setProfileScheduler(profileScheduler);
             tiles2slda.run();

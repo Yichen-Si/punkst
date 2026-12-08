@@ -109,6 +109,7 @@ public:
             ? SpatialTopicIndex::memoryBytes(anchors, K_) : 0;
         return tile_memory_add(supports, index);
     }
+    void set_alpha_override(float a) { alpha_override_ = a; } // exploratory, see get_alpha
     void set_spatial_prior_v1(bool enabled = true) {
         spatial_prior_v1_ = enabled;
     }
@@ -1117,7 +1118,15 @@ private:
         else for (int32_t i = 0; i < batch.N; ++i) updateRow(i);
     }
 
+    // Exploratory: symmetric Dirichlet(alpha_override_) document prior for every anchor, replacing the
+    // default (the anchor's initial gamma, normalized to total mass 1). Initialization is unchanged.
     RowMajorMatrixXf get_alpha(const Minibatch& batch) const {
+        if (alpha_override_ > 0) {
+            return RowMajorMatrixXf::Constant(batch.n, K_, alpha_override_);
+        }
+        if (batch.alpha.size() == batch.n * K_) {  // prior kept apart from the starting gamma
+            return batch.alpha;
+        }
         if (batch.gamma.size() == batch.n * K_) {
                 return batch.gamma;
         }
@@ -1138,6 +1147,7 @@ private:
     RowMajorMatrixXf Elog_beta_; // M x K: E[log β]
     RowMajorMatrixXf lambda_;    // M x K: variational parameter for β
     RowVectorXf alpha_;  // 1 X K: global prior for θ
+    float alpha_override_ = -1.0f; // >0: symmetric anchor prior (see set_alpha_override)
     RowVectorXf eta_;    // 1 x M: prior for β
 
     // background model
@@ -1171,6 +1181,26 @@ private:
         }
     }
     bool spatial_prior_v1_ = false;
+
+public:
+    // Exploratory online decoding: a worker-private copy with the same configuration and model.
+    // Copies every member above except the background state (unsupported), mutex_bg_ and
+    // rng_stream_; keep it in sync when adding members.
+    std::unique_ptr<OnlineSLDA> clone_for_worker() const {
+        if (fit_background_) error("%s: online model update does not support background mode", __func__);
+        auto w = std::make_unique<OnlineSLDA>();
+        w->verbose_ = verbose_; w->debug_ = debug_;
+        w->K_ = K_; w->M_ = M_; w->N_ = N_; w->tau0_ = tau0_; w->kappa_ = kappa_; w->updatect_ = updatect_;
+        w->max_iter_inner_ = max_iter_inner_; w->tol_ = tol_; w->seed_ = seed_;
+        w->Elog_beta_ = Elog_beta_; w->lambda_ = lambda_; w->alpha_ = alpha_; w->alpha_override_ = alpha_override_; w->eta_ = eta_;
+        w->heuristic_final_hardcall_ = heuristic_final_hardcall_; w->compactWidth_ = compactWidth_;
+        w->featureLogRange_ = featureLogRange_; w->indexedRequested_ = indexedRequested_;
+        w->experimentalSecondAnchorRetry_ = experimentalSecondAnchorRetry_; w->featureMax_ = featureMax_;
+        w->spatial_prior_v1_ = spatial_prior_v1_;
+        return w;
+    }
+
+private:
 
     void init_gamma(Minibatch& batch) {
         if (batch.gamma.size() == batch.n * K_) {

@@ -102,7 +102,43 @@ void Tiles2SLDA<T>::setSpatialPriorV1(bool enabled) {
 }
 
 template<typename T>
+void Tiles2SLDA<T>::setDocAlphaFrac(double f) {
+    if (!(f > 0)) error("%s: --doc-alpha-frac must be positive", __func__);
+    if (Base::coordDim_ == MinibatchCoordDim::Dim3) error("%s: --doc-alpha-frac supports 2D input only", __func__);
+    std::vector<TileKey> tiles; Base::tileReader.getTileList(tiles);
+    const double tileArea = static_cast<double>(Base::tileSize) * static_cast<double>(Base::tileSize);
+    std::vector<std::pair<double, double>> dens; // (records per unit area, records)
+    double total = 0;
+    for (const auto& t : tiles) {
+        const double n = static_cast<double>(Base::tileReader.getTileRecordCount(t));
+        if (n <= 0) continue;
+        dens.emplace_back(n / tileArea, n);
+        total += n;
+    }
+    if (dens.empty() || !(tileArea > 0)) error("%s: no records in the index", __func__);
+    std::sort(dens.begin(), dens.end());
+    double cum = 0, density = dens.back().first;
+    for (const auto& d : dens) { cum += d.second; if (cum >= 0.5 * total) { density = d.first; break; } }
+    const double hexArea = 1.5 * std::sqrt(3.0) * hexGrid_.size * hexGrid_.size; // side length -> area
+    const double anchorArea = hexArea / (static_cast<double>(nMoves_) * nMoves_);
+    const double mass = density * anchorArea;
+    const double total_s = f * mass;
+    slda_.set_alpha_override(static_cast<float>(total_s / K_));
+    notice("Anchor prior: symmetric Dirichlet, total pseudocount %.4g = %.3g x typical mass per anchor %.4g (density %.4g records per unit area, %.4g area per anchor; %.4g per factor)",
+        total_s, f, mass, density, anchorArea, total_s / K_);
+}
+
+template<typename T>
 void Tiles2SLDA<T>::initAnchorGamma(Minibatch& minibatch) {
+    RowMajorMatrixXf counts;
+    if (anchorInitPosterior_) {  // gamma holds expected counts: keep them, normalize for the prior below
+        counts = minibatch.gamma;
+        for (int i = 0; i < minibatch.gamma.rows(); ++i) {
+            const float sum = minibatch.gamma.row(i).sum();
+            if (sum > 0) minibatch.gamma.row(i) /= sum;
+            else minibatch.gamma.row(i).setConstant(1.0f / K_);
+        }
+    }
     const float lower = 0.2f / static_cast<float>(K_);
     const float upper = 1.0f - lower;
     for (int i = 0; i < minibatch.gamma.rows(); ++i) {
@@ -113,6 +149,12 @@ void Tiles2SLDA<T>::initAnchorGamma(Minibatch& minibatch) {
         if (sum > 0) {
             minibatch.gamma.row(i) /= sum;
         }
+    }
+
+    if (anchorInitPosterior_) {  // prior: clipped proportions (total 1); start: LDA posterior
+        minibatch.alpha = std::move(minibatch.gamma);
+        const float a0 = static_cast<float>(std::max(0.0, lda_.get_doc_topic_prior()));
+        minibatch.gamma = counts.array() + a0;
     }
 
     // for (int i = 0; i < minibatch.gamma.rows(); ++i) {
@@ -182,7 +224,7 @@ void Tiles2SLDA<T>::set_background_prior(std::string& bgModelFile, double a0, do
 }
 
 template<typename T>
-int32_t Tiles2SLDA<T>::initAnchors(TileData<T>& tileData, std::vector<AnchorPoint>& anchors, Minibatch& minibatch, uint64_t stream) {
+int32_t Tiles2SLDA<T>::initAnchors(TileData<T>& tileData, std::vector<AnchorPoint>& anchors, Minibatch& minibatch, uint64_t stream, LatentDirichletAllocation* lda) {
     std::vector<SparseObs> documents;
     if (Base::coordDim_ == MinibatchCoordDim::Dim3 && Base::useThin3DAnchors_) {
         Base::buildAnchorsThin3D(tileData, anchors, documents, hexGrid_, nMoves_, anchorMinCount_, supportRadius_, distNu_);
@@ -195,7 +237,7 @@ int32_t Tiles2SLDA<T>::initAnchors(TileData<T>& tileData, std::vector<AnchorPoin
         return 0;
     }
 
-    minibatch.gamma = lda_.transform(documents, stream).template cast<float>();
+    minibatch.gamma = (lda ? *lda : lda_).transform(documents, stream, anchorInitPosterior_).template cast<float>();
     initAnchorGamma(minibatch);
     minibatch.n = documents.size();
     return anchors.size();
@@ -239,15 +281,15 @@ double Tiles2SLDA<T>::makeMinibatch(TileData<T>& tileData, std::vector<AnchorPoi
 }
 
 template<typename T>
-int32_t Tiles2SLDA<T>::initAnchorsHybrid(TileData<T>& tileData, std::vector<AnchorPoint>& anchors, Minibatch& minibatch, uint64_t stream, const vec2f_t* fixedAnchors) {
+int32_t Tiles2SLDA<T>::initAnchorsHybrid(TileData<T>& tileData, std::vector<AnchorPoint>& anchors, Minibatch& minibatch, uint64_t stream, const vec2f_t* fixedAnchors, LatentDirichletAllocation* lda) {
     if (Base::coordDim_ == MinibatchCoordDim::Dim3) {
         if (fixedAnchors && !fixedAnchors->empty()) {
             warning("%s: fixed anchors are ignored in 3D mode", __func__);
         }
-        return initAnchors(tileData, anchors, minibatch, stream);
+        return initAnchors(tileData, anchors, minibatch, stream, lda);
     }
     if ((fixedAnchors == nullptr) || fixedAnchors->empty()) {
-        return initAnchors(tileData, anchors, minibatch, stream);
+        return initAnchors(tileData, anchors, minibatch, stream, lda);
     }
     anchors.clear();
     for (const auto& pt : *fixedAnchors) {
@@ -255,7 +297,7 @@ int32_t Tiles2SLDA<T>::initAnchorsHybrid(TileData<T>& tileData, std::vector<Anch
     }
     size_t nFixed = anchors.size();
     if (nFixed == 0) {
-        return initAnchors(tileData, anchors, minibatch, stream);
+        return initAnchors(tileData, anchors, minibatch, stream, lda);
     }
 
     // 1 Initialize hexagonal lattice
@@ -360,7 +402,7 @@ int32_t Tiles2SLDA<T>::initAnchorsHybrid(TileData<T>& tileData, std::vector<Anch
     if (docs.empty()) return 0;
 
     anchors = std::move(finalAnchors);
-    minibatch.gamma = lda_.transform(docs, stream).template cast<float>();
+    minibatch.gamma = (lda ? *lda : lda_).transform(docs, stream, anchorInitPosterior_).template cast<float>();
     initAnchorGamma(minibatch);
     minibatch.n = docs.size();
     minibatch.M = M_;
@@ -370,13 +412,19 @@ int32_t Tiles2SLDA<T>::initAnchorsHybrid(TileData<T>& tileData, std::vector<Anch
 template<typename T>
 void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket, vec2f_t* anchorPtr) {
     const uint64_t stream = static_cast<uint64_t>(static_cast<uint32_t>(ticket));
-    slda_.set_thread_rng_stream(stream);
+    OnlineSLDA* S = &slda_;
+    uint64_t usedVersion = 0;
+    const bool onlineMainTile = online_ &&
+        Base::workerOutputContext_[static_cast<size_t>(threadId)].kind == Base::OutputSourceKind::MainTile;
+    if (online_) S = onlineWorkerModel(threadId, usedVersion);
+    S->set_thread_rng_stream(stream);
     if (tileData.emptyInput()) {
         return;
     }
     std::vector<AnchorPoint> anchors;
     Minibatch minibatch;
-    int32_t nAnchors = initAnchorsHybrid(tileData, anchors, minibatch, stream, anchorPtr);
+    int32_t nAnchors = initAnchorsHybrid(tileData, anchors, minibatch, stream, anchorPtr,
+        online_ ? online_->workerLda[static_cast<size_t>(threadId)].get() : nullptr);
 
     if (nAnchors == 0) {
         return;
@@ -433,7 +481,7 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
                              parallelRows, profilePtr, Base::inferenceMemoryObserver(threadId));
         phi0_ptr = &phi0;
     } else {
-        f0 = slda_.do_e_step(minibatch, nullptr, nullptr, &n_iter, &delta,
+        f0 = S->do_e_step(minibatch, nullptr, nullptr, &n_iter, &delta,
                              parallelRows, profilePtr, Base::inferenceMemoryObserver(threadId));
     }
     Base::observeJobMemory(threadId, tileData, &minibatch, &anchors);
@@ -469,6 +517,10 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
         if (fitBackground_) background = phi0[row].at(feature);
         addTopicRow(localPseudobulk.row(feature), count * (1.0f - background), minibatch.phi.row(row), minibatch.support(row));
         if (fitBackground_) localBackground(feature) += count * background;
+    }
+    if (Base::warmupActive_) {  // warm-up pass: update the model only, no output or global statistics
+        if (onlineMainTile) onlineAccumulate(localPseudobulk, threadId, ticket, usedVersion);
+        return;
     }
     RowMajorMatrixXf local_cmtx = RowMajorMatrixXf::Zero(K_, K_);
     auto addConfusion = [&](RowMajorMatrixXf& part, int row) {
@@ -519,6 +571,7 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
         //     std::cout << std::endl << std::flush;
         // }
     }
+    if (onlineMainTile) onlineAccumulate(localPseudobulk, threadId, ticket, usedVersion);
 
     MatrixXf topVals;
     MatrixXi topIds;
@@ -573,6 +626,7 @@ void Tiles2SLDA<T>::processTile(TileData<T> &tileData, int threadId, int ticket,
 template<typename T>
 void Tiles2SLDA<T>::postRun() {
     writeGlobalMatrixToTsv();
+    if (online_) writeOnlineModel();
 }
 
 template<typename T>
@@ -622,6 +676,8 @@ void Tiles2SLDA<T>::writeGlobalMatrixToTsv() {
         return;
     }
 }
+
+#include "tiles2slda_online.cpp"
 
 // explicit instantiations
 template class Tiles2SLDA<int32_t>;

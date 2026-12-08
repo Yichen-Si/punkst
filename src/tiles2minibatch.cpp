@@ -328,10 +328,12 @@ void Tiles2MinibatchBase<T>::run() {
     std::vector<TileKey> tileList;
     tileReader.getTileList(tileList);
     std::sort(tileList.begin(), tileList.end());
-    int32_t ticket = 0;
     if (debug_ > 0 && tileList.size() > static_cast<size_t>(debug_)) {
         tileList.resize(static_cast<size_t>(debug_));
     }
+    const std::vector<TileKey> sortedTiles = tileList; // every pass visits the same tiles
+    reorderTiles(tileList, warmupPasses_);
+    int32_t ticket = 0;
     const int tileLimit = maxConcurrentTiles_ > 0 ? maxConcurrentTiles_ : nThreads;
     tbb::task_arena arena(nThreads, 0);
     const bool trackMemory = maxRamBytes_ || profileScheduler_;
@@ -543,6 +545,18 @@ void Tiles2MinibatchBase<T>::run() {
         if (profileScheduler_) schedulerProfile.flush();
         if (failure) std::rethrow_exception(failure);
     };
+    for (int pass = 0; pass < warmupPasses_; ++pass) {
+        std::vector<TileKey> warmList = sortedTiles;
+        reorderTiles(warmList, pass);
+        notice("Warm-up pass %d/%d: %zu main tiles, no output", pass + 1, warmupPasses_, warmList.size());
+        warmupActive_ = true;
+        runJobs(warmList.size(), "warmup", [&](size_t i) -> uint64_t {
+            return estimateJobMemory(tileReader.getTileRecordCount(warmList[i]), tileReader.getTileInputBytes(warmList[i]));
+        }, [&](size_t i, int slot) { warmupWorker(slot, warmList[i], static_cast<int32_t>(i)); },
+           [&](size_t i) { return std::to_string(warmList[i].row) + "," + std::to_string(warmList[i].col); });
+        warmupActive_ = false;
+        onWarmupPassEnd(pass);
+    }
     notice("Phase 1: %d compute threads, at most %d concurrent tiles", nThreads, tileLimit);
     runJobs(tileList.size(), "tile", [&](size_t i) -> uint64_t {
         return estimateJobMemory(tileReader.getTileRecordCount(tileList[i]), tileReader.getTileInputBytes(tileList[i]));
@@ -739,6 +753,19 @@ void Tiles2MinibatchBase<T>::tileWorker(int threadId, TileKey tile, int32_t tick
     vec2f_t* anchorPtr = lookupTileAnchors(tile);
     processTile(tileData, threadId, ticket, anchorPtr);
     finishWorkerOutput(threadId, ticket);
+}
+
+template<typename T>
+void Tiles2MinibatchBase<T>::warmupWorker(int threadId, TileKey tile, int32_t ticket) {
+    onWorkerStart(threadId);
+    workerOutputContext_[static_cast<size_t>(threadId)].kind = OutputSourceKind::MainTile;
+    workerOutputContext_[static_cast<size_t>(threadId)].tile = tile;
+    workerOutputContext_[static_cast<size_t>(threadId)].boundaryKey = 0;
+    TileData<T> tileData;
+    int32_t ret = parseOneTile(tileData, tile);
+    if (ret <= 10) return;
+    observeJobMemory(threadId, tileData);
+    processTile(tileData, threadId, ticket, lookupTileAnchors(tile)); // processTile returns before output while warmupActive_
 }
 
 template<typename T>

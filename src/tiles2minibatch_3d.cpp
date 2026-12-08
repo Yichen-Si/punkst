@@ -957,8 +957,10 @@ int32_t Tiles2MinibatchBase<T>::parseOneTileStandard3D(TileData<T>& tileData, Ti
         if (pt2buffer(bufferidx, rec.x, rec.y, tile) == 1) {
             tileData.idxinternal.push_back(npt);
         }
-        for (const auto& key : bufferidx) {
-            buffers3d[key].push_back(rec);
+        if (!warmupActive_) { // online warm-up pass: no boundary output
+            for (const auto& key : bufferidx) {
+                buffers3d[key].push_back(rec);
+            }
         }
         npt++;
     }
@@ -1007,8 +1009,10 @@ int32_t Tiles2MinibatchBase<T>::parseOneTileSingleMolecule3D(TileData<T>& tileDa
         if (pt2buffer(bufferidx, rec.x, rec.y, tile) == 1) {
             tileData.idxinternal.push_back(npt);
         }
-        for (const auto& key : bufferidx) {
-            buffers3d[key].push_back(rec);
+        if (!warmupActive_) { // online warm-up pass: no boundary output
+            for (const auto& key : bufferidx) {
+                buffers3d[key].push_back(rec);
+            }
         }
         npt++;
     }
@@ -1055,8 +1059,10 @@ int32_t Tiles2MinibatchBase<T>::parseOneTileExtended3D(TileData<T>& tileData, Ti
         if (pt2buffer(bufferidx, recExt.recBase.x, recExt.recBase.y, tile) == 1) {
             tileData.idxinternal.push_back(npt);
         }
-        for (const auto& key : bufferidx) {
-            extBuffers3d[key].push_back(recExt);
+        if (!warmupActive_) { // online warm-up pass: no boundary output
+            for (const auto& key : bufferidx) {
+                extBuffers3d[key].push_back(recExt);
+            }
         }
         npt++;
     }

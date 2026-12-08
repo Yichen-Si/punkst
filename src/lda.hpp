@@ -193,6 +193,9 @@ public:
 
     // Set engine specific parameters
     void set_adaptive_kernel(bool enabled) { adaptive_kernel_ = enabled; }
+    // A transform-only instance with this instance's transform settings and the given
+    // model (K x M, moved from). Plain SVB only; no thread limit (nThreads = 0).
+    std::unique_ptr<LatentDirichletAllocation> transform_copy(RowMajorMatrixXd& model) const;
     void set_global_update_original(bool enabled = true) {
         if (enabled) materialize_svb();
         global_update_original_ = enabled;
@@ -238,14 +241,16 @@ public:
 
     // Transform: compute document-topic distributions for a list of documents
     // Return gamma (Dirichlet parameters) matrix, D x K
-    RowMajorMatrixXd transform(const std::vector<Document>& docs, std::optional<uint64_t> tileStream = std::nullopt) {
-        return transform_common(docs, [](const auto& d) -> const Document& { return d; }, tileStream);
+    // countsOnly (SVB only, exploratory): return each document's expected topic counts (the posterior
+    // Dirichlet parameter minus the prior alpha) instead of normalized proportions
+    RowMajorMatrixXd transform(const std::vector<Document>& docs, std::optional<uint64_t> tileStream = std::nullopt, bool countsOnly = false) {
+        return transform_common(docs, [](const auto& d) -> const Document& { return d; }, tileStream, countsOnly);
     }
     RowMajorMatrixXd transform(DocumentView docs) {
         return transform_common(docs, [](const auto& d) -> const Document& { return d; });
     }
-    RowMajorMatrixXd transform(const std::vector<SparseObs>& docs, std::optional<uint64_t> tileStream = std::nullopt) {
-        return transform_common(docs, [](const auto& d) -> const Document& { return d.doc; }, tileStream);
+    RowMajorMatrixXd transform(const std::vector<SparseObs>& docs, std::optional<uint64_t> tileStream = std::nullopt, bool countsOnly = false) {
+        return transform_common(docs, [](const auto& d) -> const Document& { return d.doc; }, tileStream, countsOnly);
     }
     RowMajorMatrixXd transform_gamma(DocumentView docs) {
         return transform_gamma_common(docs, [](const auto& d) -> const Document& { return d; });
@@ -273,7 +278,8 @@ private:
 
     template <typename Docs, typename DocAccessor>
     RowMajorMatrixXd transform_common(const Docs& docs, DocAccessor&& doc_of,
-                                     std::optional<uint64_t> tileStream = std::nullopt) {
+                                     std::optional<uint64_t> tileStream = std::nullopt, bool countsOnly = false) {
+        if (countsOnly && algo_ != InferenceType::SVB) error("%s: expected counts are available only for SVB", __func__);
         materialize_svb();
         const int n_docs = static_cast<int>(docs.size());
         const int ncol = algo_ == InferenceType::SVB_DN ? n_topics_ + 1 : n_topics_;
@@ -323,7 +329,7 @@ private:
                 case InferenceType::SVB: {
                     VectorXd gamma_d, exp_Elog_theta_d;
                     (void)svb_fit_one_document(gamma_d, exp_Elog_theta_d, doc, stream, true, betaSums.get());
-                    gamma_d /= gamma_d.sum();
+                    if (!countsOnly) gamma_d /= gamma_d.sum();
                     gamma.row(d) = gamma_d.transpose();
                     break;
                 }

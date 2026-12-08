@@ -101,6 +101,7 @@ struct IndexEntryF {
     // row/col may not apply for generic rectangular blocks
     int32_t row = std::numeric_limits<int32_t>::lowest();
     int32_t col = std::numeric_limits<int32_t>::lowest();
+    uint32_t reserved = 0; // explicit tail padding: entries are written as raw bytes, keep it zero
     IndexEntryF() = default;
     IndexEntryF(int32_t r, int32_t c) : row(r), col(c) {}
     IndexEntryF(uint64_t s, uint64_t e, uint32_t nn,
@@ -128,6 +129,7 @@ struct IndexEntryF {
         if (y1 > ymax) ymax = y1;
     }
 };
+static_assert(sizeof(IndexEntryF) == 48, "IndexEntryF is stored on disk as raw bytes");
 
 // Identify a tile by (row, col)
 struct TileKey {

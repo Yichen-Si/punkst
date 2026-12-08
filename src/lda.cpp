@@ -132,6 +132,21 @@ void LatentDirichletAllocation::set_model_from_matrix(RowMajorMatrixXd& lambda) 
     compute_global_mtx();
 }
 
+std::unique_ptr<LatentDirichletAllocation> LatentDirichletAllocation::transform_copy(RowMajorMatrixXd& model) const {
+    if (algo_ != InferenceType::SVB) error("%s: only plain SVB models are supported", __func__);
+    auto copy = std::make_unique<LatentDirichletAllocation>(model, seed_, 0, 0, algo_, alpha_);
+    copy->seed_ = seed_; // normalize_seed may redraw a non-positive seed
+    copy->random_engine_.seed(seed_);
+    copy->eta_ = eta_;
+    copy->max_doc_update_iter_ = max_doc_update_iter_;
+    copy->mean_change_tol_ = mean_change_tol_;
+    copy->adaptive_kernel_ = adaptive_kernel_;
+    copy->deterministic_rng_ = deterministic_rng_;
+    copy->topic_names_ = topic_names_;
+    copy->feature_names_ = feature_names_;
+    return copy;
+}
+
 void LatentDirichletAllocation::set_model_from_tsv(const std::string& modelFile, double scalar) {
     std::ifstream modelIn(modelFile, std::ios::in);
     if (!modelIn) {

@@ -54,6 +54,7 @@ struct Minibatch {
     std::vector<float> psiVal; // CSR normalized edge weights
     // Filled during inference
     RowMajorMatrixXf gamma; // (n x K); ~P(k|j)
+    RowMajorMatrixXf alpha; // (n x K) anchor prior if set separately from the starting gamma (exploratory)
     RowMajorMatrixXf phi;   // (N x K); ~P(k|i)
     RowMajorMatrixXf theta; // (n x K), em-nmf specific
     std::vector<TopicSupport> topicSupports;
@@ -409,6 +410,11 @@ public:
     virtual int32_t getFactorCount() const = 0;
 
 protected:
+    virtual void reorderTiles(std::vector<TileKey>&, int /*pass*/) {} // exploratory online decoding
+    int warmupPasses_ = 0;      // exploratory: passes over main tiles before the output pass, no output
+    bool warmupActive_ = false; // set only while no worker runs
+    void warmupWorker(int threadId, TileKey tile, int32_t ticket);
+    virtual void onWarmupPassEnd(int /*pass*/) {}
 
     using AnchorKey2D = std::tuple<int32_t, int32_t, int32_t, int32_t>;
     using AnchorKey3D = std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t, int32_t>;

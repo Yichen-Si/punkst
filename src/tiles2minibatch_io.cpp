@@ -167,8 +167,10 @@ int32_t Tiles2MinibatchBase<T>::parseOneTileStandard(TileData<T>& tileData, Tile
         if (pt2buffer(bufferidx, rec.x, rec.y, tile) == 1) {
             tileData.idxinternal.push_back(npt);
         }
-        for (const auto& key : bufferidx) {
-            buffers[key].push_back(rec);
+        if (!warmupActive_) { // online warm-up pass: no boundary output
+            for (const auto& key : bufferidx) {
+                buffers[key].push_back(rec);
+            }
         }
         npt++;
     }
@@ -215,8 +217,10 @@ int32_t Tiles2MinibatchBase<T>::parseOneTileSingleMolecule(TileData<T>& tileData
         if (pt2buffer(bufferidx, rec.x, rec.y, tile) == 1) {
             tileData.idxinternal.push_back(npt);
         }
-        for (const auto& key : bufferidx) {
-            buffers[key].push_back(rec);
+        if (!warmupActive_) { // online warm-up pass: no boundary output
+            for (const auto& key : bufferidx) {
+                buffers[key].push_back(rec);
+            }
         }
         npt++;
     }
@@ -260,8 +264,10 @@ int32_t Tiles2MinibatchBase<T>::parseOneTileExtended(TileData<T>& tileData, Tile
         if (pt2buffer(bufferidx, recExt.recBase.x, recExt.recBase.y, tile) == 1) {
             tileData.idxinternal.push_back(npt);
         }
-        for (const auto& key : bufferidx) {
-            extBuffers[key].push_back(recExt);
+        if (!warmupActive_) { // online warm-up pass: no boundary output
+            for (const auto& key : bufferidx) {
+                extBuffers[key].push_back(recExt);
+            }
         }
         npt++;
     }
