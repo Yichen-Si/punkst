@@ -224,6 +224,7 @@ public:
         }
         K_ = static_cast<int32_t>(state.topics.size());
         topicNames = state.topics;
+        customTopicNames = !namesAreNumbered(topicNames);
         lda = std::make_unique<LatentDirichletAllocation>(
             K_, static_cast<int32_t>(kept_indices.size()), seed, nThreads,
             verbose, state.has_background
@@ -322,9 +323,15 @@ public:
             std::sort(keep.begin(), keep.end());
         }
         if (keep.size() == static_cast<size_t>(K_)) return keep;
+        // A retained topic keeps its name. The names are taken from this
+        // wrapper, because names read from a prior model exist only here.
+        const std::vector<std::string> previous_names = get_topic_names();
         lda->prune_topics(keep);
         K_ = lda->get_n_topics();
-        topicNames = lda->get_topic_names();
+        topicNames.resize(keep.size());
+        for (size_t next = 0; next < keep.size(); ++next) {
+            topicNames[next] = previous_names[keep[next]];
+        }
         return keep;
     }
 
@@ -366,7 +373,27 @@ public:
         return lda ? lda->get_n_topics() : 0;
     }
     void sortTopicsByWeight() override {
-        if (lda) lda->sort_topics();
+        if (!lda) return;
+        const std::vector<int32_t> order = lda->sort_topics();
+        // Numbered topics are numbered again, 0..K-1 in the sorted order
+        // (also after adaptive pruning, where K is the number kept).
+        // Names of their own, read from a prior model, move with their
+        // topics.
+        if (!customTopicNames) {
+            topicNames.clear();
+            lda->reset_topic_names();
+            return;
+        }
+        if (topicNames.empty()) return;
+        if (topicNames.size() != order.size()) {
+            error("%s: %zu topic names for %zu topics", __FUNCTION__,
+                topicNames.size(), order.size());
+        }
+        std::vector<std::string> sorted_names(order.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            sorted_names[i] = topicNames[order[i]];
+        }
+        topicNames = std::move(sorted_names);
     }
     void get_topic_abundance(std::vector<double>& topic_weights) {
         if (!initialized || !lda) {
@@ -508,7 +535,21 @@ protected:
 
     int32_t K_;
     std::vector<std::string> topicNames;
+    // true when a prior model gave names that are not all plain numbers
+    bool customTopicNames = false;
     std::unique_ptr<LatentDirichletAllocation> lda;
+
+    // Names that are all non-negative integers (0..K-1, or with gaps after
+    // adaptive pruning) are topic numbers, not names of their own.
+    static bool namesAreNumbered(const std::vector<std::string>& names) {
+        for (const auto& name : names) {
+            if (name.empty() || name.find_first_not_of("0123456789")
+                    != std::string::npos) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     void initialize(int32_t nTopics) {
         K_ = nTopics;
@@ -594,6 +635,7 @@ protected:
         split(tokens, "\t", line);
         K_ = tokens.size() - 1; // first column is "Feature"
         topicNames = std::vector<std::string>(tokens.begin() + 1, tokens.end());
+        customTopicNames = !namesAreNumbered(topicNames);
 
         // Read all feature rows
         _featureNames.clear();

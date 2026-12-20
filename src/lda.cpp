@@ -8,10 +8,10 @@ void LatentDirichletAllocation::compute_global_mtx() {
     }
 }
 
-void LatentDirichletAllocation::sort_topics() {
+std::vector<int32_t> LatentDirichletAllocation::sort_topics() {
     // sort topics by decreasing total weight
     VectorXd topic_weights = components_.rowwise().sum();
-    std::vector<int> indices(n_topics_);
+    std::vector<int32_t> indices(n_topics_);
     std::iota(indices.begin(), indices.end(), 0);
     std::sort(indices.begin(), indices.end(),
                 [&topic_weights](int a, int b) {
@@ -32,6 +32,7 @@ void LatentDirichletAllocation::sort_topics() {
         }
         topic_names_ = std::move(sorted_topic_names);
     }
+    return indices;
 }
 
 void LatentDirichletAllocation::prune_topics(
