@@ -151,7 +151,12 @@ public:
     }
     const std::vector<std::string>& get_topic_names();
     void get_topic_abundance(std::vector<double>& weights) const;
-    void sort_topics();
+    // Sort topics by decreasing total weight. Returns the order applied:
+    // the topic now at position i was at position order[i] before the call.
+    std::vector<int32_t> sort_topics();
+    // Forget the topic names: get_topic_names() then names them 0..K-1
+    // in the current order.
+    void reset_topic_names() { topic_names_.clear(); }
 
     void set_nthreads(int nThreads);
     void set_thread_rng_stream(uint64_t stream) {

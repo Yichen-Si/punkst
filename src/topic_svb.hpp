@@ -224,6 +224,7 @@ public:
         }
         K_ = static_cast<int32_t>(state.topics.size());
         topicNames = state.topics;
+        hasModelTopicNames = true;
         lda = std::make_unique<LatentDirichletAllocation>(
             K_, static_cast<int32_t>(kept_indices.size()), seed, nThreads,
             verbose, state.has_background
@@ -324,7 +325,7 @@ public:
         if (keep.size() == static_cast<size_t>(K_)) return keep;
         lda->prune_topics(keep);
         K_ = lda->get_n_topics();
-        topicNames = lda->get_topic_names();
+        updateTopicNames(keep);
         return keep;
     }
 
@@ -366,7 +367,7 @@ public:
         return lda ? lda->get_n_topics() : 0;
     }
     void sortTopicsByWeight() override {
-        if (lda) lda->sort_topics();
+        if (lda) updateTopicNames(lda->sort_topics());
     }
     void get_topic_abundance(std::vector<double>& topic_weights) {
         if (!initialized || !lda) {
@@ -508,10 +509,28 @@ protected:
 
     int32_t K_;
     std::vector<std::string> topicNames;
+    bool hasModelTopicNames = false;
     std::unique_ptr<LatentDirichletAllocation> lda;
+
+    // Each index identifies the old position of a topic in the new model.
+    void updateTopicNames(const std::vector<int32_t>& order) {
+        if (!hasModelTopicNames) {
+            topicNames.clear();
+            lda->reset_topic_names();
+            return;
+        }
+        std::vector<std::string> names;
+        names.reserve(order.size());
+        for (int32_t previous : order) {
+            names.push_back(std::move(topicNames[previous]));
+        }
+        topicNames = std::move(names);
+    }
 
     void initialize(int32_t nTopics) {
         K_ = nTopics;
+        topicNames.clear();
+        hasModelTopicNames = false;
         if (reader.features.size() != M_) {
             notice("%s: no valid feature names are set, will use 0-based indices in the output model file", __FUNCTION__);
             featureNames.resize(M_);
@@ -594,6 +613,7 @@ protected:
         split(tokens, "\t", line);
         K_ = tokens.size() - 1; // first column is "Feature"
         topicNames = std::vector<std::string>(tokens.begin() + 1, tokens.end());
+        hasModelTopicNames = true;
 
         // Read all feature rows
         _featureNames.clear();
