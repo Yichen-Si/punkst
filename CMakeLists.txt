@@ -415,6 +415,7 @@ set(SOURCE_FILES
     src/analysis_points.cpp
     src/weighted_tiles.cpp
     src/pmtiles_raster.cpp
+    src/factor_raster_pmtiles.cpp
     src/pmtiles_pyramid.hpp
     src/pmtiles_pyramid.cpp
     src/simple_polygon_pmtiles.hpp

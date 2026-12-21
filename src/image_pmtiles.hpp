@@ -14,6 +14,7 @@ struct Options {
     std::filesystem::path assetJson;
     int32_t minZoom = 7;
     int32_t maxZoom = 18;
+    int32_t threads = 1;
     double micronsPerPixel = 0.0;
     double offsetXUm = 0.0;
     double offsetYUm = 0.0;
@@ -36,6 +37,8 @@ struct Options {
         1.0, 0.0, 0.0,
         0.0, 1.0, 0.0,
         0.0, 0.0, 1.0};
+    bool ignoreAlpha = false;
+    bool maxPoolingAlpha = false;
     bool overwrite = false;
 };
 

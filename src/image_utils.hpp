@@ -132,6 +132,7 @@ struct TiffLevel {
     uint64_t tileWidth = 0;
     uint64_t tileHeight = 0;
     uint16_t compression = 1;
+    uint16_t predictor = 1;
     uint16_t photometric = 0;
     uint16_t planarConfig = 1;
     uint16_t samplesPerPixel = 1;
@@ -157,7 +158,7 @@ TiffInfo parse_tiff_info(RandomAccessFile& file);
 std::vector<uint8_t> decode_tiff_tile(RandomAccessFile& file,
     const TiffLevel& level,
     size_t tileIdx,
-    size_t tileBytes);
+    size_t tileBytes, bool littleEndian);
 Gray16Bounds estimate_gray16_bounds(RandomAccessFile& file,
     const TiffLevel& level,
     size_t tileBytes,

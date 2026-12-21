@@ -1,6 +1,7 @@
 #pragma once
 
 #include "flex_io.hpp"
+#include "image_utils.hpp"
 #include "json.hpp"
 #include "vector_tile_utils.hpp"
 #include "PMTiles/pmtiles.hpp"
@@ -11,6 +12,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -182,7 +184,49 @@ struct RasterPixelCoord {
     int32_t py = 0;
 };
 
-using EncodedRasterTileMap = std::unordered_map<RasterTileKey, std::string, RasterTileKeyHash>;
+inline constexpr int32_t kRasterTileSize = 256;
+
+inline RasterTileKey parent_tile_key(const RasterTileKey& child) {
+    return {static_cast<uint8_t>(child.z - 1), child.x / 2, child.y / 2};
+}
+
+inline int32_t parent_pixel_offset(uint32_t childTileCoordinate) {
+    return static_cast<int32_t>(childTileCoordinate % 2) * (kRasterTileSize / 2);
+}
+
+enum class ParentAlpha { Average, Maximum };
+
+class RgbaPyramidWriter {
+public:
+    RgbaPyramidWriter(int32_t minZoom, int32_t maxZoom, ParentAlpha alpha,
+        std::ofstream& blob, std::string blobPath, std::vector<pm_core::StoredTilePayloadRef>& tiles);
+
+    // Supply visible maximum-zoom tiles in strictly increasing Hilbert order.
+    void append(const RasterTileKey& key, const Image2D<Rgba8>& tile);
+    void append_encoded(const RasterTileKey& key, const Image2D<Rgba8>& tile,
+        const std::string& png);
+    void finish();
+
+private:
+    struct Parent {
+        std::optional<RasterTileKey> key;
+        Image2D<Rgba8> pixels;
+        bool visible = false;
+    };
+
+    void emit(const RasterTileKey& key, const Image2D<Rgba8>& tile, const std::string& png);
+    void flush(Parent& parent);
+
+    int32_t minZoom_;
+    int32_t maxZoom_;
+    ParentAlpha alpha_;
+    std::ofstream& blob_;
+    std::string blobPath_;
+    std::vector<pm_core::StoredTilePayloadRef>& tiles_;
+    uint64_t dataOffset_ = 0;
+    std::optional<uint64_t> lastOrder_;
+    std::vector<Parent> parents_;
+};
 
 void write_png_raster_pmtiles_archive(const std::string& pngFile,
     const std::string& outFile,
@@ -212,11 +256,5 @@ void write_png_raster_pmtiles_archive_from_blob(const std::string& outFile,
     int32_t minZoom,
     int32_t maxZoom);
 
-EncodedRasterTileMap write_rgba_png_parent_zoom(uint8_t parentZoom,
-    const EncodedRasterTileMap& children,
-    std::ofstream& blob,
-    const std::string& tempBlobFile,
-    uint64_t& dataOffset,
-    std::vector<pm_core::StoredTilePayloadRef>& tiles);
 
 } // namespace pm_raster

@@ -14,12 +14,17 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
@@ -32,7 +37,7 @@ using image_tiff::parse_tiff_info;
 
 namespace {
 
-constexpr int32_t kRasterTileSize = 256;
+using pm_raster::kRasterTileSize;
 constexpr double kEpsg3857Span = 40075016.6856;
 
 struct RasterSample {
@@ -40,12 +45,20 @@ struct RasterSample {
     bool inside = false;
 };
 
+using DecodedTiffTile = std::shared_ptr<const Image2D<Rgba8>>;
+
+// This state belongs to one output tile render, never to a worker or source.
+struct RasterSampleState {
+    size_t tiffTileIndex = 0;
+    DecodedTiffTile tiffTile;
+};
+
 class RasterSource {
 public:
     virtual ~RasterSource() = default;
     virtual int width() const = 0;
     virtual int height() const = 0;
-    virtual RasterSample sample_nearest(double px, double py) = 0;
+    virtual RasterSample sample_nearest(double px, double py, RasterSampleState& state) = 0;
     virtual bool supports_source_tile_planning() const { return false; }
     virtual std::vector<size_t> source_tiles_for_source_bbox(double x0, double y0,
         double x1, double y1) const {
@@ -78,7 +91,7 @@ public:
     int width() const override { return image_.width(); }
     int height() const override { return image_.height(); }
 
-    RasterSample sample_nearest(double px, double py) override {
+    RasterSample sample_nearest(double px, double py, RasterSampleState&) override {
         if (!(px >= 0.0 && py >= 0.0 && px < static_cast<double>(image_.width()) &&
                 py < static_cast<double>(image_.height()))) {
             return RasterSample{};
@@ -131,7 +144,7 @@ public:
     int width() const override { return static_cast<int>(selected_level().width); }
     int height() const override { return static_cast<int>(selected_level().height); }
 
-    RasterSample sample_nearest(double px, double py) override {
+    RasterSample sample_nearest(double px, double py, RasterSampleState& state) override {
         const TiffLevel& level = selected_level();
         if (!(px >= 0.0 && py >= 0.0 && px < static_cast<double>(level.width) &&
                 py < static_cast<double>(level.height))) {
@@ -144,8 +157,12 @@ public:
         const uint64_t localX = ix - tx * level.tileWidth;
         const uint64_t localY = iy - ty * level.tileHeight;
         const size_t tileIdx = static_cast<size_t>(ty * tilesX_ + tx);
-        const Image2D<Rgba8>& tile = get_tile(tileIdx);
-        return RasterSample{tile(static_cast<int>(localY), static_cast<int>(localX)), true};
+        if (!state.tiffTile || state.tiffTileIndex != tileIdx) {
+            state.tiffTile.reset();
+            state.tiffTile = get_tile(tileIdx);
+            state.tiffTileIndex = tileIdx;
+        }
+        return RasterSample{(*state.tiffTile)(static_cast<int>(localY), static_cast<int>(localX)), true};
     }
 
     bool supports_source_tile_planning() const override { return true; }
@@ -185,10 +202,12 @@ public:
     }
 
     void set_source_tile_remaining_counts(std::unordered_map<size_t, uint32_t> counts) override {
+        const std::lock_guard<std::mutex> lock(cacheMutex_);
         plannedRemaining_ = std::move(counts);
     }
 
     void release_source_tiles(const std::vector<size_t>& tileIds) override {
+        const std::lock_guard<std::mutex> lock(cacheMutex_);
         for (size_t tileIdx : tileIds) {
             auto it = plannedRemaining_.find(tileIdx);
             if (it == plannedRemaining_.end() || it->second == 0) {
@@ -204,7 +223,7 @@ public:
 
 private:
     struct CacheEntry {
-        Image2D<Rgba8> tile;
+        DecodedTiffTile tile;
         std::list<size_t>::iterator lruIt;
         size_t bytes = 0;
     };
@@ -215,7 +234,7 @@ private:
 
     Image2D<Rgba8> decode_rgba_tile(size_t tileIdx) {
         const TiffLevel& level = selected_level();
-        const std::vector<uint8_t> raw = decode_tiff_tile(file_, level, tileIdx, tileBytes_);
+        const std::vector<uint8_t> raw = decode_tiff_tile(file_, level, tileIdx, tileBytes_, info_.littleEndian);
         Image2D<Rgba8> out(static_cast<int>(level.tileHeight), static_cast<int>(level.tileWidth), Rgba8{0, 0, 0, 0});
         for (uint64_t py = 0; py < level.tileHeight; ++py) {
             for (uint64_t px = 0; px < level.tileWidth; ++px) {
@@ -246,21 +265,46 @@ private:
         return out;
     }
 
-    const Image2D<Rgba8>& get_tile(size_t tileIdx) {
+    DecodedTiffTile get_tile(size_t tileIdx) {
+        std::unique_lock<std::mutex> lock(cacheMutex_);
         auto it = cache_.find(tileIdx);
         if (it != cache_.end()) {
             lru_.splice(lru_.begin(), lru_, it->second.lruIt);
-            it->second.lruIt = lru_.begin();
             return it->second.tile;
         }
-        Image2D<Rgba8> tile = decode_rgba_tile(tileIdx);
-        const size_t bytes = tile.data().size() * sizeof(Rgba8);
-        lru_.push_front(tileIdx);
-        CacheEntry entry{std::move(tile), lru_.begin(), bytes};
-        cacheBytes_ += bytes;
-        auto inserted = cache_.emplace(tileIdx, std::move(entry)).first;
-        enforce_cache_guard(tileIdx);
-        return inserted->second.tile;
+        const auto pending = pendingDecodes_.find(tileIdx);
+        if (pending != pendingDecodes_.end()) {
+            auto result = pending->second;
+            lock.unlock();
+            return result.get();
+        }
+
+        std::promise<DecodedTiffTile> result;
+        pendingDecodes_.emplace(tileIdx, result.get_future().share());
+        lock.unlock();
+        DecodedTiffTile tile;
+        try {
+            tile = std::make_shared<const Image2D<Rgba8>>(decode_rgba_tile(tileIdx));
+            const size_t bytes = tile->data().size() * sizeof(Rgba8);
+            lock.lock();
+            lru_.push_front(tileIdx);
+            try {
+                cache_.emplace(tileIdx, CacheEntry{tile, lru_.begin(), bytes});
+            } catch (...) {
+                lru_.pop_front();
+                throw;
+            }
+            cacheBytes_ += bytes;
+            enforce_cache_guard(tileIdx);
+        } catch (...) {
+            if (!lock.owns_lock()) lock.lock();
+            result.set_exception(std::current_exception());
+            pendingDecodes_.erase(tileIdx);
+            throw;
+        }
+        result.set_value(tile);
+        pendingDecodes_.erase(tileIdx);
+        return tile;
     }
 
     bool tile_still_planned(size_t tileIdx) const {
@@ -287,7 +331,8 @@ private:
             evicted = false;
             for (auto lit = lru_.rbegin(); lit != lru_.rend(); ++lit) {
                 const size_t victim = *lit;
-                if (victim == protectedTile || tile_still_planned(victim)) {
+                if (victim == protectedTile || tile_still_planned(victim) ||
+                    cache_.at(victim).tile.use_count() > 1) {
                     continue;
                 }
                 evict_tile(victim);
@@ -297,7 +342,7 @@ private:
         }
         if (cacheBytes_ > cacheMaxBytes_ && !warnedCacheGuard_) {
             warnedCacheGuard_ = true;
-            notice("%s: TIFF tile cache guard exceeded because planned source tiles are still active",
+            notice("%s: TIFF tile cache guard exceeded while planned or in-use source tiles are retained",
                 __func__);
         }
     }
@@ -315,6 +360,8 @@ private:
     size_t cacheMaxBytes_ = 0;
     size_t cacheBytes_ = 0;
     bool warnedCacheGuard_ = false;
+    std::mutex cacheMutex_;
+    std::unordered_map<size_t, std::shared_future<DecodedTiffTile>> pendingDecodes_;
     std::list<size_t> lru_;
     std::unordered_map<size_t, CacheEntry> cache_;
     std::unordered_map<size_t, uint32_t> plannedRemaining_;
@@ -432,8 +479,6 @@ int choose_tiff_level(const TiffInfo& info, const image_pmtiles::Options& option
     return best;
 }
 
-using TilePayloadMap = pm_raster::EncodedRasterTileMap;
-
 struct PlannedImageTile {
     pm_raster::RasterTileKey key;
     std::vector<size_t> sourceTiles;
@@ -546,73 +591,88 @@ std::vector<PlannedImageTile> plan_max_zoom_tiles(RasterSource& src,
     return planned;
 }
 
-void append_encoded_tile(std::ofstream& blob,
-    const fs::path& tempBlobFile,
-    const pm_raster::RasterTileKey& key,
-    const std::string& encoded,
-    uint64_t& dataOffset,
-    std::vector<pm_core::StoredTilePayloadRef>& tiles) {
-    pm_raster::append_png_tile_to_blob(blob, tempBlobFile.string(), encoded, dataOffset, key, tiles);
+Image2D<Rgba8> render_image_tile(RasterSource& src, const PlannedImageTile& plannedTile,
+    const pm_raster::RasterBounds& bounds, const std::array<double, 9>& inv,
+    bool ignoreAlpha) {
+    const auto maxZoom = plannedTile.key.z;
+    const uint32_t tx = plannedTile.key.x;
+    const uint32_t ty = plannedTile.key.y;
+    Image2D<Rgba8> tile(kRasterTileSize, kRasterTileSize, Rgba8{0, 0, 0, 0});
+    bool nonEmpty = false;
+    RasterSampleState state;
+    for (int32_t py = 0; py < kRasterTileSize; ++py) {
+        for (int32_t px = 0; px < kRasterTileSize; ++px) {
+            double x = 0.0, y = 0.0;
+            pm_core::tilecoord_to_epsg3857(tx, ty,
+                static_cast<double>(px) + 0.5,
+                static_cast<double>(py) + 0.5,
+                static_cast<uint8_t>(maxZoom), x, y);
+            if (x < bounds.xmin || x > bounds.xmax || y < bounds.ymin || y > bounds.ymax) {
+                continue;
+            }
+            const auto srcPt = apply_transform(inv, x, y);
+            RasterSample sample = src.sample_nearest(srcPt.first, srcPt.second, state);
+            if (!sample.inside) {
+                continue;
+            }
+            if (ignoreAlpha) sample.value.a = 255;
+            tile(py, px) = sample.value;
+            if (sample.value.a != 0) {
+                nonEmpty = true;
+            }
+        }
+    }
+    if (!nonEmpty) return {};
+    return tile;
 }
 
-TilePayloadMap write_max_zoom_tiles(RasterSource& src,
+void write_max_zoom_tiles(RasterSource& src,
     const std::vector<PlannedImageTile>& plannedTiles,
     const pm_raster::RasterBounds& bounds,
     const std::array<double, 9>& inv,
-    int32_t maxZoom,
-    std::ofstream& blob,
-    const fs::path& tempBlobFile,
-    uint64_t& dataOffset,
-    std::vector<pm_core::StoredTilePayloadRef>& tiles) {
-    TilePayloadMap out;
-    size_t nTiles = 0;
-    for (const PlannedImageTile& plannedTile : plannedTiles) {
-        const uint32_t tx = plannedTile.key.x;
-        const uint32_t ty = plannedTile.key.y;
-        Image2D<Rgba8> tile(kRasterTileSize, kRasterTileSize, Rgba8{0, 0, 0, 0});
-        bool nonEmpty = false;
-        for (int32_t py = 0; py < kRasterTileSize; ++py) {
-            for (int32_t px = 0; px < kRasterTileSize; ++px) {
-                double x = 0.0, y = 0.0;
-                pm_core::tilecoord_to_epsg3857(tx, ty,
-                    static_cast<double>(px) + 0.5,
-                    static_cast<double>(py) + 0.5,
-                    static_cast<uint8_t>(maxZoom), x, y);
-                if (x < bounds.xmin || x > bounds.xmax || y < bounds.ymin || y > bounds.ymax) {
-                    continue;
-                }
-                const auto srcPt = apply_transform(inv, x, y);
-                RasterSample sample = src.sample_nearest(srcPt.first, srcPt.second);
-                if (!sample.inside) {
-                    continue;
-                }
-                tile(py, px) = sample.value;
-                if (sample.value.a != 0) {
-                    nonEmpty = true;
-                }
-            }
+    bool ignoreAlpha, int32_t threads,
+    pm_raster::RgbaPyramidWriter& pyramid) {
+    if (threads == 1 || plannedTiles.size() <= 1) {
+        for (const auto& planned : plannedTiles) {
+            const auto tile = render_image_tile(src, planned, bounds, inv, ignoreAlpha);
+            if (!tile.empty()) pyramid.append(planned.key, tile);
+            src.release_source_tiles(planned.sourceTiles);
         }
-        if (!nonEmpty) {
-            src.release_source_tiles(plannedTile.sourceTiles);
-            continue;
-        }
-        std::string encoded = encode_png_rgba8(tile);
-        append_encoded_tile(blob, tempBlobFile, plannedTile.key, encoded, dataOffset, tiles);
-        out.emplace(plannedTile.key, std::move(encoded));
-        src.release_source_tiles(plannedTile.sourceTiles);
-        ++nTiles;
+        return;
     }
-    notice("%s: z%d wrote %zu image raster tile(s)",
-        __func__, maxZoom, nTiles);
-    return out;
+
+    struct RenderedTile {
+        Image2D<Rgba8> rgba;
+        std::string png;
+    };
+    const size_t workers = std::min(static_cast<size_t>(threads), plannedTiles.size());
+    tbb::task_arena arena(static_cast<int>(workers));
+    for (size_t begin = 0; begin < plannedTiles.size(); begin += workers) {
+        std::vector<RenderedTile> batch(std::min(workers, plannedTiles.size() - begin));
+        arena.execute([&] {
+            tbb::parallel_for(size_t{0}, batch.size(), [&](size_t slot) {
+                auto& rendered = batch[slot];
+                rendered.rgba = render_image_tile(src, plannedTiles[begin + slot], bounds, inv, ignoreAlpha);
+                if (!rendered.rgba.empty()) rendered.png = encode_png_rgba8(rendered.rgba);
+            });
+        });
+        // Results are consumed in Hilbert order even if their workers finish out of order.
+        for (size_t slot = 0; slot < batch.size(); ++slot) {
+            const auto& planned = plannedTiles[begin + slot];
+            const auto& rendered = batch[slot];
+            if (!rendered.rgba.empty()) pyramid.append_encoded(planned.key, rendered.rgba, rendered.png);
+            src.release_source_tiles(planned.sourceTiles);
+        }
+    }
 }
 
 void write_transformed_image_pmtiles(RasterSource& src,
     const fs::path& outFile,
-    const fs::path& tempBlobFile,
     const std::array<double, 9>& transform,
     int32_t minZoom,
-    int32_t maxZoom) {
+    int32_t maxZoom,
+    bool ignoreAlpha,
+    bool maxPoolingAlpha, int32_t threads) {
     std::array<double, 9> inv;
     if (!invert_3x3(transform, inv)) {
         error("%s: image transform is singular", __func__);
@@ -620,34 +680,31 @@ void write_transformed_image_pmtiles(RasterSource& src,
     const pm_raster::RasterBounds bounds = transform_bounds(transform, src.width(), src.height());
     pm_raster::validate_raster_archive_options(bounds, minZoom, maxZoom, __func__);
 
-    if (tempBlobFile.has_parent_path()) {
-        fs::create_directories(tempBlobFile.parent_path());
-    }
+    const auto parent = outFile.has_parent_path() ? outFile.parent_path() : fs::path(".");
+    fs::create_directories(parent);
+    ScopedTempDir scratch(parent);
+    const auto tempBlobFile = scratch.path / "tiles.blob";
     std::ofstream blob(tempBlobFile, std::ios::binary | std::ios::trunc);
     if (!blob.is_open()) {
         error("%s: cannot open temporary PMTiles blob %s", __func__, tempBlobFile.string().c_str());
     }
 
     std::vector<pm_core::StoredTilePayloadRef> tiles;
-    uint64_t dataOffset = 0;
-    std::vector<PlannedImageTile> plannedTiles = plan_max_zoom_tiles(src, bounds, inv, maxZoom);
-    TilePayloadMap current = write_max_zoom_tiles(src, plannedTiles, bounds, inv, maxZoom, blob, tempBlobFile,
-        dataOffset, tiles);
-    for (int32_t z = maxZoom - 1; z >= minZoom; --z) {
-        current = pm_raster::write_rgba_png_parent_zoom(static_cast<uint8_t>(z), current, blob,
-            tempBlobFile.string(),
-            dataOffset, tiles);
-        notice("%s: z%d wrote %zu image raster tile(s)",
-            __func__, z, current.size());
-        if (current.empty()) {
-            break;
-        }
+    const auto alpha = ignoreAlpha || maxPoolingAlpha
+        ? pm_raster::ParentAlpha::Maximum : pm_raster::ParentAlpha::Average;
+    pm_raster::RgbaPyramidWriter pyramid(minZoom, maxZoom, alpha, blob, tempBlobFile.string(), tiles);
+    const auto plannedTiles = plan_max_zoom_tiles(src, bounds, inv, maxZoom);
+    write_max_zoom_tiles(src, plannedTiles, bounds, inv, ignoreAlpha, threads, pyramid);
+    pyramid.finish();
+    std::array<size_t, 31> zoomCounts{};
+    for (const auto& tile : tiles) ++zoomCounts[tile.z];
+    for (int32_t z = maxZoom; z >= minZoom && zoomCounts[z] != 0; --z) {
+        notice("%s: z%d wrote %zu image raster tile(s)", __func__, z, zoomCounts[z]);
     }
     blob.close();
+    if (!blob) error("%s: cannot close %s", __func__, tempBlobFile.c_str());
     pm_raster::write_png_raster_pmtiles_archive_from_blob(outFile.string(),
         tempBlobFile.string(), std::move(tiles), bounds, minZoom, maxZoom);
-    std::error_code ec;
-    fs::remove(tempBlobFile, ec);
 }
 
 json make_image_asset_json(const image_pmtiles::Asset& asset) {
@@ -770,6 +827,9 @@ void image_pmtiles::validate_options(const Options& options) {
     if (options.graySampleTiles < 0) {
         error("%s: --gray-sample-tiles must be non-negative", __func__);
     }
+    if (options.threads < 1) {
+        error("%s: --threads must be at least 1", __func__);
+    }
     if (options.tileCacheMb < 0) {
         error("%s: --tile-cache-mb must be non-negative", __func__);
     }
@@ -808,9 +868,8 @@ image_pmtiles::Asset image_pmtiles::write_image_pmtiles(const Options& options) 
             0.0, 1.0, 0.0,
             0.0, 0.0, 1.0};
         std::unique_ptr<RasterSource> source = make_raster_source(options, sourceTransform);
-        const fs::path blobFile = options.outPrefix.string() + ".blob.tmp";
-        write_transformed_image_pmtiles(*source, outFile, blobFile, sourceTransform,
-            options.minZoom, options.maxZoom);
+        write_transformed_image_pmtiles(*source, outFile, sourceTransform,
+            options.minZoom, options.maxZoom, options.ignoreAlpha, options.maxPoolingAlpha, options.threads);
     }
 
     Asset asset;
