@@ -196,10 +196,9 @@ Scale the prior relative to observed feature totals.
 Use the prior model to transform the data without fitting. Implies `--transform`.
 
 `--sort-topics`
-Sort learned topics by abundance before writing the model. Numbered topics are
-numbered again in the sorted order, `0..K-1`; after `--adaptive-topics`, `K` is
-the number of retained topics. Topic names of their own, read from a
-`--model-prior` file whose names are not all numbers, move with their topics.
+Sort learned topics by abundance before writing the model. With
+`--model-prior`, each name moves with its topic, including names written as
+integers. Fresh fits number topics `0..K-1` in the sorted order.
 
 ### Prune topics
 
@@ -209,9 +208,9 @@ reuse local inference from the most recently processed minibatch-sized window
 to estimate topic usage. Then remove topics below the mean-weight threshold,
 reset the symmetric LDA priors for the retained topic count, and refit. This
 avoids rereading and reinferring the complete training corpus solely for topic
-selection. Without `--sort-topics`, a retained topic keeps its name, so the
-topic numbers have gaps; with `--sort-topics`, the retained topics are numbered
-`0..K-1` by abundance.
+selection. With `--model-prior`, retained topics keep their original names.
+Fresh fits number the retained topics `0..K-1` whether or not
+`--sort-topics` is enabled.
 
 `--min-topic-mean`
 Minimum mean foreground topic weight retained by adaptive fitting. Default:
@@ -236,9 +235,8 @@ Written for 10X fitting when `--features` is not supplied.
 
 `{prefix}.topic_usage.tsv`
 Pre-pruning mean foreground weights and retention decisions. Written when
-`--adaptive-topics` is used. `Topic` is the topic's name before pruning; with
-`--sort-topics` the retained topics are renumbered, so it is not the topic
-number in the model.
+`--adaptive-topics` is used. `Topic` records the name before pruning.
+For fresh fits, the final model assigns numbers in the output order.
 
 Transform outputs are:
 
