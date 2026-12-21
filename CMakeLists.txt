@@ -17,12 +17,15 @@ option(FETCH_TBB
   "If ON, download & build oneTBB via FetchContent when no system TBB is found"
   OFF
 )
-find_package(TBB QUIET)
+# punkst uses the oneTBB API (e.g. <tbb/parallel_pipeline.h>), which legacy
+# TBB (2020 and older, e.g. Ubuntu's libtbb2-dev) does not provide. Asking for
+# 2021 makes CMake skip a legacy install and keep looking for a newer one.
+find_package(TBB 2021 QUIET)
 if (NOT TBB_FOUND)
   if (NOT FETCH_TBB)
     message(FATAL_ERROR
-      "TBB was not found on your system.\n"
-      "Please install TBB (e.g. libtbb-dev / brew install tbb) and/or provide the path using -DTBB_DIR or -DCMAKE_PREFIX_PATH (see README.md or docs/install.md).\n"
+      "oneTBB (TBB 2021 or newer) was not found on your system; a legacy TBB (2020 or older, e.g. libtbb2-dev) is not sufficient.\n"
+      "Please install oneTBB (e.g. libtbb-dev / brew install tbb) and/or provide the path using -DTBB_DIR or -DCMAKE_PREFIX_PATH (see README.md or docs/install.md).\n"
       "Not recommended slow option: re-run CMake with -DFETCH_TBB=ON to download and build oneTBB from source."
     )
   endif()
