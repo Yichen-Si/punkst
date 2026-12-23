@@ -5,6 +5,8 @@
 - [Export PMTiles for TileOperator](#export-pmtiles-as-tsv)
 - [Extract generic vector PMTiles](#extract-generic-vector-pmtiles)
 - [Write mono raster PMTiles from tiled counts](#write-mono-raster-pmtiles)
+- [Write image PMTiles from PNG or TIFF](../workflows/deploy_carto.md#convert-pngtiff-to-pmtiles)
+- [Package factor raster PMTiles for CartoScope](../workflows/deploy_carto.md#factor-raster-pmtiles)
 - [Write single-level polygon-only PMTiles](#write-single-zoom-polygon-pmtiles)
 - [Write generic polygon PMTiles from arbitrary properties](#write-generic-polygon-pmtiles-from-arbitrary-properties)
 - [Build PMTiles pyramids](#build-pmtiles-pyramids)
@@ -152,8 +154,8 @@ Options:
 - `--min-zoom` and `--max-zoom` set the raster PMTiles zoom range
 - `--adjust-quantile` controls per-zoom density auto-adjustment (default: `0.99`); use `--no-auto-adjust` to write capped raw count intensities
 - `--display-transform` controls the final grayscale mapping after auto-adjustment: `linear` (default) or `log1p`
-- by default, raw data is parsed only for `--max-zoom`; lower zoom levels are derived by summing child pixels into parent pixels while preserving full count dynamic range until final PNG encoding
-- `--max-zoom-from-raw` parses raw data for zooms greater than or equal to the given value, then derives lower zooms from parent layers; set it to `--min-zoom` to parse every zoom from raw data
+- By default, the command reads raw counts only at `--max-zoom` and builds lower zooms by summing counts from finer zooms.
+- `--max-zoom-from-raw` reads raw counts at the specified zoom and above. Set it to `--min-zoom` to read raw counts at every zoom.
 
 ## Write single-zoom polygon PMTiles
 

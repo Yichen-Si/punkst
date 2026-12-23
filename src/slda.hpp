@@ -2,6 +2,8 @@
 
 #include "numerical_utils.hpp"
 #include "tiles2minibatch.hpp"
+#include "spatial_topic_index.hpp"
+#include <tbb/parallel_reduce.h>
 #include "utils.h"
 #include <atomic>
 #include <array>
@@ -16,10 +18,12 @@ using RowMajorMatrixXf = Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Ei
 
 struct EStepProfile {
     enum Stage { Setup, Theta, PhiUpdate, PhiNormalize, PsiUpdate, PsiNormalize,
-                 Gamma, Background, Convergence, SufficientStats, Other, Count };
+                 Gamma, Background, Convergence, SufficientStats, Other, PhiIndexProbe, PhiIndexed, Count };
     using Clock = std::chrono::steady_clock;
     std::array<double, Count> ms{};
     Clock::time_point start{}, previous{};
+    int64_t retriedRows = 0, retryCandidates = 0, fullScoredRows = 0;
+    int64_t indexedRows = 0; // certified row-sweeps
     void begin() { start = previous = Clock::now(); }
     void mark(Stage stage) {
         const auto now = Clock::now();
@@ -89,6 +93,22 @@ public:
     void set_heuristic_final_hardcall() {
         heuristic_final_hardcall_ = true;
     }
+    void set_compact_width(int width, bool indexed = false, bool experimentalSecondAnchorRetry = false) {
+        compactWidth_ = supportsCompactWidth(width) ? width : 0;
+        indexedRequested_ = indexed;
+        experimentalSecondAnchorRetry_ = experimentalSecondAnchorRetry;
+        refresh_score_bounds();
+    }
+    static bool supportsCompactWidth(int width) {
+        return width > 0 && width <= TopicSupport::capacity;
+    }
+    uint64_t topicScratch(uint64_t rows, uint64_t anchors, bool featureSpecific) const {
+        const uint64_t supports = compactWidth_ && !fit_background_
+            ? tile_memory_bytes(static_cast<long double>(rows) * sizeof(TopicSupport)) : 0;
+        const uint64_t index = featureSpecific && rows >= SpatialTopicIndex::minRows && indexed_scoring()
+            ? SpatialTopicIndex::memoryBytes(anchors, K_) : 0;
+        return tile_memory_add(supports, index);
+    }
     void set_spatial_prior_v1(bool enabled = true) {
         spatial_prior_v1_ = enabled;
     }
@@ -119,6 +139,7 @@ public:
         }
         // finally recompute
         Elog_beta_ = dirichlet_entropy_2d(lambda_, true); // M x K, col-wise
+        refresh_score_bounds();
     }
 
     // If a matrix pointer is provided, use it; otherwise initialize randomly
@@ -137,6 +158,7 @@ public:
             }
         }
         Elog_beta_ = dirichlet_entropy_2d(lambda_, true); // M x K
+        refresh_score_bounds();
     }
     template<typename Derived>
     void set_background_prior(const Eigen::MatrixBase<Derived>& eta0, double a0, double b0) {
@@ -169,6 +191,7 @@ public:
                 try { if (observer) observer(0, 0); } catch (...) {}
             }
         } finishMemory{memoryObserver};
+        batch.topicSupports.clear();
         if (fit_background_ && phi0 == nullptr) {
             error("%s: background mode requires phi0 storage", __func__);
         }
@@ -209,6 +232,7 @@ public:
         }
         lambda_ = (1 - rhot) * lambda_ + rhot * ((eta_.replicate(1, K_) + ss) * scale);
         Elog_beta_ = dirichlet_entropy_2d(lambda_, true);
+        refresh_score_bounds();
         updatect_++;
 
         if (verbose_ > 0) {
@@ -274,6 +298,7 @@ public:
         double meanchange = tol_ + 1;
         double meanchange_phi = tol_ + 1;
         int it = 0;
+        const double featureRange = compactWidth_ ? double(Xb.maxCoeff()) - Xb.minCoeff() : 0;
         GammaWorkspace gammaWorkspace(batch.N, batch.n, K_, parallelRows, 8);
         if (profile) profile->mark(EStepProfile::Setup);
         auto reportMemory = [&] {
@@ -282,13 +307,17 @@ public:
             live = tile_memory_add(live, gammaWorkspace.memoryBytes());
             const uint64_t phiBytes = tile_memory_bytes(static_cast<long double>(batch.phi.size() + phi_old.size()) * sizeof(float));
             live = tile_memory_add(live, phiBytes);
+            const uint64_t supports = tile_vector_bytes(batch.topicSupports);
+            const uint64_t topicPeak = topicScratch(batch.N, batch.n, false);
             const uint64_t phiPeak = tile_memory_bytes(2.0L * batch.N * K_ * sizeof(float));
-            memoryObserver(live, tile_memory_add(live, tile_memory_add(phiPeak > phiBytes ? phiPeak - phiBytes : 0,
-                tile_memory_bytes(4.0L * batch.n * K_ * sizeof(float)))));
+            const uint64_t peak = tile_memory_add(live, tile_memory_add(phiPeak > phiBytes ? phiPeak - phiBytes : 0,
+                tile_memory_bytes(4.0L * batch.n * K_ * sizeof(float))));
+            memoryObserver(tile_memory_add(live, supports), tile_memory_add(peak, std::max(supports, topicPeak)));
         };
         reportMemory();
         while (it < max_iter_inner_ && meanchange_phi > tol_) {
             it++;
+            if (compactWidth_ && it > 1) batch.phi.swap(phi_old);
             Elog_theta = dirichlet_entropy_2d(batch.gamma);
             if (profile) profile->mark(EStepProfile::Theta);
             // Update phi.
@@ -303,24 +332,41 @@ public:
                                 batch.phi.row(i) += edge.value() * Elog_theta.row(edge.col());
                         }
                     });
+            } else if (compactWidth_) {
+                // Accumulate in Eigen's sparse-product order, then add expression
+                // while the row is hot. Avoid a tile-sized product temporary.
+                batch.phi.resize(batch.N, K_);
+                for (int i = 0; i < batch.N; ++i) {
+                    auto row = batch.phi.row(i);
+                    row.setZero();
+                    for (SparseMatrix<float, Eigen::RowMajor>::InnerIterator edge(batch.psi, i); edge; ++edge)
+                        row += edge.value() * Elog_theta.row(edge.col());
+                    row += Xb.row(i);
+                }
             } else {
                 batch.phi = batch.psi * Elog_theta + Xb;
             }
-            if (profile) profile->mark(EStepProfile::PhiUpdate);
+            if (profile) {
+                profile->fullScoredRows += batch.N;
+                profile->mark(EStepProfile::PhiUpdate);
+            }
             // exponentiate and row-normalize
-            softmax_phi(batch.phi, parallelRows);
+            if (compactWidth_) normalize_compact_phi(batch, compact_log_cutoff(Elog_theta, featureRange), parallelRows);
+            else softmax_phi(batch.phi, parallelRows);
             if (profile) profile->mark(EStepProfile::PhiNormalize);
             // Update psi.
             // (psi has the same sparsity pattern as logitwij)
-            VectorXf extra = (batch.phi.array() * Xb.array()).rowwise().sum();
+            VectorXf extra;
+            if (batch.topicSupports.empty()) extra = (batch.phi.array() * Xb.array()).rowwise().sum();
             auto updateRow = [&](int i) {
+                const float expression = !batch.topicSupports.empty() ? topicDot(batch.support(i), batch.phi.row(i), Xb.row(i)) : extra(i);
                 // Iterate over the nonzero entries
                 for (SparseMatrix<float, Eigen::RowMajor>::InnerIterator it1(batch.psi, i), it2(batch.wij, i); it1 && it2; ++it1, ++it2) {
                     int j = it1.col();
                     // dot product of i-th row of phi with j-th row of Elog_theta
-                    float sum_val = batch.phi.row(i).dot(Elog_theta.row(j));
+                    float sum_val = topicDot(batch.support(i), batch.phi.row(i), Elog_theta.row(j));
                     // Updated value at (i,j)
-                    it1.valueRef() = it2.value() + sum_val + extra(i);
+                    it1.valueRef() = it2.value() + sum_val + expression;
                 }
             };
             if (parallelRows && batch.psi.rows() >= 1024)
@@ -334,9 +380,14 @@ public:
             // psi^T: (n x N), phi: (N x K) → gamma: (n x K)
             if (!gammaWorkspace.accumulate(batch.gamma, alpha, [&](RowMajorMatrixXf& part, int i) {
                     for (SparseMatrix<float, Eigen::RowMajor>::InnerIterator edge(batch.psi, i); edge; ++edge)
-                        part.row(edge.col()) += edge.value() * batch.phi.row(i);
+                        addTopicRow(part.row(edge.col()), edge.value(), batch.phi.row(i), batch.support(i));
                 })) {
-                batch.gamma = alpha + batch.psi.transpose() * batch.phi;
+                if (!batch.topicSupports.empty()) {
+                    batch.gamma = alpha;
+                    for (int i = 0; i < batch.N; ++i)
+                        for (SparseMatrix<float, Eigen::RowMajor>::InnerIterator edge(batch.psi, i); edge; ++edge)
+                            addTopicRow(batch.gamma.row(edge.col()), edge.value(), batch.phi.row(i), batch.support(i));
+                } else batch.gamma = alpha + batch.psi.transpose() * batch.phi;
             }
             if (profile) profile->mark(EStepProfile::Gamma);
             // Check convergence
@@ -344,7 +395,7 @@ public:
             gamma_old = batch.gamma;
             if (it > 0)
                 meanchange_phi = mean_max_row_change(batch.phi, phi_old);
-            phi_old = batch.phi;
+            if (!compactWidth_) phi_old = batch.phi;
             if (profile) profile->mark(EStepProfile::Convergence);
             if (it <= 2) reportMemory();
             if (verbose_ > 2 || (verbose_ > 1 && it % 10 == 0)) {
@@ -379,6 +430,7 @@ public:
             Elog_theta = dirichlet_entropy_2d(gamma_old);
             batch.phi = batch.psi * Elog_theta + Xb;
             softmax_phi(batch.phi, parallelRows);
+            batch.topicSupports.clear();
         }
         if (profile) profile->mark(EStepProfile::Other);
         return 0;
@@ -419,9 +471,12 @@ public:
             live = tile_memory_add(live, gammaWorkspace.memoryBytes());
             const uint64_t phiBytes = tile_memory_bytes(static_cast<long double>(batch.phi.size() + phi_old.size()) * sizeof(float));
             live = tile_memory_add(live, phiBytes);
+            const uint64_t supports = tile_vector_bytes(batch.topicSupports);
+            const uint64_t topicPeak = topicScratch(batch.N, batch.n, true);
             const uint64_t phiPeak = tile_memory_bytes(2.0L * batch.N * K_ * sizeof(float));
-            memoryObserver(live, tile_memory_add(live, tile_memory_add(phiPeak > phiBytes ? phiPeak - phiBytes : 0,
-                tile_memory_bytes(4.0L * batch.n * K_ * sizeof(float)))));
+            const uint64_t peak = tile_memory_add(live, tile_memory_add(phiPeak > phiBytes ? phiPeak - phiBytes : 0,
+                tile_memory_bytes(4.0L * batch.n * K_ * sizeof(float))));
+            memoryObserver(tile_memory_add(live, supports), tile_memory_add(peak, std::max(supports, topicPeak)));
         };
         reportMemory();
         while (it < max_iter_inner_ && meanchange_phi > tol_) {
@@ -435,24 +490,39 @@ public:
                     batch.phi.row(i) += batch.psiVal[e] * Elog_theta.row(batch.edgeAnchorIdx[e]);
                 }
             };
-            if (parallelRows && batch.N >= 1024) tbb::parallel_for(0, batch.N, updatePhi);
-            else for (int32_t i = 0; i < batch.N; ++i) updatePhi(i);
-            if (profile) profile->mark(EStepProfile::PhiUpdate);
-            softmax_phi(batch.phi, parallelRows);
-            if (profile) profile->mark(EStepProfile::PhiNormalize);
+            const bool tryIndex = indexed_scoring() && batch.N >= SpatialTopicIndex::minRows;
+            const double cutoff = tryIndex ? compact_log_cutoff(Elog_theta, featureLogRange_) : 0;
+            if (!(tryIndex && score_indexed_phi(batch, Elog_theta, cutoff, updatePhi, parallelRows, profile))) {
+                if (parallelRows && batch.N >= 1024) tbb::parallel_for(0, batch.N, updatePhi);
+                else for (int32_t i = 0; i < batch.N; ++i) updatePhi(i);
+                if (profile) {
+                    profile->fullScoredRows += batch.N;
+                    profile->mark(EStepProfile::PhiUpdate);
+                }
+                if (compactWidth_) normalize_compact_phi(batch,
+                    tryIndex ? cutoff : compact_log_cutoff(Elog_theta, featureLogRange_), parallelRows);
+                else softmax_phi(batch.phi, parallelRows);
+                if (profile) profile->mark(EStepProfile::PhiNormalize);
+            }
             update_single_molecule_psi(batch, Elog_theta, parallelRows);
             if (profile) profile->mark(EStepProfile::PsiUpdate);
-            if (!gammaWorkspace.accumulate(batch.gamma, alpha, [&](RowMajorMatrixXf& part, int i) {
-                    for (uint32_t e = batch.rowOffsets[i]; e < batch.rowOffsets[i + 1]; ++e)
-                        part.row(batch.edgeAnchorIdx[e]) +=
-                            (batch.psiVal[e] * batch.phi.row(i)) * batch.featureWeight[i];
-                })) {
-                batch.gamma = alpha;
-                for (int32_t i = 0; i < batch.N; ++i) {
-                    for (uint32_t e = batch.rowOffsets[i]; e < batch.rowOffsets[i + 1]; ++e)
-                        batch.gamma.row(batch.edgeAnchorIdx[e]) +=
-                            (batch.psiVal[e] * batch.phi.row(i)) * batch.featureWeight[i];
+            auto updateGamma = [&](RowMajorMatrixXf& target, int i) {
+                for (uint32_t e = batch.rowOffsets[i]; e < batch.rowOffsets[i + 1]; ++e) {
+                    auto anchor = target.row(batch.edgeAnchorIdx[e]);
+                    const auto* support = batch.support(i);
+                    if (support && support->size) {
+                        for (int j = 0; j < support->size; ++j) {
+                            const int k = support->ids[j];
+                            anchor[k] += (batch.psiVal[e] * batch.phi(i,k)) * batch.featureWeight[i];
+                        }
+                    } else {
+                        anchor += (batch.psiVal[e] * batch.phi.row(i)) * batch.featureWeight[i];
+                    }
                 }
+            };
+            if (!gammaWorkspace.accumulate(batch.gamma, alpha, updateGamma)) {
+                batch.gamma = alpha;
+                for (int i = 0; i < batch.N; ++i) updateGamma(batch.gamma, i);
             }
             if (profile) profile->mark(EStepProfile::Gamma);
             Elog_theta = dirichlet_entropy_2d(batch.gamma);
@@ -500,6 +570,7 @@ public:
                 }
             }
             softmax_phi(batch.phi, parallelRows);
+            batch.topicSupports.clear();
         }
         if (profile) profile->mark(EStepProfile::Other);
         return 0;
@@ -692,7 +763,10 @@ public:
             };
             if (parallelRows && batch.N >= 1024) tbb::parallel_for(0, batch.N, updatePhi);
             else for (int32_t i = 0; i < batch.N; ++i) updatePhi(i);
-            if (profile) profile->mark(EStepProfile::PhiUpdate);
+            if (profile) {
+                profile->fullScoredRows += batch.N;
+                profile->mark(EStepProfile::PhiUpdate);
+            }
             softmax_phi(batch.phi, parallelRows);
             if (profile) profile->mark(EStepProfile::PhiNormalize);
 
@@ -805,6 +879,107 @@ private:
         }
     };
 
+    template<class Row>
+    static void normalize_phi_row(Row row) {
+        const float maxValue = row.maxCoeff();
+        row.array() = (row.array() - maxValue).exp();
+        const float sum = row.sum();
+        row *= sum < std::numeric_limits<float>::epsilon() ? 1.0f : 1.0f / sum;
+    }
+
+    double compact_log_cutoff(const RowMajorMatrixXf& theta, double featureRange) const {
+        constexpr double edgeErrorBudget = 1e-3;
+        // Twice the L2 norm bounds the anchor score range. Use half the
+        // crossover range to leave room for floating-point rounding.
+        const double fastRangeLimit = 0.25 * edgeErrorBudget * std::exp(-TopicSupport::maxLogCutoff) / K_;
+        const double thetaLimit = 0.5 * (fastRangeLimit - featureRange);
+        if (thetaLimit >= 0 && theta.squaredNorm() <= thetaLimit * thetaLimit)
+            return TopicSupport::maxLogCutoff;
+
+        const double range = featureRange + (double(theta.maxCoeff()) - theta.minCoeff());
+        return std::log(0.5 * std::min(1e-4, edgeErrorBudget / std::max(1.0, range)) / K_);
+    }
+
+    template<class UpdatePhi>
+    bool score_indexed_phi(Minibatch& batch, const RowMajorMatrixXf& theta, double cutoff,
+        UpdatePhi updatePhi, bool parallelRows, EStepProfile* profile) const {
+        std::array<int, SpatialTopicIndex::probeRows> samples;
+        for (size_t j = 0; j < samples.size(); ++j)
+            samples[j] = static_cast<int>(static_cast<int64_t>(j) * batch.N / samples.size());
+        SpatialTopicIndex index(theta, batch, samples);
+        auto certify = [&](int i, int* extra, bool write) {
+            if (experimentalSecondAnchorRetry_)
+                return index.normalize<true>(batch, i, Elog_beta_, featureMax_, theta, compactWidth_, cutoff, extra, write);
+            return index.normalize(batch, i, Elog_beta_, featureMax_, theta, compactWidth_, cutoff, extra, write);
+        };
+        const auto hits = std::count_if(samples.begin(), samples.end(),
+            [&](int i) { return certify(i, nullptr, false) != SpatialTopicIndex::FullScore; });
+        if (profile) profile->mark(EStepProfile::PhiIndexProbe);
+        if (hits < SpatialTopicIndex::probeRows / 2) return false;
+
+        index.complete(theta, parallelRows);
+        batch.topicSupports.resize(batch.N);
+        struct Counts {
+            int64_t certified = 0;
+            int64_t rescued = 0;
+            int64_t extra = 0;
+        };
+        auto scoreRows = [&](const tbb::blocked_range<int>& rows, Counts count) {
+            for (int i = rows.begin(); i < rows.end(); ++i) {
+                int extra = 0;
+                const auto result = certify(i, &extra, true);
+                count.extra += extra;
+                if (result != SpatialTopicIndex::FullScore) {
+                    ++count.certified;
+                    count.rescued += result == SpatialTopicIndex::SecondAnchor;
+                    continue;
+                }
+                updatePhi(i);
+                auto row = batch.phi.row(i);
+                if (!batch.topicSupports[i].normalize(row, cutoff, compactWidth_))
+                    normalize_phi_row(row);
+            }
+            return count;
+        };
+        const tbb::blocked_range<int> rows(0, batch.N, 128);
+        const Counts count = parallelRows ? tbb::parallel_reduce(rows, Counts{}, scoreRows,
+            [](Counts a, Counts b) { return Counts{a.certified + b.certified, a.rescued + b.rescued, a.extra + b.extra}; })
+            : scoreRows(rows, {});
+        if (profile) {
+            profile->indexedRows += count.certified;
+            profile->retriedRows += count.rescued;
+            profile->retryCandidates += count.extra;
+            profile->fullScoredRows += batch.N - count.certified;
+            profile->mark(EStepProfile::PhiIndexed);
+        }
+        return true;
+    }
+
+    void normalize_compact_phi(Minibatch& batch, double logCutoff, bool parallelRows) const {
+        // For diffuse tiles, the original contiguous Eigen kernels are cheaper.
+        // Probe evenly spaced rows again each sweep as the state concentrates.
+        const int probes = std::min(batch.N, 32);
+        int denseRows = 0;
+        for (int j = 0; j < probes; ++j) {
+            auto row = batch.phi.row(static_cast<int64_t>(j) * batch.N / probes);
+            TopicSupport probe;
+            denseRows += !probe.normalize(row, logCutoff, compactWidth_, false);
+        }
+        if (denseRows * 4 >= 3 * probes) {
+            batch.topicSupports.clear();
+            softmax_phi(batch.phi, parallelRows);
+            return;
+        }
+        batch.topicSupports.resize(batch.N);
+        auto select = [&](int i) {
+            auto row = batch.phi.row(i);
+            if (!batch.topicSupports[i].normalize(row, logCutoff, compactWidth_))
+                normalize_phi_row(row);
+        };
+        if (parallelRows) tbb::parallel_for(0, batch.N, select);
+        else for (int i = 0; i < batch.N; ++i) select(i);
+    }
+
     static void softmax_phi(RowMajorMatrixXf& phi, bool parallelRows) {
         if (!parallelRows || phi.rows() < 1024) {
             rowSoftmaxInPlace(phi);
@@ -813,11 +988,7 @@ private:
         tbb::parallel_for(tbb::blocked_range<int>(0, static_cast<int>(phi.rows()), 256),
             [&](const tbb::blocked_range<int>& rows) {
                 for (int i = rows.begin(); i < rows.end(); ++i) {
-                    auto row = phi.row(i);
-                    const float maxValue = row.maxCoeff();
-                    row.array() = (row.array() - maxValue).exp();
-                    const float sum = row.sum();
-                    row *= sum < std::numeric_limits<float>::epsilon() ? 1.0f : 1.0f / sum;
+                    normalize_phi_row(phi.row(i));
                 }
             });
     }
@@ -894,7 +1065,7 @@ private:
     void update_single_molecule_psi(Minibatch& batch,
         const RowMajorMatrixXf& theta, bool parallelRows) const {
         update_single_molecule_psi_rows(batch, theta, parallelRows,
-            [&](int i) { return batch.phi.row(i).dot(Elog_beta_.row(batch.featureIdx[i])); });
+            [&](int i) { return topicDot(batch.support(i), batch.phi.row(i), Elog_beta_.row(batch.featureIdx[i])); });
     }
 
     void update_single_molecule_psi(Minibatch& batch,
@@ -919,7 +1090,7 @@ private:
                 float rowMax = -std::numeric_limits<float>::infinity();
                 for (uint32_t e = start; e < end; ++e) {
                     const uint32_t j = batch.edgeAnchorIdx[e];
-                    const float score = batch.wijVal[e] + batch.phi.row(i).dot(Elog_theta.row(j)) + extra;
+                    const float score = batch.wijVal[e] + topicDot(batch.support(i), batch.phi.row(i), Elog_theta.row(j)) + extra;
                     batch.psiVal[e] = score;
                     rowMax = std::max(rowMax, score);
                 }
@@ -934,7 +1105,7 @@ private:
                 float rowsum = 0.0f;
                 for (uint32_t e = start; e < end; ++e) {
                     const uint32_t j = batch.edgeAnchorIdx[e];
-                    const float score = batch.wijVal[e] + batch.phi.row(i).dot(Elog_theta.row(j)) + extra;
+                    const float score = batch.wijVal[e] + topicDot(batch.support(i), batch.phi.row(i), Elog_theta.row(j)) + extra;
                     const float val = expit(score);
                     batch.psiVal[e] = val;
                     rowsum += val;
@@ -953,8 +1124,8 @@ private:
         return alpha_.replicate(batch.n, 1);
     }
 
-    int K_;   // number of topics
-    int M_;   // number of features
+    int K_ = 0;   // number of topics
+    int M_ = 0;   // number of features
     int N_;   // total number of pixels (global)
     double tau0_;
     double kappa_;
@@ -980,6 +1151,25 @@ private:
     VectorXf bg_marginal_;
 
     bool heuristic_final_hardcall_ = false;
+    int compactWidth_ = 0;
+    double featureLogRange_ = 0;
+    bool indexedRequested_ = false;
+    bool experimentalSecondAnchorRetry_ = false;  // Enable for C++ benchmark replays.
+    VectorXf featureMax_;
+
+    bool indexed_scoring() const {
+        return compactWidth_ && indexedRequested_ && !fit_background_ && SpatialTopicIndex::supports(K_);
+    }
+
+    void refresh_score_bounds() {
+        if (!compactWidth_ || !Elog_beta_.size() || Elog_beta_.rows() != M_ || Elog_beta_.cols() != K_) return;
+        featureLogRange_ = double(Elog_beta_.maxCoeff()) - Elog_beta_.minCoeff();
+        if (indexed_scoring()) {
+            featureMax_ = Elog_beta_.rowwise().maxCoeff();
+            for (int g = 0; g < M_; ++g)
+                if (!Elog_beta_.row(g).allFinite()) featureMax_[g] = std::numeric_limits<float>::infinity();
+        }
+    }
     bool spatial_prior_v1_ = false;
 
     void init_gamma(Minibatch& batch) {

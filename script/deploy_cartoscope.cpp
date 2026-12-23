@@ -1,6 +1,7 @@
 #include "punkst.h"
 #include "dataunits.hpp"
 #include "image_pmtiles.hpp"
+#include "factor_raster_pmtiles.hpp"
 #include "image_utils.hpp"
 #include "mlt_utils.hpp"
 #include "pmtiles_utils.hpp"
@@ -247,8 +248,7 @@ int32_t pixel_mode_specificity(PixelDecodeMode mode) {
     return 0;
 }
 
-PixelDecodeMode infer_pixel_mode_from_index(const fs::path& pixelPrefix) {
-    LoadedTileIndexData loaded = loadTileIndexData(pixelPrefix.string() + ".index");
+PixelDecodeMode infer_pixel_mode_from_index(const LoadedTileIndexData& loaded) {
     const uint32_t mode = loaded.header.mode & 0xFFFFu;
     if ((mode & 0x40u) == 0u) {
         return PixelDecodeMode::Pixel;
@@ -1321,118 +1321,6 @@ pm_raster::RasterBounds resolve_raster_bounds(const TranscriptInputs& transcript
     return bounds;
 }
 
-struct RasterTileAccum {
-    Image2D<Color3f> sum;
-    Image2D<uint8_t> count;
-
-    RasterTileAccum() = default;
-    RasterTileAccum(int32_t tileSize)
-        : sum(tileSize, tileSize, Color3f{0.0f, 0.0f, 0.0f}),
-          count(tileSize, tileSize, 0) {}
-};
-
-void write_raw_pixel_raster_pmtiles_archive(const ModelInputs& model,
-    const std::string& outFile,
-    const std::string& tempBlobFile,
-    const pm_raster::RasterBounds& bounds,
-    int32_t minZoom,
-    int32_t maxZoom) {
-    constexpr int32_t tileSize = 256;
-    constexpr float minProb = 1e-3f;
-    pm_raster::validate_raster_archive_options(bounds, minZoom, maxZoom, __func__);
-
-    const size_t factorCount = infer_factor_count_from_pseudobulk(model.pseudobulkTsv);
-    const std::vector<RgbColorEntry> colors =
-        load_normalized_colors(model.colorRgbTsv, factorCount);
-
-    std::filesystem::path blobPath(tempBlobFile);
-    if (blobPath.has_parent_path()) {
-        std::filesystem::create_directories(blobPath.parent_path());
-    }
-    std::ofstream blob(blobPath, std::ios::binary | std::ios::trunc);
-    if (!blob.is_open()) {
-        error("%s: cannot open temporary PMTiles blob %s", __func__, tempBlobFile.c_str());
-    }
-
-    std::vector<pm_core::StoredTilePayloadRef> tiles;
-    uint64_t dataOffset = 0;
-    for (int32_t z = minZoom; z <= maxZoom; ++z) {
-        std::map<pm_raster::RasterTileKey, RasterTileAccum> accumByTile;
-        TileOperator reader(model.pixelPrefix.string() + ".bin",
-            model.pixelPrefix.string() + ".index", "");
-        reader.openDataStream();
-        PixTopProbs<float> rec;
-        int32_t ret = 0;
-        while ((ret = reader.next(rec)) >= 0) {
-            if (ret == 0) {
-                error("%s: invalid or corrupted pixel decode input for model %s",
-                    __func__, model.id.c_str());
-            }
-            if (rec.x < bounds.xmin || rec.x > bounds.xmax ||
-                rec.y < bounds.ymin || rec.y > bounds.ymax) {
-                continue;
-            }
-            double r = 0.0, g = 0.0, b = 0.0, psum = 0.0;
-            const size_t n = std::min(rec.ks.size(), rec.ps.size());
-            for (size_t i = 0; i < n; ++i) {
-                const int32_t ch = rec.ks[i];
-                const float p = rec.ps[i];
-                if (ch < 0 || p < minProb) {
-                    continue;
-                }
-                const RgbColorEntry& color = colors[static_cast<size_t>(ch) % colors.size()];
-                r += static_cast<double>(color.rgb[0]) * p;
-                g += static_cast<double>(color.rgb[1]) * p;
-                b += static_cast<double>(color.rgb[2]) * p;
-                psum += p;
-            }
-            if (psum < 1e-3) {
-                continue;
-            }
-            r /= psum;
-            g /= psum;
-            b /= psum;
-
-            const pm_raster::RasterPixelCoord pix =
-                pm_raster::epsg3857_to_raster_pixel(rec.x, rec.y, z);
-            auto it = accumByTile.find(pix.key);
-            if (it == accumByTile.end()) {
-                it = accumByTile.emplace(pix.key, RasterTileAccum(tileSize)).first;
-            }
-            if (it->second.count(pix.py, pix.px) == 255) {
-                continue;
-            }
-            it->second.sum(pix.py, pix.px) += Color3f{
-                static_cast<float>(r), static_cast<float>(g), static_cast<float>(b)};
-            it->second.count(pix.py, pix.px) += 1;
-        }
-
-        for (auto& kv : accumByTile) {
-            Image2D<Rgb8> tile(tileSize, tileSize, Rgb8{0, 0, 0});
-            for (int32_t y = 0; y < tileSize; ++y) {
-                for (int32_t x = 0; x < tileSize; ++x) {
-                    const uint8_t count = kv.second.count(y, x);
-                    if (count == 0) {
-                        continue;
-                    }
-                    const Color3f avg = kv.second.sum(y, x) / static_cast<float>(count);
-                    tile(y, x) = Rgb8{
-                        clamp_u8(avg.r), clamp_u8(avg.g), clamp_u8(avg.b)};
-                }
-            }
-            const std::string encoded = encode_png_rgb8(tile);
-            pm_raster::append_png_tile_to_blob(
-                blob, tempBlobFile, encoded, dataOffset, kv.first, tiles);
-        }
-        notice("%s: z%d wrote %zu raster tile(s) for model %s",
-            __func__, z, accumByTile.size(), model.id.c_str());
-    }
-    blob.close();
-    pm_raster::write_png_raster_pmtiles_archive_from_blob(
-        outFile, tempBlobFile, std::move(tiles), bounds, minZoom, maxZoom);
-    std::error_code ec;
-    fs::remove(blobPath, ec);
-}
 
 json read_json_file(const fs::path& path) {
     std::ifstream in(path);
@@ -1812,7 +1700,8 @@ DeployInputs load_from_input_json(const fs::path& inputJson,
             model.modelTsv = resolve_path(base, m.at("model_tsv").get<std::string>());
             model.colorRgbTsv = resolve_path(base, m.at("color_rgb_tsv").get<std::string>());
             model.pixelPrefix = resolve_path(base, m.at("pixel_prefix").get<std::string>());
-            const PixelDecodeMode inferredMode = infer_pixel_mode_from_index(model.pixelPrefix);
+            const PixelDecodeMode inferredMode = infer_pixel_mode_from_index(
+                loadTileIndexData(model.pixelPrefix.string() + ".index"));
             if (m.contains("pixel_decode_mode") && !m.at("pixel_decode_mode").is_null()) {
                 model.pixelMode = parse_pixel_mode(m.at("pixel_decode_mode").get<std::string>(), inputJson.string().c_str());
                 if (model.pixelMode != inferredMode) {
@@ -1842,7 +1731,8 @@ DeployInputs load_from_input_json(const fs::path& inputJson,
     return out;
 }
 
-void validate_inputs(const DeployInputs& inputs, bool usePngFlag, bool configMode) {
+void validate_inputs(const DeployInputs& inputs, bool usePngFlag, bool configMode,
+    bool ignoreTruncation) {
     require_file(inputs.transcripts.tiledPrefix.string() + ".tsv", "tiled transcript TSV");
     require_file(inputs.transcripts.tiledPrefix.string() + ".index", "tiled transcript index");
     require_file(inputs.transcripts.featureCountTsv, "feature-count TSV");
@@ -1903,7 +1793,24 @@ void validate_inputs(const DeployInputs& inputs, bool usePngFlag, bool configMod
         require_file(model.colorRgbTsv, "color RGB TSV");
         require_file(model.pixelPrefix.string() + ".bin", "pixel decode binary");
         require_file(model.pixelPrefix.string() + ".index", "pixel decode index");
-        const PixelDecodeMode inferredMode = infer_pixel_mode_from_index(model.pixelPrefix);
+        const auto index = loadTileIndexData(model.pixelPrefix.string() + ".index");
+        const auto binary = model.pixelPrefix.string() + ".bin";
+        const auto bytes = fs::file_size(binary);
+        uint64_t indexedEnd = 0;
+        for (const auto& entry : index.entries) indexedEnd = std::max(indexedEnd, entry.ed);
+        const auto recordSize = index.header.recordSize;
+        if (bytes < indexedEnd || (recordSize != 0 && bytes % recordSize != 0)) {
+            const char* message = "Model %s decode binary %s may be truncated: %ju bytes, "
+                "indexed end %ju, record width %u";
+            if (ignoreTruncation) {
+                warning(message, model.id.c_str(), binary.c_str(), bytes,
+                    static_cast<uintmax_t>(indexedEnd), recordSize);
+            } else {
+                error((std::string(message) + " (use --ignore-truncation to continue)").c_str(),
+                    model.id.c_str(), binary.c_str(), bytes, static_cast<uintmax_t>(indexedEnd), recordSize);
+            }
+        }
+        const PixelDecodeMode inferredMode = infer_pixel_mode_from_index(index);
         if (inferredMode != model.pixelMode) {
             error("%s: model %s declares pixel_decode_mode '%s' but %s.index indicates '%s'",
                 __func__, model.id.c_str(), pixel_mode_name(model.pixelMode).c_str(),
@@ -2458,6 +2365,7 @@ int32_t cmdDeployCartoscope(int32_t argc, char** argv) {
     double basemapAdjustQuantile = 0.99;
     bool overwrite = false;
     bool usePng = false;
+    bool ignoreTruncation = false;
     bool skipBasemap = false;
     std::string geneBinMode = "adaptive";
     std::string basemapDisplayTransform = "linear";
@@ -2494,6 +2402,7 @@ int32_t cmdDeployCartoscope(int32_t argc, char** argv) {
       .add_option("scale-factor-compression", "Pyramid compression aggressiveness estimate", compressionScale)
       .add_option("hex-prob-thres", "Minimum hex factor probability retained", hexProbThreshold)
       .add_option("null-str", "Replace empty string query properties with this placeholder in transcript PMTiles packaging", nullStr)
+      .add_option("ignore-truncation", "Continue when a pixel decode binary appears truncated", ignoreTruncation)
       .add_option("use-png", "Use pre-rendered pixel PNGs for raster PMTiles in --config mode", usePng)
       .add_option("skip-basemap", "Skip SGE mono basemap PMTiles generation", skipBasemap)
       .add_option("overwrite", "Overwrite existing deployment output files", overwrite);
@@ -2532,9 +2441,6 @@ int32_t cmdDeployCartoscope(int32_t argc, char** argv) {
 
     fs::path outRoot(outDir);
     fs::path tmpDir = outRoot / "tmp";
-    fs::create_directories(outRoot);
-    fs::create_directories(tmpDir);
-
     const bool configMode = inputJson.empty();
     DeployInputs inputs;
     if (!inputJson.empty()) {
@@ -2546,7 +2452,8 @@ int32_t cmdDeployCartoscope(int32_t argc, char** argv) {
         inputs.transcripts.nullStr = nullStr;
     }
     inputs = filter_models(std::move(inputs), modelPrefixes);
-    validate_inputs(inputs, usePng, configMode);
+    validate_inputs(inputs, usePng, configMode, ignoreTruncation);
+    fs::create_directories(tmpDir);
     const fs::path annotateTiledPrefix = prepare_headered_transcripts(inputs.transcripts, tmpDir);
 
     fs::path dotIndex = outRoot / "genes.pmtiles_index.tsv";
@@ -2714,9 +2621,16 @@ int32_t cmdDeployCartoscope(int32_t argc, char** argv) {
                     rasterPmtiles.string(), (tmpDir / (model.id + ".raster.blob")).string(),
                     rasterBounds, polygonMinZoom, polygonMaxZoom);
             } else {
-                write_raw_pixel_raster_pmtiles_archive(model,
-                    rasterPmtiles.string(), (tmpDir / (model.id + ".raster.blob")).string(),
-                    rasterBounds, polygonMinZoom, polygonMaxZoom);
+                const auto entries = load_normalized_colors(model.colorRgbTsv,
+                    infer_factor_count_from_pseudobulk(model.pseudobulkTsv));
+                std::vector<std::array<double, 3>> colors;
+                colors.reserve(entries.size());
+                for (const auto& entry : entries) {
+                    colors.push_back({static_cast<double>(entry.rgb[0]),
+                        static_cast<double>(entry.rgb[1]), static_cast<double>(entry.rgb[2])});
+                }
+                pm_raster::write_factor_raster_pmtiles(model.pixelPrefix.string(), colors,
+                    rasterPmtiles.string(), rasterBounds, polygonMinZoom, polygonMaxZoom, threads);
             }
         }
 

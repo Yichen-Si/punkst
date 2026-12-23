@@ -20,7 +20,7 @@ namespace tiles2mono {
 
 namespace {
 
-constexpr int32_t kRasterTileSize = 256;
+using pm_raster::kRasterTileSize;
 
 using TileBuffer = std::vector<uint32_t>;
 using TileMap = std::unordered_map<pm_raster::RasterTileKey, TileBuffer,
@@ -64,7 +64,8 @@ void add_count(TileBuffer& buffer, int32_t px, int32_t py, double count) {
     }
     const size_t idx = static_cast<size_t>(py) * static_cast<size_t>(kRasterTileSize) +
         static_cast<size_t>(px);
-    const uint32_t add = static_cast<uint32_t>(std::llround(count));
+    const uint32_t add = static_cast<uint32_t>(std::llround(
+        std::min(count, static_cast<double>(std::numeric_limits<uint32_t>::max()))));
     const uint64_t next = static_cast<uint64_t>(buffer[idx]) + add;
     buffer[idx] = static_cast<uint32_t>(
         std::min<uint64_t>(next, std::numeric_limits<uint32_t>::max()));
@@ -81,14 +82,10 @@ void add_count_to_parent(TileBuffer& buffer, int32_t px, int32_t py, uint32_t co
         std::min<uint64_t>(next, std::numeric_limits<uint32_t>::max()));
 }
 
-void merge_tile_map(TileMap& dst, const TileMap& src) {
+void merge_tile_map(TileMap& dst, TileMap& src) {
+    dst.merge(src);
     for (const auto& kv : src) {
-        auto it = dst.find(kv.first);
-        if (it == dst.end()) {
-            dst.emplace(kv.first, kv.second);
-            continue;
-        }
-        TileBuffer& out = it->second;
+        TileBuffer& out = dst.at(kv.first);
         const TileBuffer& in = kv.second;
         for (size_t i = 0; i < out.size(); ++i) {
             const uint64_t next = static_cast<uint64_t>(out[i]) + in[i];
@@ -96,6 +93,7 @@ void merge_tile_map(TileMap& dst, const TileMap& src) {
                 std::min<uint64_t>(next, std::numeric_limits<uint32_t>::max()));
         }
     }
+    src.clear();
 }
 
 uint8_t adjusted_intensity(uint32_t raw, bool autoAdjust, uint32_t threshold,
@@ -180,7 +178,7 @@ TileMap accumulate_zoom(const TileReader& reader,
     }
 
     TileMap merged;
-    for (const TileMap& local : localMaps) {
+    for (TileMap& local : localMaps) {
         merge_tile_map(merged, local);
     }
     return merged;
@@ -192,15 +190,9 @@ TileMap build_parent_zoom(const TileMap& child) {
         if (kv.first.z == 0) {
             continue;
         }
-        const pm_raster::RasterTileKey parentKey{
-            static_cast<uint8_t>(kv.first.z - 1),
-            kv.first.x / 2,
-            kv.first.y / 2
-        };
-        const int32_t parentXOffset = static_cast<int32_t>(kv.first.x & 1u) *
-            (kRasterTileSize / 2);
-        const int32_t parentYOffset = static_cast<int32_t>(kv.first.y & 1u) *
-            (kRasterTileSize / 2);
+        const auto parentKey = pm_raster::parent_tile_key(kv.first);
+        const auto parentXOffset = pm_raster::parent_pixel_offset(kv.first.x);
+        const auto parentYOffset = pm_raster::parent_pixel_offset(kv.first.y);
         const TileBuffer& childBuffer = kv.second;
         for (int32_t y = 0; y < kRasterTileSize; ++y) {
             for (int32_t x = 0; x < kRasterTileSize; ++x) {
@@ -231,17 +223,16 @@ size_t append_zoom_tiles(const TileMap& accum,
     uint64_t& dataOffset,
     std::vector<pm_core::StoredTilePayloadRef>& tiles,
     uint32_t& threshold) {
-    std::vector<uint32_t> nonzeroValues;
-    for (const auto& kv : accum) {
-        for (uint32_t raw : kv.second) {
-            if (raw != 0) {
-                nonzeroValues.push_back(raw);
+    threshold = 255;
+    if (options.autoAdjust) {
+        std::vector<uint32_t> nonzeroValues;
+        for (const auto& kv : accum) {
+            for (uint32_t raw : kv.second) {
+                if (raw != 0) nonzeroValues.push_back(raw);
             }
         }
+        threshold = quantile_threshold_u32(nonzeroValues, options.adjustQuantile);
     }
-    threshold = options.autoAdjust
-        ? quantile_threshold_u32(nonzeroValues, options.adjustQuantile)
-        : 255;
     size_t written = 0;
     for (const auto& kv : accum) {
         Image2D<Rgb8> tile(kRasterTileSize, kRasterTileSize, Rgb8{0, 0, 0});
@@ -320,13 +311,13 @@ void write_tiles2mono_pmtiles(const Options& options) {
         error("%s: no input tiles found in %s", __func__, options.indexFile.c_str());
     }
 
-    const std::string tempBlobFile = options.tempBlobFile.empty()
-        ? options.outFile + ".blob.tmp"
-        : options.tempBlobFile;
-    std::filesystem::path blobPath(tempBlobFile);
-    if (blobPath.has_parent_path()) {
-        std::filesystem::create_directories(blobPath.parent_path());
-    }
+    const auto blobLocation = options.tempBlobFile.empty() ? options.outFile : options.tempBlobFile;
+    auto parent = std::filesystem::path(blobLocation).parent_path();
+    if (parent.empty()) parent = ".";
+    std::filesystem::create_directories(parent);
+    ScopedTempDir scratch(parent);
+    const auto blobPath = scratch.path / "tiles.blob";
+    const auto tempBlobFile = blobPath.string();
     std::ofstream blob(blobPath, std::ios::binary | std::ios::trunc);
     if (!blob.is_open()) {
         error("%s: cannot open temporary PMTiles blob %s", __func__, tempBlobFile.c_str());
@@ -352,6 +343,7 @@ void write_tiles2mono_pmtiles(const Options& options) {
             __func__, z, written, threshold, display_transform_name(options.displayTransform));
     }
     blob.close();
+    if (!blob) error("%s: cannot close %s", __func__, tempBlobFile.c_str());
     if (tiles.empty()) {
         error("%s: no raster tiles generated from %s", __func__, options.dataFile.c_str());
     }
@@ -359,8 +351,6 @@ void write_tiles2mono_pmtiles(const Options& options) {
     pm_raster::write_png_raster_pmtiles_archive_from_blob(
         options.outFile, tempBlobFile, std::move(tiles), bounds,
         options.minZoom, options.maxZoom);
-    std::error_code ec;
-    std::filesystem::remove(blobPath, ec);
 }
 
 } // namespace tiles2mono

@@ -1090,6 +1090,7 @@ private:
 int32_t cmdLDATransform(int argc, char** argv) {
     std::string inFile, metaFile, modelFile, stateFile, outPrefix,
         classifierOutPrefix, featureFile, temp_dir, inTransformResults;
+    std::string topicKernel = "dense";
     std::string classifier_model;
     std::vector<std::string> dge_dirs, in_bc, in_ft, in_mtx, dataset_ids;
     std::string include_ftr_regex, exclude_ftr_regex;
@@ -1161,6 +1162,7 @@ int32_t cmdLDATransform(int argc, char** argv) {
       .add_option("exclude-feature-regex", "Regex for excluding features", exclude_ftr_regex);
 
     pl.add_option("max-iter", "Max iterations per document", maxIter)
+      .add_option("topic-kernel", "Standard SVB topic kernel: dense or adaptive (K >= 128)", topicKernel)
       .add_option("mean-change-tol", "Convergence tolerance per document", mDelta)
       .add_option("feature-residuals", "Compute per-feature and per-unit residuals (backward compatibility)", computeResiduals)
       .add_option("residuals", "Compute per-feature and per-unit residuals", computeResiduals)
@@ -1186,6 +1188,7 @@ int32_t cmdLDATransform(int argc, char** argv) {
 
     try {
         pl.readArgs(argc, argv);
+        if (topicKernel != "dense" && topicKernel != "adaptive") error("Unknown --topic-kernel: %s", topicKernel.c_str());
         pl.print_options();
     } catch (const std::exception &ex) {
         std::cerr << "Error parsing options: " << ex.what() << "\n";
@@ -1310,6 +1313,7 @@ int32_t cmdLDATransform(int argc, char** argv) {
         lda.initialize_transform(modelFile,
             seed, nThreads, verbose, maxIter, mDelta, alpha);
     }
+    lda.set_adaptive_kernel(topicKernel == "adaptive" && !lda.has_background());
     lda.set_reproducible_init(true);
 
     if (lda.has_background() && computeResiduals) {
