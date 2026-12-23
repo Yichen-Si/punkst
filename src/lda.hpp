@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <optional>
 #include <numeric>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include "numerical_utils.hpp"
 #include "dataunits.hpp"
@@ -28,6 +30,31 @@ using Eigen::VectorXd;
 using Eigen::ArrayXd;
 using Eigen::RowVectorXd;
 using RowMajorMatrixXd = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+
+namespace lda_support_bounds {
+
+// For n nonnegative summands, (n + 1) * epsilon bounds the relative
+// summation error for 32-bit dimensions. Round the bounds outwards after
+// division and subtraction as well.
+inline double sum_error(int n) {
+    return (double(n) + 1.) * std::numeric_limits<double>::epsilon();
+}
+
+inline double upper_sum(double sum, int n) {
+    if (sum == 0) return 0;
+    return std::nextafter(sum / (1. - sum_error(n)), std::numeric_limits<double>::infinity());
+}
+
+inline double omitted_upper(double totalUpper, double retained, int nRetained) {
+    if (!std::isfinite(totalUpper) || !std::isfinite(retained) || retained < 0)
+        return std::numeric_limits<double>::quiet_NaN();
+    const double retainedLower = std::nextafter(retained / (1. + sum_error(nRetained)), 0.);
+    const double difference = totalUpper - retainedLower;
+    if (difference < 0) return std::numeric_limits<double>::quiet_NaN();
+    return difference == 0 ? 0 : std::nextafter(difference, std::numeric_limits<double>::infinity());
+}
+
+} // namespace lda_support_bounds
 
 enum class InferenceType { SVB, SVB_DN, SCVB0 };
 
@@ -94,9 +121,11 @@ public:
         return algo_;
     }
     const RowMajorMatrixXd& get_model() const {
+        materialize_svb();
         return components_;
     }
     const MatrixXd& get_allocation_kernel() const {
+        materialize_svb();
         return exp_Elog_beta_;
     }
     const VectorXd& get_background_model() const {
@@ -120,6 +149,7 @@ public:
         return b0_;
     }
     RowMajorMatrixXd copy_model() const {
+        materialize_svb();
         return components_;
     }
     VectorXd copy_background_model() const {
@@ -167,6 +197,11 @@ public:
     }
 
     // Set engine specific parameters
+    void set_adaptive_kernel(bool enabled) { adaptive_kernel_ = enabled; }
+    void set_global_update_original(bool enabled = true) {
+        if (enabled) materialize_svb();
+        global_update_original_ = enabled;
+    }
     void set_svb_parameters(int32_t max_iter = 100, double tol = -1.);
     void set_scvb0_parameters(double s_beta = 1, double s_theta = 1, double tau_theta = 10, double kappa_theta = 0.9, int32_t burnin = 10);
     void set_background_prior(const VectorXd& eta0, double a0, double b0, bool fixed = false);
@@ -244,9 +279,12 @@ private:
     template <typename Docs, typename DocAccessor>
     RowMajorMatrixXd transform_common(const Docs& docs, DocAccessor&& doc_of,
                                      std::optional<uint64_t> tileStream = std::nullopt) {
+        materialize_svb();
         const int n_docs = static_cast<int>(docs.size());
         const int ncol = algo_ == InferenceType::SVB_DN ? n_topics_ + 1 : n_topics_;
         RowMajorMatrixXd gamma(n_docs, ncol);
+        if (n_docs == 0) return gamma;
+        const auto betaSums = get_svb_beta_sums();
 
         auto process_doc = [&](int d) {
             const uint64_t stream = deterministic_rng_
@@ -289,7 +327,7 @@ private:
                 }
                 case InferenceType::SVB: {
                     VectorXd gamma_d, exp_Elog_theta_d;
-                    (void)svb_fit_one_document(gamma_d, exp_Elog_theta_d, doc, stream);
+                    (void)svb_fit_one_document(gamma_d, exp_Elog_theta_d, doc, stream, true, betaSums.get());
                     gamma_d /= gamma_d.sum();
                     gamma.row(d) = gamma_d.transpose();
                     break;
@@ -313,10 +351,13 @@ private:
                 && algo_ != InferenceType::SVB_DN) {
             error("%s: raw gamma transform requires SVB", __func__);
         }
+        materialize_svb();
         const int n_docs = static_cast<int>(docs.size());
         const int ncol = algo_ == InferenceType::SVB_DN
             ? n_topics_ + 1 : n_topics_;
         RowMajorMatrixXd gamma(n_docs, ncol);
+        if (n_docs == 0) return gamma;
+        const auto betaSums = get_svb_beta_sums();
 
         auto process_doc = [&](int d) {
             const uint64_t stream = deterministic_rng_
@@ -339,7 +380,7 @@ private:
                 gamma.row(d).segment(1, n_topics_) = gamma_d.transpose();
             } else {
                 (void)svb_fit_one_document(gamma_d, exp_Elog_theta_d,
-                    doc_of(docs[d]), stream);
+                    doc_of(docs[d]), stream, true, betaSums.get());
                 gamma.row(d) = gamma_d.transpose();
             }
         };
@@ -357,20 +398,54 @@ private:
     int seed_;
     int total_doc_count_;
     int nThreads_;
-    RowMajorMatrixXd components_; // lambda in SVB or N_kw in SCVB, K x M
+    mutable RowMajorMatrixXd components_; // lambda in SVB or N_kw in SCVB, K x M
     double alpha_ = -1; // prior for theta
     double eta_ = -1; // prior for beta
     double eps_;
     double learning_decay_  = -1; // kappa
     double learning_offset_ = -1; // tau
     int update_count_; // number of processed minibatches
+    int64_t svb_documents_seen_ = 0;
     int32_t verbose_;
     bool deterministic_rng_ = false;
     std::mt19937 random_engine_;
     std::unique_ptr<tbb::global_control> tbb_ctrl_;
 
     // SVB specific parameters
-    MatrixXd exp_Elog_beta_; // exp(E[log beta]), K x M
+    // During lazy training, each column stores lambda at its own decay
+    // timestamp. Whole-model readers materialize the ordinary dense matrices.
+    struct LazySvbState {
+        MatrixXd values;
+        VectorXd totals;
+        std::vector<double> stamps;
+        double logDecay = 0;
+        std::mutex readerMutex;
+    };
+    std::unique_ptr<LazySvbState> lazySvb_;
+    struct FeatureBetaSums {
+        VectorXd upper;
+        // Training stores sums only for observed features. Frozen transforms
+        // index the full vector directly by feature ID.
+        const std::unordered_map<int, size_t>* featureSlots = nullptr;
+        double upper_for(int feature) const {
+            return upper[featureSlots ? featureSlots->at(feature) : static_cast<size_t>(feature)];
+        }
+    };
+    // Transforms share a completed snapshot. Model updates are serialized
+    // with transforms by the caller.
+    mutable std::mutex beta_sums_mutex_;
+    mutable std::shared_ptr<const FeatureBetaSums> frozen_beta_sums_;
+    std::shared_ptr<const FeatureBetaSums> get_svb_beta_sums() const;
+    void invalidate_svb_beta_sums() const;
+    void fill_svb_beta_sums(const std::vector<int>& features, VectorXd& upper) const;
+    void prepare_svb_features(const std::vector<int>& features, VectorXd* upper);
+    void update_svb_features(const std::vector<int>& features, const MatrixXd& stats,
+                             double rho, double scaledRho);
+    void materialize_svb() const;
+    mutable MatrixXd exp_Elog_beta_; // exp(E[log beta]), K x M
+    bool adaptive_kernel_ = false;
+    bool global_update_original_ = false;
+    std::optional<bool> last_svb_refinement_notice_;
     int max_doc_update_iter_ = -1; // for per document inner loop
     double mean_change_tol_  = -1; // for per document inner loop
     // SVB_DN specific parameters
@@ -395,7 +470,7 @@ private:
     // doc_topic: current/prior document-topic vector (K x 1).
     // Returns the updated document-topic vectors (K x 1).
     int32_t svb_fit_one_document(VectorXd& gamma, VectorXd& exp_Elog_theta,
-        const Document &doc, uint64_t rng_stream = 0);
+        const Document &doc, uint64_t rng_stream, bool refineSupport, const FeatureBetaSums* betaSums);
     struct SvbDnDocumentFit {
         int32_t iterations = 0;
         double background_count = 0.0;

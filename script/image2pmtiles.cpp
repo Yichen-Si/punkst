@@ -113,8 +113,11 @@ int32_t cmdImage2Pmtiles(int32_t argc, char** argv) {
       .add_option("gray-sample-fraction", "Fraction of TIFF tiles sampled for 16-bit grayscale scaling", options.graySampleFraction)
       .add_option("gray-sample-tiles", "Minimum number of TIFF tiles sampled for 16-bit grayscale scaling; 0 scans all tiles", options.graySampleTiles)
       .add_option("gray-sample-seed", "Random seed for 16-bit grayscale TIFF tile sampling", options.graySampleSeed)
+      .add_option("threads", "Maximum workers rendering and encoding finest-zoom tiles", options.threads)
       .add_option("tile-cache-mb", "Optional decoded TIFF tile cache guard in MB; 0 disables the guard", options.tileCacheMb)
       .add_option("tiff-source-level", "TIFF source level: auto, base, or numeric IFD/SubIFD level", options.tiffSourceLevel)
+      .add_option("ignore-alpha", "Treat source image pixels as opaque", options.ignoreAlpha)
+      .add_option("max-pooling-alpha", "Use the greatest child opacity at lower zooms", options.maxPoolingAlpha)
       .add_option("overwrite", "Overwrite existing outputs", options.overwrite);
 
     try {

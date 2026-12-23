@@ -189,6 +189,11 @@ image_tiff::TiffLevel parse_tiff_level(RandomAccessFile& file,
     if (level.sampleFormat.empty()) {
         level.sampleFormat.assign(level.bitsPerSample.size(), 1);
     }
+    const uint64_t predictor = one(317, 1);
+    if (predictor != 1 && predictor != 2) {
+        error("Unsupported TIFF Predictor %" PRIu64 " in %s", predictor, file.path().c_str());
+    }
+    level.predictor = static_cast<uint16_t>(predictor);
     level.extraSamples = many_u16(338);
     level.tileWidth = one(322);
     level.tileHeight = one(323);
@@ -232,7 +237,7 @@ void validate_tiff_level(const image_tiff::TiffLevel& level,
     }
     if (rgb) {
         if (!(level.samplesPerPixel == 3 || level.samplesPerPixel == 4) ||
-                !(level.bitsPerSample.size() == 3 || level.bitsPerSample.size() == 4)) {
+                level.bitsPerSample.size() != level.samplesPerPixel) {
             error("%s: RGB TIFF must have 3 or 4 samples per pixel: %s",
                 __func__, path.string().c_str());
         }
@@ -360,22 +365,43 @@ image_tiff::TiffInfo image_tiff::parse_tiff_info(RandomAccessFile& file) {
 std::vector<uint8_t> image_tiff::decode_tiff_tile(RandomAccessFile& file,
     const TiffLevel& level,
     size_t tileIdx,
-    size_t tileBytes) {
+    size_t tileBytes, bool littleEndian) {
     const uint64_t off = level.tileOffsets[tileIdx];
     const uint64_t n = level.tileByteCounts[tileIdx];
     if (off > file.size() || n > file.size() - off) {
         error("%s: TIFF tile points outside file: %s",
             __func__, file.path().string().c_str());
     }
+    std::vector<uint8_t> raw;
     if (level.compression == 1) {
         if (n < tileBytes) {
             error("%s: uncompressed TIFF tile is shorter than expected in %s",
                 __func__, file.path().string().c_str());
         }
-        return file.read(off, tileBytes);
+        raw = file.read(off, tileBytes);
+    } else {
+        const auto compressed = file.read(off, static_cast<size_t>(n));
+        raw = zlib_decompress_exact(compressed.data(), compressed.size(), tileBytes);
     }
-    std::vector<uint8_t> compressed = file.read(off, static_cast<size_t>(n));
-    return zlib_decompress_exact(compressed.data(), compressed.size(), tileBytes);
+    if (level.predictor == 2) {
+        const size_t channels = level.samplesPerPixel;
+        const size_t bytes = level.bitsPerSample.front() / 8;
+        const size_t pixelBytes = channels * bytes;
+        const size_t rowBytes = static_cast<size_t>(level.tileWidth) * pixelBytes;
+        for (size_t row = 0; row < raw.size(); row += rowBytes) {
+            for (size_t offset = row + pixelBytes; offset < row + rowBytes; offset += bytes) {
+                if (bytes == 1) {
+                    raw[offset] += raw[offset - pixelBytes];
+                } else {
+                    const uint16_t value = read_u16(raw, offset, littleEndian) +
+                        read_u16(raw, offset - pixelBytes, littleEndian);
+                    raw[offset + (littleEndian ? 0 : 1)] = static_cast<uint8_t>(value);
+                    raw[offset + (littleEndian ? 1 : 0)] = static_cast<uint8_t>(value >> 8);
+                }
+            }
+        }
+    }
+    return raw;
 }
 
 image_tiff::Gray16Bounds image_tiff::estimate_gray16_bounds(
@@ -424,7 +450,7 @@ image_tiff::Gray16Bounds image_tiff::estimate_gray16_bounds(
         const size_t pixelsPerTile = tileBytes / 2u;
         for (size_t order = 0; order < indices.size(); ++order) {
             const std::vector<uint8_t> tile =
-                decode_tiff_tile(file, level, indices[order], tileBytes);
+                decode_tiff_tile(file, level, indices[order], tileBytes, littleEndian);
             size_t nonZero = 0;
             for (size_t p = 0; p < pixelsPerTile; ++p) {
                 const uint16_t v = read_u16(tile, p * 2u, littleEndian);
@@ -466,7 +492,7 @@ image_tiff::Gray16Bounds image_tiff::estimate_gray16_bounds(
     std::vector<uint16_t> values;
     values.reserve(indices.size() * std::min(kMaxSamplesPerTile, tileBytes / 2u));
     for (size_t idx : indices) {
-        const std::vector<uint8_t> tile = decode_tiff_tile(file, level, idx, tileBytes);
+        const std::vector<uint8_t> tile = decode_tiff_tile(file, level, idx, tileBytes, littleEndian);
         const size_t pixelsPerTile = tile.size() / 2u;
         const size_t step = std::max<size_t>(1, pixelsPerTile / kMaxSamplesPerTile);
         for (size_t p = 0; p < pixelsPerTile; p += step) {

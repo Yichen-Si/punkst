@@ -24,6 +24,7 @@
 #include "utils_sys.hpp"
 #include "threads.hpp"
 #include "tile_memory.hpp"
+#include "topic_support.hpp"
 #include <tbb/task_arena.h>
 #include <tbb/task_group.h>
 
@@ -55,6 +56,10 @@ struct Minibatch {
     RowMajorMatrixXf gamma; // (n x K); ~P(k|j)
     RowMajorMatrixXf phi;   // (N x K); ~P(k|i)
     RowMajorMatrixXf theta; // (n x K), em-nmf specific
+    std::vector<TopicSupport> topicSupports;
+    const TopicSupport* support(int i) const {
+        return topicSupports.empty() ? nullptr : &topicSupports[i];
+    }
     double ll = 0.0;
 
     void clearDataSgl() {

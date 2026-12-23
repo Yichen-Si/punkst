@@ -1,6 +1,6 @@
 #include "pmtiles_utils.hpp"
 
-#include "image_utils.hpp"
+#include "geometry_utils.hpp"
 #include "PMTiles/pmtiles.hpp"
 #include "utils.h"
 #include "utils_sys.hpp"
@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr int kRasterTileSize = 256;
+using pm_raster::kRasterTileSize;
 
 std::string maybe_decompress_pmtiles_blob(const std::string& data, uint8_t compression) {
     switch (compression) {
@@ -54,7 +54,7 @@ uint32_t clamp_tile_coord(int64_t value, int32_t z) {
     return static_cast<uint32_t>(std::clamp(value, int64_t{0}, limit));
 }
 
-Rgb8 sample_nearest(const Image2D<Rgb8>& src, double x, double y, const pm_raster::RasterBounds& bounds) {
+Rgba8 sample_nearest(const Image2D<Rgba8>& src, double x, double y, const pm_raster::RasterBounds& bounds) {
     const double sx = (x - bounds.xmin) / (bounds.xmax - bounds.xmin) * static_cast<double>(src.width() - 1);
     const double sy = (y - bounds.ymin) / (bounds.ymax - bounds.ymin) * static_cast<double>(src.height() - 1);
     int32_t ix = static_cast<int32_t>(std::llround(sx));
@@ -232,6 +232,13 @@ void pm_raster::write_png_raster_pmtiles_archive_from_blob(const std::string& ou
         error("%s: no raster tiles generated for %s", __func__, outFile.c_str());
     }
 
+    minZoom = maxZoom;
+    maxZoom = 0;
+    for (const auto& tile : tiles) {
+        minZoom = std::min(minZoom, static_cast<int32_t>(tile.z));
+        maxZoom = std::max(maxZoom, static_cast<int32_t>(tile.z));
+    }
+
     double minLon = 0.0, minLat = 0.0, maxLon = 0.0, maxLat = 0.0;
     pm_core::epsg3857_to_wgs84(bounds.xmin, bounds.ymin, minLon, minLat);
     pm_core::epsg3857_to_wgs84(bounds.xmax, bounds.ymax, maxLon, maxLat);
@@ -259,104 +266,127 @@ void pm_raster::write_png_raster_pmtiles_archive_from_blob(const std::string& ou
     options.centerLonE7 = lonlat_e7((minLon + maxLon) * 0.5);
     options.centerLatE7 = lonlat_e7((minLat + maxLat) * 0.5);
     options.metadata = std::move(metadata);
-    pm_core::write_pmtiles_archive_from_blob_file(outFile, tempBlobFile, std::move(tiles), options);
+    const std::filesystem::path target(outFile);
+    const auto parent = target.has_parent_path() ? target.parent_path() : std::filesystem::path(".");
+    ScopedTempDir publish(parent);
+    const auto staged = publish.path / target.filename();
+    pm_core::write_pmtiles_archive_from_blob_file(staged.string(), tempBlobFile, std::move(tiles), options);
+    std::filesystem::rename(staged, target);
 }
 
 namespace {
 
-Image2D<Rgba8> build_rgba_parent_tile(uint32_t parentX, uint32_t parentY,
-    const pm_raster::EncodedRasterTileMap& children,
-    uint8_t childZoom) {
-    std::map<pm_raster::RasterTileKey, Image2D<Rgba8>> decodedChildren;
-    for (uint32_t cy = 0; cy < 2; ++cy) {
-        for (uint32_t cx = 0; cx < 2; ++cx) {
-            const pm_raster::RasterTileKey childKey{
-                childZoom,
-                parentX * 2u + cx,
-                parentY * 2u + cy};
-            auto it = children.find(childKey);
-            if (it != children.end()) {
-                decodedChildren.emplace(childKey, decode_png_rgba8(it->second));
-            }
-        }
-    }
-    Image2D<Rgba8> parent(kRasterTileSize, kRasterTileSize, Rgba8{0, 0, 0, 0});
-    for (int32_t py = 0; py < kRasterTileSize; ++py) {
-        for (int32_t px = 0; px < kRasterTileSize; ++px) {
-            uint32_t sumA = 0;
-            uint32_t sumPremulR = 0;
-            uint32_t sumPremulG = 0;
-            uint32_t sumPremulB = 0;
-            for (uint32_t dy = 0; dy < 2; ++dy) {
-                for (uint32_t dx = 0; dx < 2; ++dx) {
-                    const uint64_t globalX = static_cast<uint64_t>(parentX) * 512u +
-                        static_cast<uint64_t>(px) * 2u + dx;
-                    const uint64_t globalY = static_cast<uint64_t>(parentY) * 512u +
-                        static_cast<uint64_t>(py) * 2u + dy;
-                    const pm_raster::RasterTileKey childKey{
-                        childZoom,
-                        static_cast<uint32_t>(globalX / kRasterTileSize),
-                        static_cast<uint32_t>(globalY / kRasterTileSize)};
-                    auto it = decodedChildren.find(childKey);
-                    if (it == decodedChildren.end()) {
-                        continue;
-                    }
-                    const Rgba8 c = it->second(static_cast<int>(globalY % kRasterTileSize),
-                        static_cast<int>(globalX % kRasterTileSize));
-                    sumA += c.a;
-                    sumPremulR += static_cast<uint32_t>(c.r) * c.a;
-                    sumPremulG += static_cast<uint32_t>(c.g) * c.a;
-                    sumPremulB += static_cast<uint32_t>(c.b) * c.a;
+bool reduce_rgba_quadrant(Image2D<Rgba8>& parent, const Image2D<Rgba8>& child,
+    const pm_raster::RasterTileKey& childKey, pm_raster::ParentAlpha alpha) {
+    const auto xOffset = pm_raster::parent_pixel_offset(childKey.x);
+    const auto yOffset = pm_raster::parent_pixel_offset(childKey.y);
+    bool visible = false;
+    for (int32_t y = 0; y < kRasterTileSize; y += 2) {
+        for (int32_t x = 0; x < kRasterTileSize; x += 2) {
+            uint32_t sumA = 0, sumR = 0, sumG = 0, sumB = 0;
+            uint8_t maxA = 0;
+            for (int32_t dy = 0; dy < 2; ++dy) {
+                for (int32_t dx = 0; dx < 2; ++dx) {
+                    const auto& p = child(y + dy, x + dx);
+                    sumA += p.a;
+                    sumR += p.r * p.a;
+                    sumG += p.g * p.a;
+                    sumB += p.b * p.a;
+                    maxA = std::max(maxA, p.a);
                 }
             }
-            if (sumA == 0) {
-                continue;
-            }
-            const uint8_t a = static_cast<uint8_t>((sumA + 2u) / 4u);
-            parent(py, px) = Rgba8{
-                static_cast<uint8_t>((sumPremulR + sumA / 2u) / sumA),
-                static_cast<uint8_t>((sumPremulG + sumA / 2u) / sumA),
-                static_cast<uint8_t>((sumPremulB + sumA / 2u) / sumA),
-                a};
+            if (sumA == 0) continue;
+            const uint8_t outAlpha = alpha == pm_raster::ParentAlpha::Maximum ? maxA
+                : static_cast<uint8_t>((sumA + 2) / 4);
+            parent(yOffset + y / 2, xOffset + x / 2) = Rgba8{
+                static_cast<uint8_t>((sumR + sumA / 2) / sumA),
+                static_cast<uint8_t>((sumG + sumA / 2) / sumA),
+                static_cast<uint8_t>((sumB + sumA / 2) / sumA), outAlpha};
+            visible |= outAlpha != 0;
         }
     }
-    return parent;
+    return visible;
 }
 
-bool tile_has_alpha(const Image2D<Rgba8>& tile) {
-    for (const Rgba8& p : tile.data()) {
-        if (p.a != 0) {
-            return true;
-        }
+struct TileRectangle {
+    uint32_t x0, y0, x1, y1;
+};
+
+template<class Visit>
+void visit_hilbert_tiles(const pm_raster::RasterTileKey& key, uint8_t zoom,
+    const TileRectangle& rect, const Visit& visit) {
+    const auto shift = zoom - key.z;
+    if (key.x < (rect.x0 >> shift) || key.x > (rect.x1 >> shift) ||
+        key.y < (rect.y0 >> shift) || key.y > (rect.y1 >> shift)) {
+        return;
     }
-    return false;
+    if (key.z == zoom) {
+        visit(key);
+        return;
+    }
+    const auto z = static_cast<uint8_t>(key.z + 1);
+    const auto x = key.x * 2;
+    const auto y = key.y * 2;
+    using Key = pm_raster::RasterTileKey;
+    std::array<Key, 4> children{{{z, x, y}, {z, x + 1, y}, {z, x, y + 1}, {z, x + 1, y + 1}}};
+    std::array<std::pair<uint64_t, size_t>, 4> order;
+    for (size_t i = 0; i < children.size(); ++i) {
+        order[i] = {hilbert_index_2d(children[i].x, children[i].y, z), i};
+    }
+    std::sort(order.begin(), order.end());
+    for (const auto& item : order) visit_hilbert_tiles(children[item.second], zoom, rect, visit);
 }
 
 } // namespace
 
-pm_raster::EncodedRasterTileMap pm_raster::write_rgba_png_parent_zoom(uint8_t parentZoom,
-    const EncodedRasterTileMap& children,
-    std::ofstream& blob,
-    const std::string& tempBlobFile,
-    uint64_t& dataOffset,
-    std::vector<pm_core::StoredTilePayloadRef>& tiles) {
-    std::set<std::pair<uint32_t, uint32_t>> parents;
-    for (const auto& kv : children) {
-        parents.insert({kv.first.x / 2u, kv.first.y / 2u});
-    }
-    EncodedRasterTileMap out;
-    for (const auto& parentKey : parents) {
-        Image2D<Rgba8> tile = build_rgba_parent_tile(parentKey.first, parentKey.second, children,
-            static_cast<uint8_t>(parentZoom + 1u));
-        if (!tile_has_alpha(tile)) {
-            continue;
+pm_raster::RgbaPyramidWriter::RgbaPyramidWriter(int32_t minZoom, int32_t maxZoom, ParentAlpha alpha,
+    std::ofstream& blob, std::string blobPath, std::vector<pm_core::StoredTilePayloadRef>& tiles)
+    : minZoom_(minZoom), maxZoom_(maxZoom), alpha_(alpha), blob_(blob), blobPath_(std::move(blobPath)),
+      tiles_(tiles), parents_(maxZoom - minZoom) {}
+
+void pm_raster::RgbaPyramidWriter::append(const RasterTileKey& key, const Image2D<Rgba8>& tile) {
+    append_encoded(key, tile, encode_png_rgba8(tile));
+}
+
+void pm_raster::RgbaPyramidWriter::append_encoded(const RasterTileKey& key,
+    const Image2D<Rgba8>& tile, const std::string& png) {
+    if (key.z != maxZoom_) error("Unexpected finest RGBA pyramid zoom %u", key.z);
+    const auto order = hilbert_index_2d(key.x, key.y, key.z);
+    if (lastOrder_ && order <= *lastOrder_) error("RGBA pyramid input must be in Hilbert order");
+    lastOrder_ = order;
+    emit(key, tile, png);
+}
+
+void pm_raster::RgbaPyramidWriter::emit(const RasterTileKey& key, const Image2D<Rgba8>& tile,
+    const std::string& png) {
+    append_png_tile_to_blob(blob_, blobPath_, png, dataOffset_, key, tiles_);
+    if (key.z == minZoom_) return;
+
+    // Every ancestor's finest descendants are contiguous in Hilbert order.
+    const auto parentKey = parent_tile_key(key);
+    auto& parent = parents_[parentKey.z - minZoom_];
+    if (!(parent.key == parentKey)) {
+        flush(parent);
+        parent.key = parentKey;
+        constexpr Rgba8 transparent{0, 0, 0, 0};
+        if (parent.pixels.empty()) {
+            parent.pixels = Image2D<Rgba8>(kRasterTileSize, kRasterTileSize, transparent);
+        } else {
+            std::fill(parent.pixels.data().begin(), parent.pixels.data().end(), transparent);
         }
-        RasterTileKey key{parentZoom, parentKey.first, parentKey.second};
-        std::string encoded = encode_png_rgba8(tile);
-        append_png_tile_to_blob(blob, tempBlobFile, encoded, dataOffset, key, tiles);
-        out.emplace(key, std::move(encoded));
     }
-    return out;
+    parent.visible |= reduce_rgba_quadrant(parent.pixels, tile, key, alpha_);
+}
+
+void pm_raster::RgbaPyramidWriter::flush(Parent& parent) {
+    if (parent.visible) emit(*parent.key, parent.pixels, encode_png_rgba8(parent.pixels));
+    parent.key.reset();
+    parent.visible = false;
+}
+
+void pm_raster::RgbaPyramidWriter::finish() {
+    for (auto it = parents_.rbegin(); it != parents_.rend(); ++it) flush(*it);
+    parents_.clear();
 }
 
 pm_core::LoadedPmtilesArchive pm_core::load_pmtiles_archive(const std::string& inFile) {
@@ -884,63 +914,54 @@ void pm_vector::write_single_layer_vector_pmtiles_archive_from_blob(const std::s
 
 void pm_raster::write_png_raster_pmtiles_archive(const std::string& pngFile,
     const std::string& outFile,
-    const std::string& tempBlobFile,
+    const std::string& blobLocation,
     const RasterBounds& bounds,
     int32_t minZoom,
     int32_t maxZoom) {
     validate_raster_archive_options(bounds, minZoom, maxZoom, __func__);
 
-    Image2D<Rgb8> src = load_png_rgb8(pngFile);
-    std::filesystem::path blobPath(tempBlobFile);
-    if (blobPath.has_parent_path()) {
-        std::filesystem::create_directories(blobPath.parent_path());
-    }
+    Image2D<Rgba8> src = load_png_rgba8(pngFile);
+    std::filesystem::path blobParent = std::filesystem::path(blobLocation).parent_path();
+    if (blobParent.empty()) blobParent = ".";
+    std::filesystem::create_directories(blobParent);
+    ScopedTempDir scratch(blobParent);
+    const auto blobPath = scratch.path / "tiles.blob";
+    const auto tempBlobFile = blobPath.string();
     std::ofstream blob(blobPath, std::ios::binary | std::ios::trunc);
     if (!blob.is_open()) {
         error("%s: cannot open temporary PMTiles blob %s", __func__, tempBlobFile.c_str());
     }
 
     std::vector<pm_core::StoredTilePayloadRef> tiles;
-    uint64_t dataOffset = 0;
-    for (int32_t z = minZoom; z <= maxZoom; ++z) {
-        int64_t txA = 0, tyA = 0, txB = 0, tyB = 0;
-        double lx = 0.0, ly = 0.0;
-        pm_core::epsg3857_to_tilecoord(bounds.xmin, bounds.ymax, static_cast<uint8_t>(z), txA, tyA, lx, ly);
-        pm_core::epsg3857_to_tilecoord(bounds.xmax, bounds.ymin, static_cast<uint8_t>(z), txB, tyB, lx, ly);
-        uint32_t tx0 = clamp_tile_coord(std::min(txA, txB), z);
-        uint32_t tx1 = clamp_tile_coord(std::max(txA, txB), z);
-        uint32_t ty0 = clamp_tile_coord(std::min(tyA, tyB), z);
-        uint32_t ty1 = clamp_tile_coord(std::max(tyA, tyB), z);
-
-        for (uint32_t ty = ty0; ty <= ty1; ++ty) {
-            for (uint32_t tx = tx0; tx <= tx1; ++tx) {
-                Image2D<Rgb8> tile(kRasterTileSize, kRasterTileSize, Rgb8{0, 0, 0});
-                bool nonEmpty = false;
-                for (int32_t py = 0; py < kRasterTileSize; ++py) {
-                    for (int32_t px = 0; px < kRasterTileSize; ++px) {
-                        double mx = 0.0;
-                        double my = 0.0;
-                        pm_core::tilecoord_to_epsg3857(tx, ty, px + 0.5, py + 0.5,
-                            static_cast<uint8_t>(z), mx, my);
-                        if (mx < bounds.xmin || mx > bounds.xmax || my < bounds.ymin || my > bounds.ymax) {
-                            continue;
-                        }
-                        tile(py, px) = sample_nearest(src, mx, my, bounds);
-                        nonEmpty = true;
-                    }
-                }
-                if (!nonEmpty) {
+    RgbaPyramidWriter pyramid(minZoom, maxZoom, ParentAlpha::Maximum, blob, tempBlobFile, tiles);
+    const auto z = static_cast<uint8_t>(maxZoom);
+    int64_t txA = 0, tyA = 0, txB = 0, tyB = 0;
+    double lx = 0.0, ly = 0.0;
+    pm_core::epsg3857_to_tilecoord(bounds.xmin, bounds.ymax, z, txA, tyA, lx, ly);
+    pm_core::epsg3857_to_tilecoord(bounds.xmax, bounds.ymin, z, txB, tyB, lx, ly);
+    const TileRectangle rect{
+        clamp_tile_coord(std::min(txA, txB), z), clamp_tile_coord(std::min(tyA, tyB), z),
+        clamp_tile_coord(std::max(txA, txB), z), clamp_tile_coord(std::max(tyA, tyB), z)};
+    visit_hilbert_tiles(RasterTileKey{}, z, rect, [&](const RasterTileKey& key) {
+        Image2D<Rgba8> tile(kRasterTileSize, kRasterTileSize, Rgba8{0, 0, 0, 0});
+        bool nonEmpty = false;
+        for (int32_t py = 0; py < kRasterTileSize; ++py) {
+            for (int32_t px = 0; px < kRasterTileSize; ++px) {
+                double mx = 0.0;
+                double my = 0.0;
+                pm_core::tilecoord_to_epsg3857(key.x, key.y, px + 0.5, py + 0.5, z, mx, my);
+                if (mx < bounds.xmin || mx > bounds.xmax || my < bounds.ymin || my > bounds.ymax) {
                     continue;
                 }
-                const std::string encoded = encode_png_rgb8(tile);
-                append_png_tile_to_blob(blob, tempBlobFile, encoded, dataOffset,
-                    RasterTileKey{static_cast<uint8_t>(z), tx, ty}, tiles);
+                tile(py, px) = sample_nearest(src, mx, my, bounds);
+                nonEmpty |= tile(py, px).a != 0;
             }
         }
-    }
+        if (nonEmpty) pyramid.append(key, tile);
+    });
+    pyramid.finish();
     blob.close();
+    if (!blob) error("%s: cannot close %s", __func__, tempBlobFile.c_str());
     write_png_raster_pmtiles_archive_from_blob(
         outFile, tempBlobFile, std::move(tiles), bounds, minZoom, maxZoom);
-    std::error_code ec;
-    std::filesystem::remove(blobPath, ec);
 }

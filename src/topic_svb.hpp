@@ -376,12 +376,17 @@ public:
         return order;
     }
     void set_renumber_topics(bool enabled) { renumberTopics = enabled; }
+    void getTopicAbundance(std::vector<double>& weights) override {
+        get_topic_abundance(weights);
+    }
     void get_topic_abundance(std::vector<double>& topic_weights) {
         if (!initialized || !lda) {
             error("%s: LDA4Hex is not initialized", __FUNCTION__);
         }
         lda->get_topic_abundance(topic_weights);
     }
+    void set_adaptive_kernel(bool enabled) { lda->set_adaptive_kernel(enabled); }
+    void set_global_update_original(bool enabled) { lda->set_global_update_original(enabled); }
     void set_reproducible_init(bool enabled = true) {
         if (!initialized || !lda) {
             error("%s: LDA4Hex is not initialized", __FUNCTION__);
