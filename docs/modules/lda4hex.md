@@ -200,6 +200,11 @@ Sort learned topics by abundance before writing the model. With
 `--model-prior`, each name moves with its topic, including names written as
 integers. Fresh fits number topics `0..K-1` in the sorted order.
 
+`--renumber`
+With `--model-prior`, assign new names `0..K-1` in output order when topics
+are pruned or sorted. If all topics are retained and sorting is disabled,
+the prior names stay in place.
+
 ### Prune topics
 
 `--adaptive-topics`
@@ -234,9 +239,11 @@ metadata. This is the recommended input to `lda-transform`.
 Written for 10X fitting when `--features` is not supplied.
 
 `{prefix}.topic_usage.tsv`
-Pre-pruning mean foreground weights and retention decisions. Written when
-`--adaptive-topics` is used. `Topic` records the name before pruning.
-For fresh fits, the final model assigns numbers in the output order.
+Written for `--adaptive-topics` and whenever a prior topic is renamed.
+`Topic` contains the original name. `OutputTopic` matches the final model
+column name after pruning and sorting. It is empty for dropped topics
+(`Retained` is `0`). `MeanForegroundWeight` contains the pre-pruning
+estimate when `--adaptive-topics` is enabled and is empty otherwise.
 
 Transform outputs are:
 

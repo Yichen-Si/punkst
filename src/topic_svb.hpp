@@ -367,8 +367,15 @@ public:
         return lda ? lda->get_n_topics() : 0;
     }
     void sortTopicsByWeight() override {
-        if (lda) updateTopicNames(lda->sort_topics());
+        sortTopicsByWeightWithOrder();
     }
+    std::vector<int32_t> sortTopicsByWeightWithOrder() {
+        if (!lda) return {};
+        auto order = lda->sort_topics();
+        updateTopicNames(order);
+        return order;
+    }
+    void set_renumber_topics(bool enabled) { renumberTopics = enabled; }
     void get_topic_abundance(std::vector<double>& topic_weights) {
         if (!initialized || !lda) {
             error("%s: LDA4Hex is not initialized", __FUNCTION__);
@@ -510,11 +517,13 @@ protected:
     int32_t K_;
     std::vector<std::string> topicNames;
     bool hasModelTopicNames = false;
+    bool renumberTopics = false;
     std::unique_ptr<LatentDirichletAllocation> lda;
 
     // Each index identifies the old position of a topic in the new model.
     void updateTopicNames(const std::vector<int32_t>& order) {
-        if (!hasModelTopicNames) {
+        if (!hasModelTopicNames || renumberTopics) {
+            hasModelTopicNames = false;
             topicNames.clear();
             lda->reset_topic_names();
             return;
