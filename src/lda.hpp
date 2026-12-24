@@ -255,6 +255,8 @@ public:
     RowMajorMatrixXd transform_gamma(DocumentView docs) {
         return transform_gamma_common(docs, [](const auto& d) -> const Document& { return d; });
     }
+    void transform_svb_document(const Document& doc, uint64_t unitIndex,
+        VectorXd& counts, VectorXd& expLogTheta, const VectorXd* composition = nullptr);
 
     // SVB only
     // Compute the score (variational bound) for the given documents
@@ -328,7 +330,12 @@ private:
                 case InferenceType::SVB: {
                     VectorXd gamma_d, exp_Elog_theta_d;
                     (void)svb_fit_one_document(gamma_d, exp_Elog_theta_d, doc, stream, true, betaSums.get());
-                    gamma_d /= gamma_d.sum();
+                    const double total = gamma_d.sum();
+                    if (total == 0.0) {
+                        gamma_d.setConstant(1.0 / n_topics_);
+                    } else {
+                        gamma_d /= total;
+                    }
                     gamma.row(d) = gamma_d.transpose();
                     break;
                 }
@@ -470,7 +477,8 @@ private:
     // doc_topic: current/prior document-topic vector (K x 1).
     // Returns the updated document-topic vectors (K x 1).
     int32_t svb_fit_one_document(VectorXd& gamma, VectorXd& exp_Elog_theta,
-        const Document &doc, uint64_t rng_stream, bool refineSupport, const FeatureBetaSums* betaSums);
+        const Document &doc, uint64_t rng_stream, bool refineSupport,
+        const FeatureBetaSums* betaSums, bool warmStart = false);
     struct SvbDnDocumentFit {
         int32_t iterations = 0;
         double background_count = 0.0;

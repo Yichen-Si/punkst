@@ -339,6 +339,16 @@ private:
     uint64_t rowIndex_ = 0;
 };
 
+namespace punkst {
+
+bool matches_dense_factor_header(const std::vector<std::string>& header,
+    const std::vector<std::string>& topics);
+
+bool parse_dense_factor_proportions(const std::vector<std::string>& fields,
+    Eigen::VectorXd& values, double maxValue);
+
+} // namespace punkst
+
 class HexReader {
 
 public:

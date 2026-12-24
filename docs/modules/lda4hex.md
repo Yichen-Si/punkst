@@ -4,6 +4,7 @@ This document describes the current behavior of:
 
 - `punkst topic-model`
 - `punkst lda-transform`
+- `punkst lda-prob-dot`
 
 Dense `{prefix}.results.tsv` output can be clustered directly with
 [`punkst leiden`](leiden.md).
@@ -398,6 +399,7 @@ top-k factor-output options are not allowed.
 
 `{prefix}.results.tsv`
 Per-unit topic proportions, or top-k topic indices/probabilities when `--topk-only` is used.
+Standard LDA writes a uniform composition for units with zero assigned topic counts.
 
 `{prefix}.pseudobulk.tsv`
 Contains model-overlapping features by default, or all retained input features with `--pseudobulk-all-features`. Feature weights are never applied directly to pseudobulk counts.
@@ -478,3 +480,48 @@ Background profile and aggregate fitted background fraction. Written when
 `{prefix}.topic_specificity.tsv`
 Foreground topic probabilities and per-gene KL contributions relative to the
 background profile. Written when `--fit-background` is used. -->
+
+## `lda-prob-dot`
+
+Compare two or more standard LDA models on the same count data.
+
+```bash
+punkst lda-prob-dot --in-state fit1.state.tsv fit2.state.tsv \
+  [--in-transform-results fit1.results.tsv fit2.results.tsv] \
+  --in-data units.tsv --in-meta units.json --out-prefix comparison
+```
+
+Supply all models with `--in-state` or all legacy matrices with `--in-model`.
+Optional `--alpha` takes one positive prior per model in command-line order.
+The default is the stored prior for a state or `1/K` for a legacy model with
+`K` topics.
+
+Use the same input formats and feature filters as [`lda-transform`](#lda-transform).
+For 10X data sorted by barcode, use `--sorted-by-barcode` to avoid loading
+all counts into memory (if your mtx file is sorted by barcode).
+
+- `--min-shared-features` defaults to 10 retained features per pair of models. If any
+  pair falls below the threshold, the command writes no matrices. Fewer
+  than two shared features in any pair is an error.
+- `--min-count` defaults to 1. A positive threshold requires the unit's raw
+  count total to meet that threshold in each model's retained features.
+
+The command writes one `{prefix}.{a}v{b}.cross.tsv` matrix per model pair.
+`a` and `b` are zero-based positions in the model list. Rows are topics from
+model `a` and columns are topics from model `b`. Entries show how the two
+models assign shared-feature counts across topic pairs. The matrix sums to
+the raw count scored for that pair.
+
+### Reuse previous transforms
+
+Pass one file per model with `--in-transform-results fit1.results.tsv fit2.results.tsv`,
+in model order. Use dense standard-LDA results from the corresponding models
+on the same count data, with all topics in model order. Plain TSV and gzip are
+accepted. Rows can be shuffled, and missing rows are fitted from scratch.
+
+For custom input, set `--unit-id-col NAME` using the count metadata. The
+result column defaults to that name for custom input and to `barcode` for
+10X. Use `--result-id-cols` with one name per model to override these defaults.
+For 10X, match the earlier transform's `--keep-barcodes` setting and dataset
+IDs. IDs are matched exactly. Duplicate IDs and result IDs absent from the
+count input are errors.

@@ -355,6 +355,7 @@ set(SOURCE_FILES
     script/multires_scene_projections.cpp
     script/fit_hdp.cpp
     script/transform_lda.cpp
+    script/lda_prob_dot.cpp
     script/factor_evaluation.cpp
     script/reference_screen.cpp
     script/factor_eval_naive.cpp

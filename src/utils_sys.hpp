@@ -162,6 +162,37 @@ void merge_file_runs(std::vector<std::filesystem::path>& runs, Merge merge) {
     }
 }
 
+// Compact completed runs in groups of 16 and merge older runs first.
+class SortedRunLevels {
+public:
+    template<class Merge>
+    void append(std::filesystem::path path, const Merge& merge) {
+        for (size_t level = 0;; ++level) {
+            if (level == levels_.size()) levels_.emplace_back();
+            auto& runs = levels_[level];
+            runs.push_back(std::move(path));
+            if (runs.size() < 16) break;
+            path = merge(runs, 0, runs.size());
+            for (const auto& run : runs) std::filesystem::remove(run);
+            runs.clear();
+        }
+    }
+
+    template<class Merge, class WriteEmpty>
+    std::filesystem::path finish(const Merge& merge, const WriteEmpty& writeEmpty) {
+        std::vector<std::filesystem::path> runs;
+        for (auto it = levels_.rbegin(); it != levels_.rend(); ++it) {
+            for (auto& path : *it) runs.push_back(std::move(path));
+        }
+        if (runs.empty()) return writeEmpty();
+        merge_file_runs(runs, [&](size_t begin, size_t end) { return merge(runs, begin, end); });
+        return std::move(runs.front());
+    }
+
+private:
+    std::vector<std::vector<std::filesystem::path>> levels_;
+};
+
 // External sort for fixed-size records. Compact full levels as they are
 // written so the run list stays small even when the buffer holds few records.
 template<class Record, class Compare>
@@ -180,18 +211,14 @@ public:
 
     std::filesystem::path finish() {
         flush();
-        std::vector<std::filesystem::path> runs;
-        for (auto it = levels_.rbegin(); it != levels_.rend(); ++it) {
-            for (auto& path : *it) runs.push_back(std::move(path));
-        }
-        if (runs.empty()) {
-            const auto path = newPath();
-            std::ofstream out(path, std::ios::binary);
-            close(out, path);
-            return path;
-        }
-        merge_file_runs(runs, [&](size_t begin, size_t end) { return merge(runs, begin, end); });
-        return std::move(runs.front());
+        return runs_.finish(
+            [this](const auto& runs, size_t begin, size_t end) { return merge(runs, begin, end); },
+            [this] {
+                const auto path = newPath();
+                std::ofstream out(path, std::ios::binary);
+                close(out, path);
+                return path;
+            });
     }
 
 private:
@@ -233,22 +260,15 @@ private:
         out.write(reinterpret_cast<const char*>(rows_.data()), rows_.size() * sizeof(Record));
         close(out, path);
         rows_.clear();
-        for (size_t level = 0;; ++level) {
-            if (level == levels_.size()) levels_.emplace_back();
-            auto& runs = levels_[level];
-            runs.push_back(std::move(path));
-            if (runs.size() < 16) break;
-            path = merge(runs, 0, runs.size());
-            for (const auto& run : runs) std::filesystem::remove(run);
-            runs.clear();
-        }
+        runs_.append(std::move(path),
+            [this](const auto& runs, size_t begin, size_t end) { return merge(runs, begin, end); });
     }
 
     std::filesystem::path prefix_;
     size_t capacity_, next_ = 0;
     Compare less_;
     std::vector<Record> rows_;
-    std::vector<std::vector<std::filesystem::path>> levels_;
+    SortedRunLevels runs_;
 };
 
 // compute block boundaries for processing a plain text file in parallel

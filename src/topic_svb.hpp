@@ -492,6 +492,10 @@ public:
     RowMajorMatrixXd do_transform_gamma(DocumentView batch) {
         return lda->transform_gamma(batch);
     }
+    void transform_svb_document(const Document& doc, uint64_t unitIndex,
+        VectorXd& counts, VectorXd& expLogTheta, const VectorXd* composition = nullptr) {
+        lda->transform_svb_document(doc, unitIndex, counts, expLogTheta, composition);
+    }
     double get_doc_topic_prior() const {
         if (!initialized || !lda) {
             error("%s: LDA4Hex is not initialized", __FUNCTION__);
@@ -656,7 +660,8 @@ protected:
 
         notice("Read model matrix: %d topics x %d features from %s", K_, nFeatures, modelFile.c_str());
     }
-    void readModelFeatureNamesFromTsv(const std::string& modelFile, std::vector<std::string>& _featureNames) {
+public:
+    static void readModelFeatureNamesFromTsv(const std::string& modelFile, std::vector<std::string>& _featureNames) {
         std::ifstream modelIn(modelFile, std::ios::in);
         if (!modelIn) {
             error("Failed to open model file: %s", modelFile.c_str());

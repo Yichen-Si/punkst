@@ -225,8 +225,34 @@ bool UnitFactorResultReader::next(UnitFactorResultRow& row) {
     return false;
 }
 
+bool punkst::matches_dense_factor_header(const std::vector<std::string>& header,
+    const std::vector<std::string>& topics) {
+    return !topics.empty() && header.size() > topics.size()
+        && std::equal(topics.rbegin(), topics.rend(), header.rbegin());
+}
+
+bool punkst::parse_dense_factor_proportions(const std::vector<std::string>& fields,
+    Eigen::VectorXd& values, double maxValue) {
+    const size_t topics = values.size();
+    if (fields.size() <= topics) return false;
+    const size_t start = fields.size() - topics;
+    double total = 0.0;
+    for (size_t k = 0; k < topics; ++k) {
+        double value;
+        if (!str2double(fields[start + k], value) || !std::isfinite(value)
+                || value < 0.0 || value > maxValue) {
+            return false;
+        }
+        values[k] = value;
+        total += value;
+    }
+    if (!(total > 0.0) || !std::isfinite(total)) return false;
+    values /= total;
+    return true;
+}
+
 int32_t HexReader::parseLine(Document& doc, std::string &info, const std::string &line, int32_t modal, bool add2sums) {
-    assert(modal < nModal && "Modal out of range");
+    if (modal < 0 || modal >= nModal) return -1;
     std::vector<int32_t> nfeatures(nModal, 0);
     std::vector<uint32_t> counts(nModal, 0);
     std::vector<std::string> token;
@@ -241,52 +267,45 @@ int32_t HexReader::parseLine(Document& doc, std::string &info, const std::string
             info += "\t";
         }
     }
-    uint32_t i = offset_data;
-    for (int j = 0; j < nModal; j++) {
-        if(!str2int32(token[i], nfeatures[j])) {
-            return -1;
-        }
-        if(!str2uint32(token[i + 1], counts[j])) {
+    size_t i = offset_data;
+    for (int j = 0; j < nModal; ++j) {
+        if (!str2int32(token[i], nfeatures[j]) || nfeatures[j] < 0
+                || !str2uint32(token[i + 1], counts[j])) {
             return -1;
         }
         i += 2;
     }
-    for (int l = 0; l < modal; ++l) { // skip
-        i += nfeatures[l] * 2;
+    size_t payloadEnd = i;
+    size_t selectedStart = i;
+    for (int j = 0; j < nModal; ++j) {
+        if (j == modal) selectedStart = payloadEnd;
+        const size_t entries = nfeatures[j];
+        if (entries > ntokens - payloadEnd) return -1;
+        payloadEnd += entries;
     }
+
     doc.ids.clear();
     doc.cnts.clear();
-    doc.ct_tot = -1;
-    doc.raw_ct_tot = -1;
     doc.counts_weighted = false;
-    doc.counts_weighted = false;
-    if (remap) {
-        doc.ids.reserve(nfeatures[modal]);
-        doc.cnts.reserve(nfeatures[modal]);
-        for (int j = 0; j < nfeatures[modal]; ++j) {
-            std::vector<std::string> pair;
-            split(pair, " ", token[i]);
-            uint32_t u;
-            double v;
-            if (!str2uint32(pair[0], u)) {return -1;}
-            if (!str2double(pair[1], v)) {return -1;}
-            auto it = idx_remap.find(u);
-            if (it != idx_remap.end()) {
-                doc.ids.push_back(it->second);
-                doc.cnts.push_back(v);
-            }
-            i += 1;
+    doc.ids.reserve(nfeatures[modal]);
+    doc.cnts.reserve(nfeatures[modal]);
+    std::vector<std::string> pair;
+    for (i = selectedStart; i < selectedStart + nfeatures[modal]; ++i) {
+        split(pair, " ", token[i], UINT_MAX, true, true, true);
+        uint32_t feature;
+        double count;
+        if (pair.size() != 2 || !str2uint32(pair[0], feature)
+                || !str2double(pair[1], count) || !std::isfinite(count) || count < 0) {
+            return -1;
         }
-    } else {
-        doc.ids.resize(nfeatures[modal]);
-        doc.cnts.resize(nfeatures[modal]);
-        for (int j = 0; j < nfeatures[modal]; ++j) {
-            std::vector<std::string> pair;
-            split(pair, " ", token[i]);
-            if (!str2uint32(pair[0], doc.ids[j])) {return -1;}
-            if (!str2double(pair[1], doc.cnts[j])) {return -1;}
-            i += 1;
+        if (remap) {
+            const auto it = idx_remap.find(feature);
+            if (it == idx_remap.end()) continue;
+            feature = it->second;
         }
+        if (weightFeatures && feature >= weights.size()) return -1;
+        doc.ids.push_back(feature);
+        doc.cnts.push_back(count);
     }
     doc.raw_ct_tot = std::accumulate(doc.cnts.begin(), doc.cnts.end(), 0.0);
     doc.ct_tot = doc.raw_ct_tot;
