@@ -318,9 +318,30 @@ void LatentDirichletAllocation::materialize_svb() const {
     state.values.resize(0, 0);
 }
 
+void LatentDirichletAllocation::transform_svb_document(const Document& doc,
+    uint64_t unitIndex, VectorXd& counts, VectorXd& expLogTheta,
+    const VectorXd* composition) {
+    if (algo_ != InferenceType::SVB || !deterministic_rng_) {
+        error("Single-document probability transform requires reproducible standard SVB");
+    }
+    materialize_svb();
+    if (composition) {
+        const double total = std::accumulate(doc.cnts.begin(), doc.cnts.end(), 0.0);
+        if (composition->size() != n_topics_ || !std::isfinite(total) || total < 0.0) {
+            error("Invalid standard LDA warm start");
+        }
+        counts = total * *composition;
+    } else {
+        counts.resize(0);
+    }
+    const uint64_t stream = doc_stream(unitIndex,
+        0x41f2c7d3ULL ^ static_cast<uint64_t>(update_count_), 0);
+    svb_fit_one_document(counts, expLogTheta, doc, stream, true, nullptr, composition != nullptr);
+}
+
 int32_t LatentDirichletAllocation::svb_fit_one_document(
     VectorXd& gamma, VectorXd& exp_Elog_theta, const Document &doc, uint64_t rng_stream, bool refineSupport,
-    const FeatureBetaSums* betaSums) {
+    const FeatureBetaSums* betaSums, bool warmStart) {
     int n_ids = doc.ids.size();
     if (gamma.size() != n_topics_) {
         gamma.resize(n_topics_);
@@ -346,7 +367,7 @@ int32_t LatentDirichletAllocation::svb_fit_one_document(
         return 0;
     }
 
-    exp_Elog_theta = dirichlet_expectation_1d(gamma, 0); // K x 1
+    exp_Elog_theta = dirichlet_expectation_1d(gamma, warmStart ? alpha_ : 0); // K x 1
     // Build a submatrix for the nonzero word indices in the document.
     MatrixXd exp_Elog_beta_local(n_topics_, n_ids);
     for (int j = 0; j < n_ids; j++) {

@@ -19,6 +19,7 @@ int32_t cmdMultiresScenes(int argc, char** argv);
 int32_t cmdMultiresSceneProjections(int argc, char** argv);
 int32_t cmdHDPSVI(int argc, char** argv);
 int32_t cmdLDATransform(int argc, char** argv);
+int32_t cmdLDAProbDot(int argc, char** argv);
 int32_t cmdLDAFactorEval(int argc, char** argv);
 int32_t cmdLDAFactorEvalNaive(int argc, char** argv);
 int32_t cmdReferenceScreen(int argc, char** argv);
@@ -77,6 +78,7 @@ int32_t main(int32_t argc, char** argv) {
         .add_command("multires-scene-projections", "Build supervised and quartimax-rotated PCA views for every scene", cmdMultiresSceneProjections)
         .add_command("fit-hdp", "Train HDP model", cmdHDPSVI)
         .add_command("lda-transform", "Transform data using fitted LDA model", cmdLDATransform)
+        .add_command("lda-prob-dot", "Compute pairwise LDA word-topic probability products", cmdLDAProbDot)
         .add_command("lda-factor-eval", "Evaluate leave-one-out LDA factor contribution", cmdLDAFactorEval)
         .add_command("lda-factor-eval-naive", "Evaluate leave-one-out LDA factor contribution using theta thresholds", cmdLDAFactorEvalNaive)
         .add_command("reference-screen", "Screen reference profiles against fitted LDA factors", cmdReferenceScreen)

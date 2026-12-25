@@ -1,8 +1,8 @@
 #pragma once
 
-#include "utils.h"
+#include "dataunits.hpp"
 
-#include <cmath>
+#include <limits>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -37,12 +37,9 @@ public:
         }
         header_size_ = header.size();
         factor_start_ = header.size() - expected_topics.size();
-        for (size_t topic = 0; topic < expected_topics.size(); ++topic) {
-            if (header[factor_start_ + topic] != expected_topics[topic]) {
-                throw std::runtime_error(
-                    "Factor result topics do not exactly match the model: "
-                    + path_);
-            }
+        if (!matches_dense_factor_header(header, expected_topics)) {
+            throw std::runtime_error(
+                "Factor result topics do not exactly match the model: " + path_);
         }
         topics_ = expected_topics.size();
     }
@@ -76,24 +73,12 @@ public:
                 + "', found '" + key + "'");
         }
         Eigen::VectorXd composition(static_cast<Eigen::Index>(topics_));
-        double total = 0.0;
-        for (size_t topic = 0; topic < topics_; ++topic) {
-            double value = 0.0;
-            if (!str2double(fields[factor_start_ + topic], value)
-                    || !(value >= 0.0) || !std::isfinite(value)) {
-                throw std::runtime_error(
-                    "Invalid factor value at line "
-                    + std::to_string(line_number_));
-            }
-            composition(static_cast<Eigen::Index>(topic)) = value;
-            total += value;
-        }
-        if (!(total > 0.0) || !std::isfinite(total)) {
+        if (!parse_dense_factor_proportions(fields, composition,
+                std::numeric_limits<double>::infinity())) {
             throw std::runtime_error(
-                "Factor result row has no positive mass at line "
+                "Invalid factor values or no positive mass at line "
                 + std::to_string(line_number_));
         }
-        composition /= total;
         ++rows_;
         return composition;
     }

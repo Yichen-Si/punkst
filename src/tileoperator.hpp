@@ -176,6 +176,10 @@ public:
     void openDataStream();
     void resetReader();
 
+    bool readBinaryRasterRecord(std::istream& input, PixTopProbs<float>& record) const {
+        return readBinaryRecord2D(input, record, false);
+    }
+
     /* Streaming */
     // Return -1 for EOF, 0 for parse error, 1 for success
     // w/ dimension (2<->3) conversion & w/o coord scaling

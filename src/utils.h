@@ -46,13 +46,14 @@ using GzHandle = std::unique_ptr<gzFile_s, GzCloser>;
 
 class TextLineReader {
 public:
-    explicit TextLineReader(const std::string& path);
+    explicit TextLineReader(const std::string& path, bool strictGzip = false);
     bool getline(std::string& out);
 
 private:
     bool gz_ = false;
     std::ifstream stream_;
     GzHandle gzStream_ = nullptr;
+    std::string strictGzipPath_;
 };
 
 // String manipulation functions

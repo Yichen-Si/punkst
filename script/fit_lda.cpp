@@ -12,6 +12,36 @@ int32_t cmdLDATransform(int argc, char** argv);
 
 namespace {
 
+void writeTopicUsage(const std::string& path,
+        const std::vector<std::string>& initialNames,
+        const std::vector<double>& usage,
+        const std::vector<int32_t>& outputToInitial,
+        const std::vector<std::string>& outputNames) {
+    std::vector<int32_t> initialToOutput(initialNames.size(), -1);
+    bool renamed = false;
+    for (int32_t output = 0; output < static_cast<int32_t>(outputNames.size()); ++output) {
+        const int32_t initial = outputToInitial[output];
+        initialToOutput[initial] = output;
+        renamed |= initialNames[initial] != outputNames[output];
+    }
+    if (usage.empty() && !renamed) return;
+
+    std::ofstream out(path);
+    if (!out) error("Cannot write topic usage file: %s", path.c_str());
+    out << "Topic\tMeanForegroundWeight\tRetained\tOutputTopic\n"
+        << std::scientific << std::setprecision(8);
+    for (size_t initial = 0; initial < initialNames.size(); ++initial) {
+        const int32_t output = initialToOutput[initial];
+        out << initialNames[initial] << '\t';
+        if (!usage.empty()) out << usage[initial];
+        out << '\t' << (output >= 0 ? 1 : 0) << '\t';
+        if (output >= 0) out << outputNames[output];
+        out << '\n';
+    }
+    out.close();
+    if (!out) error("Cannot finish writing topic usage file: %s", path.c_str());
+}
+
 enum class TenXFeatureMode {
     Default,
     FeatureFile,
@@ -171,6 +201,7 @@ int32_t cmdTopicModelSVI(int argc, char** argv) {
     bool unitSimilarityDiagnostics = false;
     bool pseudobulk_all_features = false;
     bool sort_topics = false;
+    bool renumber_topics = false;
     bool reproducible_init = false;
     bool adaptive_topics = false;
     double min_topic_mean = 1e-5;
@@ -201,6 +232,7 @@ int32_t cmdTopicModelSVI(int argc, char** argv) {
       .add_option("out-prefix", "Output prefix for model and results files", outPrefix, true)
       .add_option("transform", "Transform data to topic space after training", transform)
       .add_option("sort-topics", "Sort topics by weight after training", sort_topics)
+      .add_option("renumber", "Replace prior topic names with zero-based numbers after pruning or sorting", renumber_topics)
       .add_option("residuals", "Compute residual-based transform summaries in .unit_meta.tsv", computeResiduals)
       .add_option("feature-residuals", "Compute residual-based transform summaries in .unit_meta.tsv", computeResiduals)
       .add_option("feature-diagnostics-cheap", "Skip spool-dependent gain-adjusted feature residual and Pull diagnostics", cheapFeatureDiagnostics)
@@ -418,6 +450,7 @@ int32_t cmdTopicModelSVI(int argc, char** argv) {
     lda4hex->initialize_svb(nTopics, seed, nThreads, verbose,
         alpha, eta, kappa, tau0, nUnits,
         priorFile, priorScale, priorScaleRel, maxIter, mDelta);
+    lda4hex->set_renumber_topics(renumber_topics);
     lda4hex->set_adaptive_kernel(topicKernel == "adaptive" && !fitBackground);
     lda4hex->set_global_update_original(globalUpdateOriginal);
     lda4hex->set_reproducible_init(reproducible_init);
@@ -488,32 +521,21 @@ int32_t cmdTopicModelSVI(int argc, char** argv) {
             notice("Epoch %d/%d, processed %d documents", epoch + 1, nEpochs, n);
             lda4hex->printTopicAbundance();
         }
+        const bool track_topic_mapping =
+            adaptive_topics || (!priorFile.empty() && sort_topics && renumber_topics);
+        std::vector<std::string> initial_topic_names;
+        std::vector<double> initial_usage;
+        std::vector<int32_t> output_to_initial;
+        if (track_topic_mapping) {
+            initial_topic_names = lda4hex->get_topic_names();
+        }
         if (adaptive_topics) {
-            const std::vector<std::string> initial_topic_names =
-                lda4hex->get_topic_names();
-            const std::vector<double> initial_usage =
-                lda4hex->finishTopicUsageCollection();
-            const std::vector<int32_t> kept = lda4hex->pruneTopicsByUsage(
-                initial_usage, min_topic_mean);
-            std::vector<bool> retained(initial_usage.size(), false);
-            for (int32_t topic : kept) retained[topic] = true;
-            const std::string usage_path = outPrefix + ".topic_usage.tsv";
-            std::ofstream usage_output(usage_path);
-            if (!usage_output) {
-                error("Cannot write topic usage file: %s", usage_path.c_str());
-            }
-            usage_output << "Topic\tMeanForegroundWeight\tRetained\n"
-                << std::scientific << std::setprecision(8);
-            for (size_t topic = 0; topic < initial_usage.size(); ++topic) {
-                usage_output << initial_topic_names[topic] << '\t'
-                    << initial_usage[topic] << '\t'
-                    << (retained[topic] ? 1 : 0) << '\n';
-            }
-            usage_output.close();
+            initial_usage = lda4hex->finishTopicUsageCollection();
+            output_to_initial = lda4hex->pruneTopicsByUsage(initial_usage, min_topic_mean);
             notice("Adaptive topic selection retained %d/%d topics (threshold %.3g)",
                 lda4hex->getNumTopics(), static_cast<int32_t>(initial_usage.size()),
                 min_topic_mean);
-            if (kept.size() < initial_usage.size()) {
+            if (output_to_initial.size() < initial_usage.size()) {
                 for (int epoch = 0; epoch < adaptive_refit_epochs; ++epoch) {
                     int32_t n = 0;
                     if (use_10x) {
@@ -535,7 +557,11 @@ int32_t cmdTopicModelSVI(int argc, char** argv) {
             }
         }
         if (sort_topics) {
-            lda4hex->sortTopicsByWeight();
+            auto order = lda4hex->sortTopicsByWeightWithOrder();
+            if (adaptive_topics) {
+                for (int32_t& initial : order) initial = output_to_initial[initial];
+            }
+            output_to_initial = std::move(order);
         }
         if (fitBackground) {
             std::string bgFile = outPrefix + ".background.tsv";
@@ -552,6 +578,10 @@ int32_t cmdTopicModelSVI(int argc, char** argv) {
         const std::string outState = outPrefix + ".state.tsv";
         lda4hex->writeStateToFile(outState);
         notice("LDA state written to %s", outState.c_str());
+        if (track_topic_mapping) {
+            writeTopicUsage(outPrefix + ".topic_usage.tsv", initial_topic_names,
+                initial_usage, output_to_initial, lda4hex->get_topic_names());
+        }
     }
 
     if (transform) {

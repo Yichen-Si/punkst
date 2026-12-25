@@ -181,7 +181,12 @@ public:
     }
     const std::vector<std::string>& get_topic_names();
     void get_topic_abundance(std::vector<double>& weights) const;
-    void sort_topics();
+    // Sort topics by decreasing total weight. Returns the order applied:
+    // the topic now at position i was at position order[i] before the call.
+    std::vector<int32_t> sort_topics();
+    // Forget the topic names: get_topic_names() then names them 0..K-1
+    // in the current order.
+    void reset_topic_names() { topic_names_.clear(); }
 
     void set_nthreads(int nThreads);
     void set_thread_rng_stream(uint64_t stream) {
@@ -255,6 +260,8 @@ public:
     RowMajorMatrixXd transform_gamma(DocumentView docs) {
         return transform_gamma_common(docs, [](const auto& d) -> const Document& { return d; });
     }
+    void transform_svb_document(const Document& doc, uint64_t unitIndex,
+        VectorXd& counts, VectorXd& expLogTheta, const VectorXd* composition = nullptr);
 
     // SVB only
     // Compute the score (variational bound) for the given documents
@@ -329,7 +336,14 @@ private:
                 case InferenceType::SVB: {
                     VectorXd gamma_d, exp_Elog_theta_d;
                     (void)svb_fit_one_document(gamma_d, exp_Elog_theta_d, doc, stream, true, betaSums.get());
-                    if (!countsOnly) gamma_d /= gamma_d.sum();
+                    if (!countsOnly) {
+                        const double total = gamma_d.sum();
+                        if (total == 0.0) {
+                            gamma_d.setConstant(1.0 / n_topics_);
+                        } else {
+                            gamma_d /= total;
+                        }
+                    }
                     gamma.row(d) = gamma_d.transpose();
                     break;
                 }
@@ -471,7 +485,8 @@ private:
     // doc_topic: current/prior document-topic vector (K x 1).
     // Returns the updated document-topic vectors (K x 1).
     int32_t svb_fit_one_document(VectorXd& gamma, VectorXd& exp_Elog_theta,
-        const Document &doc, uint64_t rng_stream, bool refineSupport, const FeatureBetaSums* betaSums);
+        const Document &doc, uint64_t rng_stream, bool refineSupport,
+        const FeatureBetaSums* betaSums, bool warmStart = false);
     struct SvbDnDocumentFit {
         int32_t iterations = 0;
         double background_count = 0.0;

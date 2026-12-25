@@ -28,9 +28,10 @@
 
 // String manipulation functions
 
-TextLineReader::TextLineReader(const std::string& path) {
+TextLineReader::TextLineReader(const std::string& path, bool strictGzip) {
     gz_ = ends_with(path, ".gz");
     if (gz_) {
+        if (strictGzip) strictGzipPath_ = path;
         gzStream_.reset(gzopen(path.c_str(), "rb"));
         if (!gzStream_) {
             error("%s: cannot open gzipped input %s", __func__, path.c_str());
@@ -50,6 +51,13 @@ bool TextLineReader::getline(std::string& out) {
         char buffer[kChunk];
         while (true) {
             char* ret = gzgets(gzStream_.get(), buffer, kChunk);
+            if (!strictGzipPath_.empty()) {
+                int status;
+                const char* message = gzerror(gzStream_.get(), &status);
+                if (status != Z_OK) {
+                    error("Cannot read gzip input %s: %s", strictGzipPath_.c_str(), message);
+                }
+            }
             if (ret == nullptr) {
                 if (out.empty()) {
                     return false;
