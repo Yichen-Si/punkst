@@ -27,6 +27,7 @@ int32_t cmdPixelDecode(int32_t argc, char** argv);
 int32_t cmdDrawPixelFactors(int32_t argc, char** argv);
 int32_t cmdDrawLowresFactors(int32_t argc, char** argv);
 int32_t cmdTiles2FeatureCooccurrence(int32_t argc, char** argv);
+int32_t cmdCoocInit(int32_t argc, char** argv);
 int32_t cmdMergeCooccurrenceMtx(int32_t argc, char** argv);
 int32_t cmdQ2Markers(int32_t argc, char** argv);
 int32_t cmdConvertDGE(int argc, char** argv);
@@ -86,6 +87,7 @@ int32_t main(int32_t argc, char** argv) {
         .add_command("draw-pixel-factors", "Draw pixel level factors", cmdDrawPixelFactors)
         .add_command("draw-lowres-factors", "Draw low-resolution factor map", cmdDrawLowresFactors)
         .add_command("cooccurrence", "Compute feature co-occurrence within a given radius", cmdTiles2FeatureCooccurrence)
+        .add_command("cooc-init", "Initialize LDA topics from spatial molecule co-occurrence", cmdCoocInit)
         .add_command("merge-mtx", "Merge multiple co-occurrence matrices", cmdMergeCooccurrenceMtx)
         .add_command("coloc2markers", "Select markers from co-occurrence matrix", cmdQ2Markers)
         .add_command("convert-dge", "Convert DGE files to a sginel TSV (to prepare Visium HD input)", cmdConvertDGE)

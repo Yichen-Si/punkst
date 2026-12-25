@@ -65,6 +65,42 @@ For 10X input, the data are loaded into memory. When multiple datasets are provi
 
 If `--dataset-id` is omitted, dataset IDs default to `1`, `2`, `3`, ... in input order.
 
+## Initialize topics with `cooc-init`
+
+Build a starting model from nearby molecules in a regular `pts2tiles` TSV
+and index. Supply the training feature list with raw molecule totals in the
+second column. The initializer sums those totals and divides by the indexed
+tile area to estimate density before reading the TSV. A filtered feature
+list gives the density estimate for its listed molecules. The graph pass
+reports the observed eligible and retained totals separately.
+
+```bash
+punkst cooc-init --in-tsv sample.tsv --in-index sample.index \
+  --features sample.features.tsv --icol-int 3 --n-topics 24 \
+  --threads 4 --out-prefix sample.cooc
+
+punkst topic-model --in-data hex.txt --in-meta hex.json \
+  --features sample.features.tsv --model-prior sample.cooc.model.tsv \
+  --out-prefix sample.fit
+```
+
+Omit `--icol-int` for one molecule per row. Coordinates default to columns
+0 and 1 and the feature name to column 2. The graph uses XY coordinates
+within each tile, including for 3D input. Delaunay is the default, with
+kNN fallback for degenerate tiles. Set `--cooc-graph knn` to always use kNN.
+The density cap defaults to 5 molecules/µm². Set `--cooc-density-cap 0`
+to disable thinning.
+
+Symmetric NMF is the default. Experimental `--cooc-method ica` whitens with
+matrix-free Eigen subspace iteration and uses absolute FastICA loadings,
+which can combine opposing gene sets into one profile. The `.json` report
+records sampling, graph and matrix statistics, solver convergence, and
+stage timing and sampled memory.
+
+To reproduce the exploratory benchmark learning schedule, pass `--tau0 0`
+to every `topic-model` arm. In SVB the seed shapes the first minibatch's
+inference and the first global update replaces the initial matrix.
+
 ## `topic-model`
 
 ### Required

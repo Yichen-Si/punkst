@@ -367,6 +367,9 @@ set(SOURCE_FILES
     script/pixel_decode.cpp
     src/tiles2cooccurrence.hpp
     script/coocurrence.cpp
+    script/cooc_init.cpp
+    src/cooc_init.cpp
+    src/cooc_init.hpp
     src/markerselection.hpp
     script/coloc2markers.cpp
     script/convert_dge.cpp
