@@ -74,6 +74,11 @@ tile area to estimate density before reading the TSV. A filtered feature
 list gives the density estimate for its listed molecules. The graph pass
 reports the observed eligible and retained totals separately.
 
+For legacy text indexes, `--max-ram-gb` estimates tile record counts from the
+average bytes per record in the largest tile by byte range. This estimate is
+approximate when record lengths vary by tile. If the sampled tile contains no
+records, the command warns and continues with the RAM target disabled.
+
 ```bash
 punkst cooc-init --in-tsv sample.tsv --in-index sample.index \
   --features sample.features.tsv --icol-int 3 --n-topics 24 \
@@ -89,13 +94,19 @@ Omit `--icol-int` for one molecule per row. Coordinates default to columns
 within each tile, including for 3D input. Delaunay is the default, with
 kNN fallback for degenerate tiles. Set `--cooc-graph knn` to always use kNN.
 The density cap defaults to 5 molecules/µm². Set `--cooc-density-cap 0`
-to disable thinning.
+to disable thinning. Pairs among the `--cooc-dense-max-genes` features
+(default 5500) with the largest supplied totals accumulate in memory, which
+takes 8 bytes times the square of that count (242 MB at 5500). Pairs that
+involve any other feature are reduced through sorted scratch runs in
+`--temp-dir`.
 
 Symmetric NMF is the default. Experimental `--cooc-method ica` whitens with
 matrix-free Eigen subspace iteration and uses absolute FastICA loadings,
 which can combine opposing gene sets into one profile. The `.json` report
 records sampling, graph and matrix statistics, solver convergence, and
-stage timing and sampled memory.
+stage timing and sampled memory. NMF rows whose nonnegative least-squares
+update does not converge keep their last solution clipped at zero. They are
+counted in `nnls_unconverged_rows`.
 
 To reproduce the exploratory benchmark learning schedule, pass `--tau0 0`
 to every `topic-model` arm. In SVB the seed shapes the first minibatch's

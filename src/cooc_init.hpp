@@ -18,6 +18,9 @@ struct Fit {
     double whiteningResidual = 0;
     bool whiteningHitCap = false;
     bool hitCap = false;
+    // NMF only: NNLS rows (summed over all updates) that kept a clipped
+    // solution because block pivoting did not converge.
+    uint64_t nnlsUnconverged = 0;
 };
 
 Fit nmf(const Product& multiply, Eigen::Index genes, int topics, double maxValue,

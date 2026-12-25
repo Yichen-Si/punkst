@@ -370,6 +370,8 @@ set(SOURCE_FILES
     script/cooc_init.cpp
     src/cooc_init.cpp
     src/cooc_init.hpp
+    src/cooc_matrix.cpp
+    src/cooc_matrix.hpp
     src/markerselection.hpp
     script/coloc2markers.cpp
     script/convert_dge.cpp

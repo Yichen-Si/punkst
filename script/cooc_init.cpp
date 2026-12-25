@@ -1,4 +1,5 @@
 #include "cooc_init.hpp"
+#include "cooc_matrix.hpp"
 #include "kdtree_utils.hpp"
 #include "punkst.h"
 #include "tile_io.hpp"
@@ -6,19 +7,18 @@
 #include "../ext/delaunator/delaunator.hpp"
 
 #include <json.hpp>
-#include <tbb/blocked_range.h>
-#include <tbb/parallel_for.h>
 
 #include <array>
+#include <mutex>
 #include <iomanip>
-#include <numeric>
 
 namespace {
 using Eigen::Index;
 using Eigen::MatrixXd;
-using Eigen::VectorXd;
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
+using cooc_init::CoOccurrence;
+using cooc_init::PairReducer;
 
 struct Options {
     std::string input, index, features, out, tempDir;
@@ -61,103 +61,6 @@ void add_count(uint64_t& total, uint64_t count) {
     if (UINT64_MAX - total < count) error("Co-occurrence count overflow");
     total += count;
 }
-
-struct Pair {
-    uint32_t a, b;
-    double value;
-};
-
-bool pair_less(const Pair& a, const Pair& b) {
-    return std::tie(a.a, a.b) < std::tie(b.a, b.b);
-}
-
-void write_pair(std::ofstream& output, const Pair& pair) {
-    output.write(reinterpret_cast<const char*>(&pair), sizeof(pair));
-}
-
-// Merge bounded sorted runs, reducing repeated gene pairs at every level.
-void merge_pairs(const std::vector<fs::path>& paths, size_t begin, size_t end, const fs::path& out) {
-    std::vector<std::ifstream> inputs(end - begin);
-    std::vector<Pair> next(inputs.size());
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        inputs[i].open(paths[begin + i], std::ios::binary);
-        if (!inputs[i]) error("Cannot open co-occurrence scratch run");
-    }
-    std::ofstream output(out, std::ios::binary);
-    std::optional<Pair> current;
-    merge_sorted_records(inputs.size(), [&](size_t i) { return read_fixed_record(inputs[i], next[i]); },
-        [&](size_t i, size_t j) {
-            if (pair_less(next[j], next[i])) return true;
-            if (pair_less(next[i], next[j])) return false;
-            return i > j;
-        }, [&](size_t i) {
-            if (current && !pair_less(*current, next[i])) {
-                current->value += next[i].value;
-            } else {
-                if (current) write_pair(output, *current);
-                current = next[i];
-            }
-        });
-    if (current) write_pair(output, *current);
-    output.close();
-    if (!output) error("Cannot write co-occurrence scratch run");
-}
-
-class PairRuns {
-    auto merger() {
-        return [this](const std::vector<fs::path>& runs, size_t begin, size_t end) {
-            auto out = path();
-            merge_pairs(runs, begin, end, out);
-            return out;
-        };
-    }
-
-public:
-    explicit PairRuns(fs::path prefix) : prefix_(std::move(prefix)) {}
-    void add(uint32_t a, uint32_t b, double weight) {
-        if (a > b) std::swap(a, b);
-        rows_.push_back({a, b, a == b ? 2 * weight : weight});
-        if (rows_.size() == (1u << 18)) flush();
-    }
-    fs::path finish() {
-        flush();
-        return levels_.finish(merger(), [&] {
-            auto out = path();
-            std::ofstream file(out, std::ios::binary);
-            file.close();
-            if (!file) error("Cannot create empty co-occurrence scratch run");
-            return out;
-        });
-    }
-
-private:
-    fs::path path() { return prefix_.string() + "." + std::to_string(serial_++); }
-    void flush() {
-        if (rows_.empty()) return;
-        std::sort(rows_.begin(), rows_.end(), pair_less);
-        auto out = path();
-        std::ofstream file(out, std::ios::binary);
-        Pair current = rows_.front();
-        for (size_t i = 1; i < rows_.size(); ++i) {
-            if (pair_less(current, rows_[i])) {
-                write_pair(file, current);
-                current = rows_[i];
-            } else {
-                current.value += rows_[i].value;
-            }
-        }
-        write_pair(file, current);
-        file.close();
-        if (!file) error("Cannot write co-occurrence scratch run");
-        rows_.clear();
-        levels_.append(out, merger());
-    }
-
-    fs::path prefix_;
-    size_t serial_ = 0;
-    std::vector<Pair> rows_;
-    SortedRunLevels levels_;
-};
 
 struct Stats {
     uint64_t records = 0, eligible = 0, sampled = 0, vertices = 0;
@@ -256,8 +159,39 @@ struct Observation {
     uint64_t count;
 };
 
-Stats process_tile(const Options& options, const Features& features, const IndexHeader& header,
-    const IndexEntryF& tile, double probability, PairRuns& pairs) {
+bool is_molecule_row(const std::string& line) {
+    return !line.empty() && !is_comment_line(line);
+}
+
+uint64_t tile_span(const IndexEntryF& tile) {
+    return tile.ed > tile.st ? tile.ed - tile.st : 0;
+}
+
+struct TextIndexSample {
+    size_t tile;
+    uint64_t records;
+    long double bytesPerRecord;
+};
+
+std::optional<TextIndexSample> sample_text_index(const std::string& input,
+    const std::vector<IndexEntryF>& tiles) {
+    const auto tile = std::max_element(tiles.begin(), tiles.end(), [](const auto& a, const auto& b) {
+        return tile_span(a) < tile_span(b);
+    });
+    const uint64_t bytes = tile_span(*tile);
+    if (bytes == 0) return std::nullopt;
+    BoundedReadline reader(input, tile->st, tile->ed, true);
+    uint64_t records = 0;
+    for (std::string line; reader.next(line);) {
+        if (is_molecule_row(line)) ++records;
+    }
+    if (records == 0) return std::nullopt;
+    return TextIndexSample{static_cast<size_t>(tile - tiles.begin()), records,
+        static_cast<long double>(bytes) / records};
+}
+
+Stats process_tile(const Options& options, const Features& features, const std::vector<uint32_t>& rank,
+    const IndexHeader& header, const IndexEntryF& tile, double probability, PairReducer::Worker& pairs) {
     Stats stats;
     BoundedReadline reader(options.input, tile.st, tile.ed, true);
     const size_t fieldCount = 1 + static_cast<size_t>(
@@ -268,7 +202,7 @@ Stats process_tile(const Options& options, const Features& features, const Index
     std::vector<Observation> rows;
     std::vector<std::string> fields;
     for (std::string line; reader.next(line);) {
-        if (line.empty() || line.front() == '#') continue;
+        if (!is_molecule_row(line)) continue;
         ++stats.records;
         split(fields, "\t", line, fieldCount, true, false, true);
         if (fields.size() < fieldCount) error("Too few columns in indexed molecule TSV");
@@ -286,7 +220,7 @@ Stats process_tile(const Options& options, const Features& features, const Index
             error("Invalid XY coordinate in indexed molecule TSV");
         std::tie(x, y) = native_indexed_xy(header.mode, header.pixelResolution, x, y);
         if (!std::isfinite(x) || !std::isfinite(y)) error("Nonfinite XY coordinate in indexed molecule TSV");
-        rows.push_back({{x, y}, feature->second, retained});
+        rows.push_back({{x, y}, rank[feature->second], retained});
         add_count(stats.sampled, retained);
     }
     if (rows.size() >= UINT32_MAX) error("Too many retained records in a single tile");
@@ -365,123 +299,6 @@ Stats process_tile(const Options& options, const Features& features, const Index
     return stats;
 }
 
-template<class Visit>
-void read_pairs(const fs::path& path, Visit visit) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) error("Cannot reopen co-occurrence matrix scratch data");
-    for (Pair pair; read_fixed_record(input, pair);) visit(pair);
-}
-
-struct CoOccurrence {
-    std::vector<int> featureToRow;
-    VectorXd scale;
-    MatrixXd dense;
-    std::vector<size_t> offsets;
-    std::vector<int> columns;
-    std::vector<double> values;
-    double maxValue = 0, sum = 0, squaredNorm = 0, s0 = 0;
-    uint64_t nnz = 0;
-
-    MatrixXd multiply(const MatrixXd& input, tbb::task_arena& arena) const {
-        using RowMatrix = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
-        const RowMatrix rows = input;
-        RowMatrix result(rows.rows(), rows.cols());
-        arena.execute([&] {
-            tbb::parallel_for(tbb::blocked_range<Index>(0, rows.rows(), 64), [&](const auto& range) {
-                const Index start = range.begin(), end = range.end();
-                result.middleRows(start, end - start).setZero();
-                if (start < dense.rows()) {
-                    const Index count = std::min(end, dense.rows()) - start;
-                    result.middleRows(start, count).noalias() =
-                        dense.middleRows(start, count) * rows.topRows(dense.rows());
-                }
-                for (Index i = start; i < end; ++i) {
-                    for (size_t p = offsets[i]; p < offsets[i + 1]; ++p)
-                        result.row(i) += values[p] * rows.row(columns[p]);
-                }
-            });
-        });
-        return result;
-    }
-};
-
-CoOccurrence load_matrix(const fs::path& path, const Features& features,
-    const Stats& stats, const Options& options, uint64_t ram) {
-    CoOccurrence matrix;
-    VectorXd degree = VectorXd::Zero(features.names.size());
-    read_pairs(path, [&](const Pair& p) {
-        degree(p.a) += 2 * p.value;
-        if (p.b != p.a) degree(p.b) += 2 * p.value;
-    });
-    if (!(degree.sum() > 0) || !degree.allFinite()) error("Co-occurrence graph has no finite positive edge mass");
-    std::vector<int> active;
-    for (Index i = 0; i < degree.size(); ++i) {
-        if (degree(i) > 0) active.push_back(static_cast<int>(i));
-    }
-    if (active.size() < static_cast<size_t>(options.topics))
-        error("Co-occurrence graph has fewer active genes than requested topics");
-    std::stable_sort(active.begin(), active.end(), [&](int a, int b) {
-        return features.counts[a] > features.counts[b];
-    });
-    matrix.featureToRow.assign(features.names.size(), -1);
-    matrix.scale.resize(active.size());
-    matrix.s0 = options.pseudocount * (degree.sum() / stats.sampled);
-    if (!std::isfinite(matrix.s0)) error("Nonfinite co-occurrence pseudocount");
-    for (size_t i = 0; i < active.size(); ++i) {
-        matrix.featureToRow[active[i]] = static_cast<int>(i);
-        matrix.scale(i) = std::sqrt(degree(active[i]) + matrix.s0);
-    }
-
-    const int dense = std::min(static_cast<int>(active.size()), options.denseGenes);
-    matrix.offsets.assign(active.size() + 1, 0);
-    read_pairs(path, [&](const Pair& p) {
-        const int a = matrix.featureToRow[p.a], b = matrix.featureToRow[p.b];
-        add_count(matrix.nnz, a == b ? 1 : 2);
-        if (a < dense && b < dense) return;
-        ++matrix.offsets[a + 1];
-        if (a != b) ++matrix.offsets[b + 1];
-    });
-    if (!matrix.scale.allFinite()) error("Nonfinite co-occurrence normalization scale");
-    std::partial_sum(matrix.offsets.begin(), matrix.offsets.end(), matrix.offsets.begin());
-    const size_t entries = matrix.offsets.back();
-    const long double width = options.method == "ica" ?
-        std::min<long double>(active.size(), 3.0L * options.topics + 24) : options.topics;
-    const long double estimate = static_cast<long double>(dense) * dense * sizeof(double)
-        + static_cast<long double>(entries) * (sizeof(double) + sizeof(int))
-        + 20 * width * active.size() * sizeof(double) + 8 * width * width * sizeof(double)
-        + process_rss_bytes().value_or(0);
-    if (ram && estimate > ram)
-        error("Estimated matrix and solver memory %.2Lf GB exceeds --max-ram-gb",
-            estimate / 1e9L);
-
-    matrix.dense = MatrixXd::Zero(dense, dense);
-    matrix.columns.resize(entries);
-    matrix.values.resize(entries);
-    auto cursor = matrix.offsets;
-    const auto put = [&](int a, int b, double value) {
-        if (a < dense && b < dense) {
-            matrix.dense(a, b) = value;
-        } else {
-            const size_t at = cursor[a]++;
-            matrix.columns[at] = b;
-            matrix.values[at] = value;
-        }
-    };
-    read_pairs(path, [&](const Pair& p) {
-        const int a = matrix.featureToRow[p.a], b = matrix.featureToRow[p.b];
-        const double value = p.value / matrix.scale(a) / matrix.scale(b);
-        put(a, b, value);
-        if (a != b) put(b, a, value);
-        const int multiplicity = a == b ? 1 : 2;
-        matrix.maxValue = std::max(matrix.maxValue, value);
-        matrix.sum += multiplicity * value;
-        matrix.squaredNorm += multiplicity * value * value;
-    });
-    if (!(matrix.squaredNorm > 0) || !std::isfinite(matrix.squaredNorm))
-        error("Normalized co-occurrence matrix has invalid norm");
-    return matrix;
-}
-
 class Phase {
 public:
     Phase(Json& diagnostics, const char* name)
@@ -547,52 +364,69 @@ int run(const Options& options) {
     const double area = static_cast<double>(index.entries.size()) * h.tileSize * h.tileSize;
     const double density = features.total / area;
     const double probability = options.densityCap > 0 ? std::min(1.0, options.densityCap / density) : 1;
-    const uint64_t ram = static_cast<uint64_t>(static_cast<long double>(options.maxRamGb) * 1e9L);
+    uint64_t ram = static_cast<uint64_t>(static_cast<long double>(options.maxRamGb) * 1e9L);
+    std::optional<TextIndexSample> sample;
+    if (ram && index.isTextIndex) {
+        sample = sample_text_index(options.input, index.entries);
+        if (!sample) {
+            warning("RAM estimation is unavailable because the largest text-index tile has no records. Continuing with --max-ram-gb disabled");
+            ram = 0;
+        }
+    }
     const fs::path prefix(options.out);
     const fs::path outputParent = prefix.has_parent_path() ? prefix.parent_path() : fs::path(".");
+    const auto ranking = cooc_init::rank_features(features.counts);
+    const uint32_t leading = static_cast<uint32_t>(
+        std::min<size_t>(features.names.size(), static_cast<size_t>(options.denseGenes)));
+    const long double leadingBytes = static_cast<long double>(leading) * leading * sizeof(double);
+    if (ram && leadingBytes > ram)
+        error("Dense co-occurrence block needs %.2Lf GB, above --max-ram-gb; lower --cooc-dense-max-genes",
+            leadingBytes / 1e9L);
+    PairReducer reducer(leading);
     ScopedTempDir scratch(options.tempDir.empty() ? outputParent : fs::path(options.tempDir));
     Stats stats;
+    uint64_t scratchRecords = 0;
     Json phases;
     fs::path matrixPath;
     {
         Phase phase(phases, "graph_and_pair_reduction");
         const int threads = static_cast<int>(std::min<size_t>(options.threads, index.entries.size()));
         TileWorkScheduler scheduler(threads, ram);
-        std::vector<PairRuns> workers;
+        std::vector<PairReducer::Worker> workers;
+        workers.reserve(threads);
         for (int i = 0; i < threads; ++i)
-            workers.emplace_back(scratch.path / ("worker-" + std::to_string(i)));
+            workers.emplace_back(scratch.path / ("worker-" + std::to_string(i)), reducer);
         std::vector<Stats> partials(threads);
         scheduler.run(index.entries.size(), "Co-occurrence graph",
             [&](size_t job) {
                 // Counted rows may survive thinning with probability greater than the
                 // per-molecule rate, so use the full indexed row count for those.
                 const double rowFraction = options.count >= 0 ? 1 : probability;
-                const long double estimate = 8 * 1024 * 1024 + index.entries[job].n * rowFraction *
+                const auto& tile = index.entries[job];
+                long double records = tile.n;
+                if (sample) {
+                    records = job == sample->tile ? static_cast<long double>(sample->records) :
+                        std::ceil(tile_span(tile) / sample->bytesPerRecord);
+                }
+                const long double estimate = 8 * 1024 * 1024 + PairReducer::workerBufferBytes()
+                    + records * rowFraction *
                     std::max(384.0L, 256.0L + 16.0L * options.knn);
-                return estimate >= 0x1p64L ? UINT64_MAX : static_cast<uint64_t>(estimate);
+                return tile_memory_bytes(estimate);
             },
             [&](size_t job, size_t slot) {
-                partials[slot].merge(process_tile(options, features, h, index.entries[job],
+                partials[slot].merge(process_tile(options, features, ranking.rank, h, index.entries[job],
                     probability, workers[slot]));
             });
-        std::vector<fs::path> runs;
-        for (int i = 0; i < threads; ++i) {
-            stats.merge(partials[i]);
-            runs.push_back(workers[i].finish());
-        }
-        size_t serial = 0;
-        merge_file_runs(runs, [&](size_t begin, size_t end) {
-            const auto path = scratch.path / ("merge-" + std::to_string(serial++));
-            merge_pairs(runs, begin, end, path);
-            return path;
-        });
-        matrixPath = runs.front();
+        for (const Stats& partial : partials) stats.merge(partial);
+        matrixPath = reducer.finish(workers, scratch.path, scratchRecords);
     }
     if (stats.fallbacks) warning("Used kNN fallback on %" PRIu64 " tiles", stats.fallbacks);
     CoOccurrence matrix;
     {
         Phase phase(phases, "matrix");
-        matrix = load_matrix(matrixPath, features, stats, options, ram);
+        const long double solverWidth = options.method == "ica" ? 3.0L * options.topics + 24 : options.topics;
+        matrix = reducer.build(matrixPath, ranking, stats.sampled, options.pseudocount,
+            options.topics, solverWidth, ram);
     }
     cooc_init::Fit fit;
     {
@@ -600,14 +434,17 @@ int run(const Options& options) {
         tbb::task_arena arena(options.threads);
         std::mt19937_64 rng(options.seed);
         const cooc_init::Product multiply = [&](const MatrixXd& input) { return matrix.multiply(input, arena); };
-        if (options.method == "nmf") {
-            fit = cooc_init::nmf(multiply, matrix.scale.size(), options.topics, matrix.maxValue,
-                matrix.sum, matrix.squaredNorm, matrix.scale, options.nmfTolerance,
-                options.nmfIterations, rng);
-        } else {
-            fit = cooc_init::ica(multiply, matrix.scale.size(), options.topics,
-                options.icaTolerance, options.icaIterations, rng);
-        }
+        // Run inside the arena so parallel NNLS (many topics) honors --threads.
+        arena.execute([&] {
+            if (options.method == "nmf") {
+                fit = cooc_init::nmf(multiply, matrix.scale.size(), options.topics, matrix.maxValue,
+                    matrix.sum, matrix.squaredNorm, matrix.scale, options.nmfTolerance,
+                    options.nmfIterations, rng);
+            } else {
+                fit = cooc_init::ica(multiply, matrix.scale.size(), options.topics,
+                    options.icaTolerance, options.icaIterations, rng);
+            }
+        });
         const Eigen::RowVectorXd mass = fit.profiles.colwise().sum();
         if (!fit.profiles.allFinite() || !mass.allFinite() || (mass.array() <= 0).any())
             error("Co-occurrence factorization produced an invalid or collapsed topic");
@@ -615,6 +452,8 @@ int run(const Options& options) {
     }
     if (fit.whiteningHitCap) warning("Co-occurrence ICA whitening reached its iteration cap (relative residual %.3g)", fit.whiteningResidual);
     if (fit.hitCap) warning("Co-occurrence %s reached its iteration cap", options.method.c_str());
+    if (fit.nnlsUnconverged)
+        warning("Co-occurrence NMF kept clipped solutions for %" PRIu64 " unconverged NNLS rows", fit.nnlsUnconverged);
 
     std::vector<double> minority;
     for (Index k = 0; k < fit.minorityMass.size(); ++k) minority.push_back(fit.minorityMass(k));
@@ -629,8 +468,10 @@ int run(const Options& options) {
         {"spatial_molecule_edges", static_cast<double>(stats.spatialMoleculeEdges)},
         {"coincident_molecule_edges", static_cast<double>(stats.coincidentMoleculeEdges)},
         {"fallback_tiles", stats.fallbacks}, {"matrix_nnz", matrix.nnz},
-        {"active_features", matrix.scale.size()}, {"dense_features", matrix.dense.rows()}, {"s0", matrix.s0},
+        {"active_features", matrix.scale.size()}, {"dense_features", matrix.denseFeatures()}, {"s0", matrix.s0},
+        {"scratch_pair_records", scratchRecords},
         {"iterations", fit.iterations}, {"residual", fit.residual}, {"hit_iteration_cap", fit.hitCap},
+        {"nnls_unconverged_rows", options.method == "nmf" ? Json(fit.nnlsUnconverged) : Json(nullptr)},
         {"residual_kind", options.method == "nmf" ? "relative_symmetric_frobenius" : "rotation_change"},
         {"minority_sign_mass", minority}, {"stages", phases},
         {"whitening_residual", options.method == "ica" ? Json(fit.whiteningResidual) : Json(nullptr)},

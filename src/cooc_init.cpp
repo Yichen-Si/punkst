@@ -2,12 +2,15 @@
 
 #include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace cooc_init {
@@ -17,14 +20,27 @@ using Eigen::Index;
 using Eigen::MatrixXd;
 using Eigen::VectorXd;
 
-// Solve each passive set once per pivot round and reuse its factorization.
-MatrixXd nnls(const MatrixXd& gram, const MatrixXd& rhs, const MatrixXd& warm) {
+// Block principal pivoting (Kim & Park 2011) for every row of
+// min_X ||A X^T - B^T|| with X >= 0, given gram = A^T A and rhs = B A.
+// Rows that share a passive set reuse one Cholesky factorization per round.
+// Rows still infeasible after 5K rounds keep their last solution clipped at
+// zero; their count is added to `unconverged`. With many topics the rows of a
+// round are solved in parallel. Each row's arithmetic is the same either way,
+// so the result does not depend on the thread count.
+constexpr int kParallelNnlsTopics = 48;
+
+MatrixXd nnls(const MatrixXd& gram, const MatrixXd& rhs, const MatrixXd& warm, uint64_t& unconverged) {
     using Passive = std::vector<Index>;
+    using Group = std::pair<const Passive, std::vector<Index>>;
     const Index genes = rhs.rows(), topics = rhs.cols();
-    MatrixXd result = MatrixXd::Zero(genes, topics);
+    const bool parallel = topics >= kParallelNnlsTopics;
+    // Row-major so concurrent rows do not share cache lines.
+    Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor> result =
+        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>::Zero(genes, topics);
     std::vector<Passive> sets(genes);
     std::vector<Index> best(genes, topics + 1);
     std::vector<int> retries(genes, 3);
+    std::vector<char> again(genes, 0);
     std::vector<Index> pending;
     pending.reserve(genes);
     for (Index gene = 0; gene < genes; ++gene) {
@@ -33,65 +49,92 @@ MatrixXd nnls(const MatrixXd& gram, const MatrixXd& rhs, const MatrixXd& warm) {
         }
         pending.push_back(gene);
     }
+    // Solve one row on its current passive set and pivot if it is infeasible.
+    const auto solveRow = [&](Index gene, const Passive& passive, const Eigen::LLT<MatrixXd>& solve) {
+        const Index size = static_cast<Index>(passive.size());
+        auto x = result.row(gene);
+        x.setZero();
+        if (size) {
+            VectorXd b(size);
+            for (Index j = 0; j < size; ++j) b(j) = rhs(gene, passive[j]);
+            const VectorXd values = solve.solve(b);
+            if (!values.allFinite()) throw std::runtime_error("Nonfinite co-occurrence NNLS solution");
+            for (Index j = 0; j < size; ++j) x(passive[j]) = values(j);
+        }
+        const VectorXd gradient = gram * x.transpose() - rhs.row(gene).transpose();
+        const double xTol = 1e-10 * x.cwiseAbs().maxCoeff();
+        const double gTol = 1e-10 * rhs.row(gene).cwiseAbs().maxCoeff();
+        Passive violations;
+        std::vector<bool> inSet(topics, false);
+        for (Index k : passive) inSet[k] = true;
+        for (Index k = 0; k < topics; ++k) {
+            if (inSet[k] ? x(k) < -xTol : gradient(k) < -gTol) violations.push_back(k);
+        }
+        if (violations.empty()) {
+            x = x.cwiseMax(0);
+            again[gene] = 0;
+            return;
+        }
+        const Index count = static_cast<Index>(violations.size());
+        if (count < best[gene]) {
+            best[gene] = count;
+            retries[gene] = 3;
+        } else if (retries[gene] > 0) {
+            --retries[gene];
+        } else {
+            violations = {violations.back()};
+        }
+        for (Index k : violations) inSet[k] = !inSet[k];
+        auto& next = sets[gene];
+        next.clear();
+        for (Index k = 0; k < topics; ++k) {
+            if (inSet[k]) next.push_back(k);
+        }
+        again[gene] = 1;
+    };
+    const auto solveGroup = [&](const Group& group) {
+        const auto& [passive, rows] = group;
+        const Index size = static_cast<Index>(passive.size());
+        MatrixXd system(size, size);
+        for (Index i = 0; i < size; ++i) {
+            for (Index j = 0; j < size; ++j) system(i, j) = gram(passive[i], passive[j]);
+        }
+        Eigen::LLT<MatrixXd> solve;
+        if (size) {
+            solve.compute(system);
+            if (solve.info() != Eigen::Success) throw std::runtime_error("Singular co-occurrence NNLS system");
+        }
+        if (parallel && rows.size() > 64) {
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, rows.size(), 64), [&](const auto& range) {
+                for (size_t i = range.begin(); i != range.end(); ++i) solveRow(rows[i], passive, solve);
+            });
+        } else {
+            for (Index gene : rows) solveRow(gene, passive, solve);
+        }
+    };
     for (Index round = 0; round <= 5 * topics && !pending.empty(); ++round) {
         std::map<Passive, std::vector<Index>> groups;
         for (Index gene : pending) groups[sets[gene]].push_back(gene);
+        std::vector<const Group*> order;
+        order.reserve(groups.size());
+        for (const auto& group : groups) order.push_back(&group);
+        if (parallel) {
+            tbb::parallel_for(tbb::blocked_range<size_t>(0, order.size()), [&](const auto& range) {
+                for (size_t i = range.begin(); i != range.end(); ++i) solveGroup(*order[i]);
+            });
+        } else {
+            for (const Group* group : order) solveGroup(*group);
+        }
         pending.clear();
-        for (const auto& [passive, rows] : groups) {
-            const Index size = static_cast<Index>(passive.size());
-            MatrixXd system(size, size);
-            for (Index i = 0; i < size; ++i) {
-                for (Index j = 0; j < size; ++j) system(i, j) = gram(passive[i], passive[j]);
-            }
-            Eigen::LLT<MatrixXd> solve;
-            if (size) {
-                solve.compute(system);
-                if (solve.info() != Eigen::Success) throw std::runtime_error("Singular co-occurrence NNLS system");
-            }
-            for (Index gene : rows) {
-                auto x = result.row(gene);
-                x.setZero();
-                if (size) {
-                    VectorXd b(size);
-                    for (Index j = 0; j < size; ++j) b(j) = rhs(gene, passive[j]);
-                    const VectorXd values = solve.solve(b);
-                    if (!values.allFinite()) throw std::runtime_error("Nonfinite co-occurrence NNLS solution");
-                    for (Index j = 0; j < size; ++j) x(passive[j]) = values(j);
-                }
-                const VectorXd gradient = gram * x.transpose() - rhs.row(gene).transpose();
-                const double xTol = 1e-10 * x.cwiseAbs().maxCoeff();
-                const double gTol = 1e-10 * rhs.row(gene).cwiseAbs().maxCoeff();
-                Passive violations;
-                std::vector<bool> inSet(topics, false);
-                for (Index k : passive) inSet[k] = true;
-                for (Index k = 0; k < topics; ++k) {
-                    if (inSet[k] ? x(k) < -xTol : gradient(k) < -gTol) violations.push_back(k);
-                }
-                if (violations.empty()) {
-                    x = x.cwiseMax(0);
-                    continue;
-                }
-                const Index count = static_cast<Index>(violations.size());
-                if (count < best[gene]) {
-                    best[gene] = count;
-                    retries[gene] = 3;
-                } else if (retries[gene] > 0) {
-                    --retries[gene];
-                } else {
-                    violations = {violations.back()};
-                }
-                for (Index k : violations) inSet[k] = !inSet[k];
-                auto& next = sets[gene];
-                next.clear();
-                for (Index k = 0; k < topics; ++k) {
-                    if (inSet[k]) next.push_back(k);
-                }
-                pending.push_back(gene);
+        for (const Group* group : order) {
+            for (Index gene : group->second) {
+                if (again[gene]) pending.push_back(gene);
             }
         }
     }
-    if (!pending.empty()) throw std::runtime_error("Co-occurrence NNLS failed its optimality check");
-    return result;
+    for (Index gene : pending) result.row(gene) = result.row(gene).cwiseMax(0);
+    unconverged += pending.size();
+    return MatrixXd(result);
 }
 
 MatrixXd gaussian(Index rows, Index cols, std::mt19937_64& rng) {
@@ -148,17 +191,20 @@ MatrixXd whitening(const Product& multiply, Index genes, int topics,
         const MatrixXd vectors = basis * rotation;
         const MatrixXd residual = covarianceImage * rotation - vectors * values.asDiagonal();
         const double largest = values(topics - 1);
-        fit.whiteningResidual = residual.colwise().norm().maxCoeff() / std::max(largest, 1e-30);
+        // Scale by the median kept eigenvalue: the largest is often an outlier
+        // (tens of times the median), which would leave weak components loose.
+        const double median = topics % 2 ? values(topics / 2) : 0.5 * (values(topics / 2 - 1) + values(topics / 2));
+        fit.whiteningResidual = residual.colwise().norm().maxCoeff() / std::max(median, 1e-30);
+        // At the iteration cap keep the current eigenpairs; the caller warns.
         fit.whiteningHitCap = iteration == maxIterations && fit.whiteningResidual > 1e-4;
-        if (fit.whiteningResidual <= 1e-4 || (fit.whiteningHitCap && fit.whiteningResidual <= 0.02)) {
+        if (fit.whiteningResidual <= 1e-4 || iteration == maxIterations) {
             if (!(values(0) > largest * 1e-12 && largest > 0))
                 throw std::runtime_error("Co-occurrence covariance rank is smaller than the requested topic count");
             return vectors * values.cwiseSqrt().cwiseInverse().asDiagonal();
         }
-        if (iteration != maxIterations) basis = orthogonalize(covarianceImage);
+        basis = orthogonalize(covarianceImage);
     }
-    throw std::runtime_error("Co-occurrence covariance eigensolver did not converge (relative residual " +
-        std::to_string(fit.whiteningResidual) + ")");
+    return {};
 }
 
 MatrixXd decorrelate(const MatrixXd& rotation) {
@@ -193,8 +239,8 @@ Fit nmf(const Product& multiply, Index genes, int topics, double maxValue,
     MatrixXd bestH;
     bool converged = false;
     for (int step = 1; step <= maxIterations; ++step) {
-        w = nnls(h.transpose() * h + penalty, ch + maxValue * maxValue * h, w);
-        h = nnls(w.transpose() * w + penalty, multiply(w) + maxValue * maxValue * w, h);
+        w = nnls(h.transpose() * h + penalty, ch + maxValue * maxValue * h, w, fit.nnlsUnconverged);
+        h = nnls(w.transpose() * w + penalty, multiply(w) + maxValue * maxValue * w, h, fit.nnlsUnconverged);
         // Reciprocal rescaling preserves WH^T and minimizes the symmetry
         // penalty along each component's scale direction.
         for (int k = 0; k < topics; ++k) {
@@ -215,7 +261,7 @@ Fit nmf(const Product& multiply, Index genes, int topics, double maxValue,
         fit.iterations = step;
         if (step >= 5) {
             const double previous = history((step - 5) % 6);
-            if (previous - current <= tolerance * std::max(previous, 1e-15)) {
+            if (std::abs(previous - current) <= tolerance * std::max(previous, 1e-15)) {
                 converged = true;
                 break;
             }

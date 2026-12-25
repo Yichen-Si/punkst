@@ -1,5 +1,7 @@
 #pragma once
 
+#include "robust_predicates.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <exception>
@@ -73,7 +75,9 @@ inline bool orient(
     const double qy,
     const double rx,
     const double ry) {
-    return (qy - py) * (rx - qx) - (qx - px) * (ry - qy) < 0.0;
+    // punkst: exact sign. The original expression
+    // (qy - py) * (rx - qx) - (qx - px) * (ry - qy) < 0 is -orient2d(p, q, r) < 0.
+    return delaunator_predicates::orient2d(px, py, qx, qy, rx, ry) > 0.0;
 }
 
 inline std::pair<double, double> circumcenter(
@@ -130,20 +134,9 @@ inline bool in_circle(
     const double cy,
     const double px,
     const double py) {
-    const double dx = ax - px;
-    const double dy = ay - py;
-    const double ex = bx - px;
-    const double ey = by - py;
-    const double fx = cx - px;
-    const double fy = cy - py;
-
-    const double ap = dx * dx + dy * dy;
-    const double bp = ex * ex + ey * ey;
-    const double cp = fx * fx + fy * fy;
-
-    return (dx * (ey * cp - bp * fy) -
-            dy * (ex * cp - bp * fx) +
-            ap * (ex * fy - ey * fx)) < 0.0;
+    // punkst: exact sign. The original floating-point expression equals
+    // incircle(a, b, c, p) and was compared with 0 the same way.
+    return delaunator_predicates::incircle(ax, ay, bx, by, cx, cy, px, py) < 0.0;
 }
 
 constexpr double EPSILON = std::numeric_limits<double>::epsilon();

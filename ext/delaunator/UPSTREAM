@@ -1,2 +1,8 @@
 https://github.com/delfrrr/delaunator-cpp
 c1521f6e879881232dcddabd6c2ddb6187e8714b
+
+Local modifications (punkst):
+- delaunator.hpp: orient() and in_circle() return the sign of the exact
+  determinant via robust_predicates.hpp (new file). The floating-point
+  expressions looped forever in legalize() on grid-snapped, co-circular input
+  when the compiler fused multiply-adds (-march=native).
